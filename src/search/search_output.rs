@@ -2459,17 +2459,24 @@ fn extract_function_name(line: &str) -> String {
     "function".to_string()
 }
 
+/// Truncate an outline preview snippet on a UTF-8 char boundary.
+fn truncate_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() > max_bytes {
+        format!(
+            "{}...",
+            crate::utils::text::truncate_to_char_boundary(text, max_bytes)
+        )
+    } else {
+        text.to_string()
+    }
+}
+
 /// Extract if condition
 fn extract_if_condition(line: &str) -> String {
     if let Some(if_pos) = line.find("if") {
         let after_if = &line[if_pos + 2..].trim_start();
         let condition = after_if.split('{').next().unwrap_or(after_if).trim();
-        let truncated = if condition.len() > 15 {
-            format!("{}...", &condition[..15])
-        } else {
-            condition.to_string()
-        };
-        format!("if {}", truncated)
+        format!("if {}", truncate_preview(condition, 15))
     } else {
         "if".to_string()
     }
@@ -2480,12 +2487,7 @@ fn extract_for_condition(line: &str) -> String {
     if let Some(for_pos) = line.find("for") {
         let after_for = &line[for_pos + 3..].trim_start();
         let condition = after_for.split('{').next().unwrap_or(after_for).trim();
-        let truncated = if condition.len() > 15 {
-            format!("{}...", &condition[..15])
-        } else {
-            condition.to_string()
-        };
-        format!("for {}", truncated)
+        format!("for {}", truncate_preview(condition, 15))
     } else {
         "for".to_string()
     }
@@ -2496,12 +2498,7 @@ fn extract_while_condition(line: &str) -> String {
     if let Some(while_pos) = line.find("while") {
         let after_while = &line[while_pos + 5..].trim_start();
         let condition = after_while.split('{').next().unwrap_or(after_while).trim();
-        let truncated = if condition.len() > 15 {
-            format!("{}...", &condition[..15])
-        } else {
-            condition.to_string()
-        };
-        format!("while {}", truncated)
+        format!("while {}", truncate_preview(condition, 15))
     } else {
         "while".to_string()
     }
@@ -2512,12 +2509,7 @@ fn extract_match_expression(line: &str) -> String {
     if let Some(match_pos) = line.find("match") {
         let after_match = &line[match_pos + 5..].trim_start();
         let expression = after_match.split('{').next().unwrap_or(after_match).trim();
-        let truncated = if expression.len() > 15 {
-            format!("{}...", &expression[..15])
-        } else {
-            expression.to_string()
-        };
-        format!("match {}", truncated)
+        format!("match {}", truncate_preview(expression, 15))
     } else {
         "match".to_string()
     }
@@ -2528,12 +2520,7 @@ fn extract_impl_target(line: &str) -> String {
     if let Some(impl_pos) = line.find("impl") {
         let after_impl = &line[impl_pos + 4..].trim_start();
         let target = after_impl.split('{').next().unwrap_or(after_impl).trim();
-        let truncated = if target.len() > 15 {
-            format!("{}...", &target[..15])
-        } else {
-            target.to_string()
-        };
-        format!("impl {}", truncated)
+        format!("impl {}", truncate_preview(target, 15))
     } else {
         "impl".to_string()
     }
@@ -2562,12 +2549,7 @@ fn extract_struct_name(line: &str) -> String {
 
 /// Default context extraction - take meaningful first part
 fn extract_default_context(line: &str) -> String {
-    let truncated = if line.len() > 30 {
-        format!("{}...", &line[..30])
-    } else {
-        line.to_string()
-    };
-    truncated
+    truncate_preview(line, 30)
 }
 
 /// Extract header text from markdown header
@@ -2576,10 +2558,8 @@ fn extract_markdown_header(line: &str) -> String {
     let header_text = line.trim_start_matches('#').trim();
     if header_text.is_empty() {
         "header".to_string()
-    } else if header_text.len() > 30 {
-        format!("header: {}...", &header_text[..30])
     } else {
-        format!("header: {}", header_text)
+        format!("header: {}", truncate_preview(header_text, 30))
     }
 }
 
@@ -2620,10 +2600,8 @@ fn extract_markdown_list(line: &str) -> String {
     });
     if cleaned.is_empty() {
         "list".to_string()
-    } else if cleaned.len() > 25 {
-        format!("list: {}...", &cleaned[..25])
     } else {
-        format!("list: {}", cleaned)
+        format!("list: {}", truncate_preview(cleaned, 25))
     }
 }
 
@@ -2632,10 +2610,8 @@ fn extract_markdown_blockquote(line: &str) -> String {
     let cleaned = line.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
     if cleaned.is_empty() {
         "quote".to_string()
-    } else if cleaned.len() > 25 {
-        format!("quote: {}...", &cleaned[..25])
     } else {
-        format!("quote: {}", cleaned)
+        format!("quote: {}", truncate_preview(cleaned, 25))
     }
 }
 
@@ -3850,5 +3826,53 @@ mod tests {
 
         let scope = classify_scope(node_type, code, doc, false, false);
         assert_eq!(scope, "declaration");
+    }
+
+    #[test]
+    fn test_context_extractors_truncate_on_char_boundary() {
+        let prefix_14 = "x".repeat(14);
+        let condition_straddling_15 = format!("{prefix_14}表tail");
+        assert_eq!(
+            extract_if_condition(&format!("if {condition_straddling_15} {{")),
+            format!("if {prefix_14}...")
+        );
+        assert_eq!(
+            extract_for_condition(&format!("for {condition_straddling_15} {{")),
+            format!("for {prefix_14}...")
+        );
+        assert_eq!(
+            extract_while_condition(&format!("while {condition_straddling_15} {{")),
+            format!("while {prefix_14}...")
+        );
+        assert_eq!(
+            extract_match_expression(&format!("match {condition_straddling_15} {{")),
+            format!("match {prefix_14}...")
+        );
+        assert_eq!(
+            extract_impl_target(&format!("impl {condition_straddling_15} {{")),
+            format!("impl {prefix_14}...")
+        );
+
+        let prefix_29 = "x".repeat(29);
+        let line_straddling_30 = format!("{prefix_29}表tail");
+        assert_eq!(
+            extract_default_context(&line_straddling_30),
+            format!("{prefix_29}...")
+        );
+        assert_eq!(
+            extract_markdown_header(&format!("## {line_straddling_30}")),
+            format!("header: {prefix_29}...")
+        );
+
+        let prefix_24 = "x".repeat(24);
+        let item_straddling_25 = format!("{prefix_24}表tail");
+        assert_eq!(
+            extract_markdown_list(&format!("- {item_straddling_25}")),
+            format!("list: {prefix_24}...")
+        );
+        assert_eq!(
+            extract_markdown_blockquote(&format!("> {item_straddling_25}")),
+            format!("quote: {prefix_24}...")
+        );
     }
 }

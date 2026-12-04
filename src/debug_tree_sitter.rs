@@ -431,7 +431,10 @@ fn display_tree_structure(node: Node, source: &[u8], depth: usize, max_depth: us
     let indent = "  ".repeat(depth);
     let node_text = node.utf8_text(source).unwrap_or("???");
     let truncated_text = if node_text.len() > 50 {
-        format!("{}...", &node_text[..47])
+        format!(
+            "{}...",
+            crate::utils::text::truncate_to_char_boundary(node_text, 47)
+        )
     } else {
         node_text.to_string()
     };

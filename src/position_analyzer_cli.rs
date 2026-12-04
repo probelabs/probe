@@ -291,7 +291,10 @@ fn display_analysis_results(
             print!("{}", "FAILED".red());
             if let Some(ref error) = result.error {
                 let error_preview = if error.len() > 50 {
-                    format!("{}...", &error[..47])
+                    format!(
+                        "{}...",
+                        crate::utils::text::truncate_to_char_boundary(error, 47)
+                    )
                 } else {
                     error.clone()
                 };
