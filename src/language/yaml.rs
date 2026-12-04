@@ -1,4 +1,5 @@
 use super::language_trait::LanguageImpl;
+use crate::utils::text::truncate_to_char_boundary;
 use tree_sitter::{Language as TSLanguage, Node};
 
 /// Implementation of LanguageImpl for YAML
@@ -76,7 +77,7 @@ impl YamlLanguage {
                 if !cleaned.is_empty() && cleaned.len() <= 50 {
                     return Some(cleaned.to_string());
                 } else if cleaned.len() > 50 {
-                    return Some(format!("{}...", &cleaned[..47]));
+                    return Some(format!("{}...", truncate_to_char_boundary(cleaned, 47)));
                 }
             }
         }
@@ -200,7 +201,10 @@ impl LanguageImpl for YamlLanguage {
                     if lines.len() == 1 {
                         // Single line key-value pair
                         if full_text.len() > 80 {
-                            Some(format!("{}...", &full_text[..77].trim()))
+                            Some(format!(
+                                "{}...",
+                                truncate_to_char_boundary(&full_text, 77).trim()
+                            ))
                         } else {
                             Some(full_text.trim().to_string())
                         }
@@ -229,7 +233,7 @@ impl LanguageImpl for YamlLanguage {
                 let item_text = self.get_node_text(node, source);
                 let cleaned = item_text.trim().trim_start_matches('-').trim();
                 if cleaned.len() > 60 {
-                    Some(format!("- {}...", &cleaned[..57]))
+                    Some(format!("- {}...", truncate_to_char_boundary(cleaned, 57)))
                 } else if !cleaned.is_empty() {
                     Some(format!("- {}", cleaned))
                 } else {
@@ -245,7 +249,10 @@ impl LanguageImpl for YamlLanguage {
                     .unwrap_or("")
                     .trim();
                 if first_line.len() > 50 {
-                    Some(format!("| {}...", &first_line[..47]))
+                    Some(format!(
+                        "| {}...",
+                        truncate_to_char_boundary(first_line, 47)
+                    ))
                 } else if !first_line.is_empty() {
                     Some(format!("| {}", first_line))
                 } else {
@@ -261,7 +268,10 @@ impl LanguageImpl for YamlLanguage {
                     .unwrap_or("")
                     .trim();
                 if first_line.len() > 50 {
-                    Some(format!("> {}...", &first_line[..47]))
+                    Some(format!(
+                        "> {}...",
+                        truncate_to_char_boundary(first_line, 47)
+                    ))
                 } else if !first_line.is_empty() {
                     Some(format!("> {}", first_line))
                 } else {
@@ -272,7 +282,10 @@ impl LanguageImpl for YamlLanguage {
                 // Comment
                 let comment_text = self.get_node_text(node, source);
                 if comment_text.len() > 60 {
-                    Some(format!("{}...", &comment_text[..57].trim()))
+                    Some(format!(
+                        "{}...",
+                        truncate_to_char_boundary(&comment_text, 57).trim()
+                    ))
                 } else {
                     Some(comment_text.trim().to_string())
                 }
@@ -530,5 +543,78 @@ jest_config:
                 assert!(sig.contains("...") || sig.contains("[...]") || sig.contains("{...}"));
             }
         }
+    }
+
+    /// Builds a string whose `prefix` is padded so that the 3-byte CJK character
+    /// `'表'` starts one byte before `limit`, so `limit` lands inside it.
+    fn text_straddling_limit(prefix: &str, limit: usize, suffix: &str) -> String {
+        let text = format!("{prefix}{}表{suffix}", "x".repeat(limit - 1 - prefix.len()));
+        assert!(!text.is_char_boundary(limit));
+        text
+    }
+
+    fn assert_truncated_yaml_signature(source: &str, kind: &str, expected_prefix: &str) {
+        let lang = YamlLanguage::new();
+        let tree = parse_yaml(source);
+        let node = get_first_node_of_kind(tree.root_node(), kind)
+            .unwrap_or_else(|| panic!("expected a {kind} node"));
+        let sig = lang
+            .get_symbol_signature(&node, source.as_bytes())
+            .unwrap_or_else(|| panic!("expected a {kind} signature"));
+        assert!(
+            sig.starts_with(expected_prefix),
+            "{kind} signature unexpected prefix: {sig}"
+        );
+        assert!(
+            sig.ends_with("..."),
+            "{kind} signature not truncated: {sig}"
+        );
+        assert!(!sig.contains('表'));
+    }
+
+    #[test]
+    fn test_mapping_pair_signature_truncates_on_char_boundary() {
+        let pair = text_straddling_limit("description: ", 77, " trailing");
+        assert_truncated_yaml_signature(&pair, "block_mapping_pair", "description: ");
+    }
+
+    #[test]
+    fn test_sequence_preview_truncates_on_char_boundary() {
+        let item = text_straddling_limit("", 47, " trailing");
+        let source = format!("items:\n  - {item}\n");
+        assert_truncated_yaml_signature(&source, "block_sequence", "- ");
+    }
+
+    #[test]
+    fn test_sequence_item_signature_truncates_on_char_boundary() {
+        let item = text_straddling_limit("", 57, " trailing");
+        let source = format!("items:\n  - {item}\n");
+        assert_truncated_yaml_signature(&source, "block_sequence_item", "- ");
+    }
+
+    #[test]
+    fn test_block_scalars_with_multibyte_chars_do_not_panic() {
+        let lang = YamlLanguage::new();
+        let line = text_straddling_limit("", 47, " trailing");
+        let source = format!(
+            "script: |\n  {line}\n  second line\ndescription: >\n  {line}\n  second line\n"
+        );
+        let tree = parse_yaml(&source);
+
+        fn visit(lang: &YamlLanguage, node: tree_sitter::Node, source: &[u8]) {
+            let _ = lang.get_symbol_signature(&node, source);
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit(lang, child, source);
+            }
+        }
+        visit(&lang, tree.root_node(), source.as_bytes());
+    }
+
+    #[test]
+    fn test_comment_signature_truncates_on_char_boundary() {
+        let comment = text_straddling_limit("# ", 57, " trailing");
+        let source = format!("{comment}\nkey: value\n");
+        assert_truncated_yaml_signature(&source, "comment", "# ");
     }
 }

@@ -318,7 +318,7 @@ impl BertReranker {
         if debug_mode {
             println!(
                 "DEBUG: Raw BERT score for query '{}' (first 50 chars): {:.6}",
-                &query[..query.len().min(50)],
+                crate::utils::text::truncate_to_char_boundary(query, 50),
                 score
             );
         }
@@ -414,7 +414,7 @@ pub async fn rerank_with_bert(
             println!(
                 "  [{}] {} - Score: {:.6}",
                 i,
-                &result.file[result.file.len().saturating_sub(50)..], // Last 50 chars of filename
+                crate::utils::text::truncate_tail_to_char_boundary(&result.file, 50),
                 result.score.unwrap_or(0.0)
             );
         }
@@ -435,7 +435,7 @@ pub async fn rerank_with_bert(
             println!(
                 "  [{}] {} - Score: {:.6}",
                 i,
-                &result.file[result.file.len().saturating_sub(50)..], // Last 50 chars of filename
+                crate::utils::text::truncate_tail_to_char_boundary(&result.file, 50),
                 result.score.unwrap_or(0.0)
             );
         }
