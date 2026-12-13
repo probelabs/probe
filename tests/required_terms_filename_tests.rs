@@ -108,3 +108,28 @@ fn test_required_terms_with_filename_matching() {
         "Should find load.go which has 'process' in content and 'load' in filename"
     );
 }
+
+#[test]
+fn equal_scores_use_path_order_before_result_limit() {
+    let dir = tempdir().unwrap();
+    for name in ["zzq.rs", "yyq.rs", "xxq.rs", "wwq.rs", "vvq.rs", "uuq.rs"] {
+        std::fs::write(
+            dir.path().join(name),
+            "/// Parses the invoice total.\npub fn parse_invoice_total(s: &str) -> u64 {\n s.parse().unwrap_or(0)\n}\n",
+        )
+        .unwrap();
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_probe"))
+        .args(["search", "parse invoice total"])
+        .arg(dir.path())
+        .args(["--max-results", "2", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results[0]["file"].as_str().unwrap().ends_with("uuq.rs"));
+    assert!(results[1]["file"].as_str().unwrap().ends_with("vvq.rs"));
+}

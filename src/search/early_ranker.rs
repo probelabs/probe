@@ -169,6 +169,7 @@ pub fn rank_files_early(
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
     });
 
     results
@@ -232,6 +233,17 @@ pub fn estimate_files_needed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_scores_use_path_order_before_file_selection() {
+        let files = ["zzq.rs", "xxq.rs", "yyq.rs"]
+            .map(|name| (PathBuf::from(name), HashMap::from([(0, vec![1])])));
+        let terms = ["invoice".to_string()];
+        let indices = HashMap::from([(terms[0].clone(), 0)]);
+        let ranked = rank_files_early(files.into(), &terms, &indices, &HashMap::new());
+        assert_eq!(ranked[0].path, PathBuf::from("xxq.rs"));
+        assert_eq!(ranked[1].path, PathBuf::from("yyq.rs"));
+    }
 
     #[test]
     fn test_early_scoring() {
