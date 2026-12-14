@@ -1823,6 +1823,13 @@ export class ProbeAgent {
    * @private
    */
   async streamTextWithRetryAndFallback(options, consumeResult) {
+    // Engine adapters consume maxTokens. The AI SDK uses maxOutputTokens
+    // for the completion budget (distinct from Probe's tool output limit).
+    // Keep SDK defaults when no explicit response budget was configured.
+    if (this.maxResponseTokens && options.maxOutputTokens == null) {
+      options = { ...options, maxOutputTokens: this.maxResponseTokens };
+    }
+
     // Wrap the model with per-call concurrency gating if limiter is configured.
     // This acquires/releases the slot around each individual LLM API call (doStream/doGenerate)
     // instead of holding it for the entire multi-step agent session.

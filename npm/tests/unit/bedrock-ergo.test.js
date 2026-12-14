@@ -66,6 +66,29 @@ describe('US Ergo bearer routing', () => {
     for (const k of ['temperature', 'top_p', 'max_tokens']) expect(body).not.toHaveProperty(k);
   });
 
+  test.each([
+    ['bedrock', US_ERGO, 'max_completion_tokens'],
+    ['openai', 'fixture', 'max_tokens']
+  ])('forwards the configured response budget to %s streaming requests', async (provider, model, field) => {
+    process.env.MAX_RESPONSE_TOKENS = '16384';
+    process.env.PROBE_MAX_OUTPUT_TOKENS = '4096';
+    process.env.OPENAI_API_KEY = 'mock';
+    process.env.OPENAI_API_URL = 'https://example.invalid/v1';
+    const spy = jest.spyOn(global, 'fetch').mockImplementation(async () => {
+      const chunk = { id: 't', model, created: 1, choices: [{ index: 0, delta: { content: 'OK' }, finish_reason: 'stop' }] };
+      return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' }
+      });
+    });
+    const agent = new ProbeAgent({ provider, model, disableTools: true });
+    const result = await agent.streamTextWithRetryAndFallback({
+      model: agent.provider(agent.model), messages: [{ role: 'user', content: 'test' }]
+    }, async stream => await stream.text);
+    expect(result).toBe('OK');
+    expect(JSON.parse(spy.mock.calls[0][1].body)[field]).toBe(16384);
+    expect(agent.maxOutputTokens).toBe(4096);
+  });
+
   test('fails closed when the key is missing or region is invalid', () => {
     delete process.env.AWS_BEDROCK_API_KEY;
     process.env.OPENAI_API_KEY = 'unrelated-stub';
