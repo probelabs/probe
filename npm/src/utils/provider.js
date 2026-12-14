@@ -11,6 +11,36 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 
+export const US_ERGO = 'us.amazon.ergo-1.0';
+
+// Bedrock Converse rejects Probe's sampling defaults for Ergo. Use AWS's
+// stateless chat interface for bearer-authenticated US Ergo calls. This
+// factory is shared by the parent, cloned agents, delegates and dedup checks.
+function createErgoProvider(config) {
+	const region = config.region || process.env.AWS_REGION;
+	if (!/^us-(east|west)-[12]$/.test(region)) {
+		throw new Error('US Ergo requires an explicit US AWS_REGION');
+	}
+	return createOpenAICompatible({
+		name: 'bedrock-ergo',
+		baseURL: `https://bedrock-runtime.${region}.amazonaws.com/openai/v1`,
+		apiKey: config.apiKey,
+		...(config.headers && { headers: config.headers }),
+		includeUsage: true,
+		fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+		transformRequestBody(body) {
+			if (body.model !== US_ERGO) throw new Error('Unexpected Bedrock Ergo model');
+			const request = { ...body };
+			delete request.temperature;
+			delete request.top_p;
+			delete request.max_tokens;
+			request.max_completion_tokens = body.max_completion_tokens ?? body.max_tokens ?? 8192;
+			request.reasoning_effort ??= 'low';
+			return request;
+		},
+	});
+}
+
 export const DEFAULT_MODELS = {
 	anthropic: 'claude-sonnet-4-6',
 	openai: 'gpt-5.2',
@@ -20,7 +50,7 @@ export const DEFAULT_MODELS = {
 
 /**
  * Create a provider instance from a config object.
- * @param {{ provider: string, apiKey?: string, baseURL?: string, headers?: Record<string, string> | (() => Record<string, string>), region?: string, accessKeyId?: string, secretAccessKey?: string, sessionToken?: string }} config
+ * @param {{ provider: string, model?: string, apiKey?: string, baseURL?: string, headers?: Record<string, string> | (() => Record<string, string>), region?: string, accessKeyId?: string, secretAccessKey?: string, sessionToken?: string }} config
  * @returns {object} AI SDK provider instance
  */
 export function createProviderInstance(config) {
@@ -62,6 +92,10 @@ export function createProviderInstance(config) {
 			});
 
 		case 'bedrock': {
+			// Never bypass a custom endpoint or replace SigV4 credentials.
+			if (config.model === US_ERGO && config.apiKey && !config.baseURL) {
+				return createErgoProvider(config);
+			}
 			const bedrockConfig = {};
 			if (config.apiKey) {
 				bedrockConfig.apiKey = config.apiKey;
@@ -97,7 +131,7 @@ export function resolveApiKey(providerName) {
 		case 'google':
 			return process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
 		case 'bedrock':
-			return process.env.AWS_BEDROCK_API_KEY;
+			return process.env.AWS_BEDROCK_API_KEY || process.env.AWS_BEARER_TOKEN_BEDROCK;
 		default:
 			return undefined;
 	}
@@ -143,7 +177,7 @@ export async function createLanguageModel(providerName, modelName, extra) {
 		const apiKey = resolveApiKey(providerName);
 		const baseURL = resolveBaseUrl(providerName);
 		const headers = extra?.headers;
-		const provider = createProviderInstance({ provider: providerName, ...(apiKey ? { apiKey } : {}), ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) });
+		const provider = createProviderInstance({ provider: providerName, model: resolvedModel, ...(apiKey ? { apiKey } : {}), ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) });
 		return provider(resolvedModel);
 	} catch {
 		return null;

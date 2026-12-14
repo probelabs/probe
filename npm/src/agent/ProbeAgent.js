@@ -27,7 +27,7 @@ const REQUEST_TIMEOUT_DEFAULT = 120000;
 const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
-import { createProviderInstance, DEFAULT_MODELS } from '../utils/provider.js';
+import { createProviderInstance, DEFAULT_MODELS, US_ERGO } from '../utils/provider.js';
 import { streamText, generateText, tool, stepCountIs, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
@@ -489,6 +489,15 @@ export class ProbeAgent {
     // API configuration
     this.clientApiProvider = options.provider || null;
     this.clientApiModel = options.model || null;
+    // Tools capture provider/model before initializeModel runs. Pin the
+    // selected profile now so a child cannot re-resolve a different default.
+    if ((options.model || process.env.MODEL_NAME) === US_ERGO && !options.provider &&
+        !process.env.FORCE_PROVIDER) {
+      this.clientApiProvider = 'bedrock';
+    }
+    if (this.clientApiProvider === 'bedrock' && (options.model || process.env.MODEL_NAME) === US_ERGO) {
+      this.clientApiModel = US_ERGO;
+    }
     this.clientApiKey = null; // Will be set from environment
     this.clientApiUrl = null;
     this.providerHeaders = options.providerHeaders || null;
@@ -1324,7 +1333,7 @@ export class ProbeAgent {
     const awsSecretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
     const awsRegion = process.env.AWS_REGION;
     const awsSessionToken = process.env.AWS_SESSION_TOKEN;
-    const awsApiKey = process.env.AWS_BEDROCK_API_KEY;
+    const awsApiKey = process.env.AWS_BEDROCK_API_KEY || process.env.AWS_BEARER_TOKEN_BEDROCK;
 
     // Get custom API URLs if provided
     const llmBaseUrl = process.env.LLM_BASE_URL;
@@ -1345,6 +1354,11 @@ export class ProbeAgent {
       if (awsBedrockBaseUrl) console.log(`[DEBUG] AWS Bedrock base URL: ${awsBedrockBaseUrl}`);
       console.log(`[DEBUG] Force provider: ${forceProvider || '(not set)'}`);
       if (modelName) console.log(`[DEBUG] Model override: ${modelName}`);
+    }
+
+    if (forceProvider === 'bedrock' && modelName === US_ERGO &&
+        !awsApiKey && !(awsAccessKeyId && awsSecretAccessKey && awsRegion)) {
+      throw new Error('Missing Bedrock credentials for US Ergo');
     }
 
     // Check if a specific provider is forced
@@ -2484,7 +2498,7 @@ export class ProbeAgent {
    */
   initializeBedrockModel(accessKeyId, secretAccessKey, region, sessionToken, apiKey, baseURL, modelName) {
     this.provider = createProviderInstance({
-      provider: 'bedrock', apiKey, accessKeyId, secretAccessKey, sessionToken, region, baseURL, ...(this.providerHeaders && { headers: this.providerHeaders })
+      provider: 'bedrock', model: modelName, apiKey, accessKeyId, secretAccessKey, sessionToken, region, baseURL, ...(this.providerHeaders && { headers: this.providerHeaders })
     });
     this.model = modelName || DEFAULT_MODELS.bedrock;
     this.apiType = 'bedrock';
