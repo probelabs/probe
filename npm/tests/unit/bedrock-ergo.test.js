@@ -28,6 +28,9 @@ describe('US Ergo bearer routing', () => {
     for (const Fixer of [JsonFixingAgent, MermaidFixingAgent]) {
       const fixer = new Fixer(options);
       await fixer.initializeAgent();
+      for (const tool of ['analyze_all', 'delegate', 'search']) {
+        expect(fixer.agent.allowedTools.isEnabled(tool)).toBe(false);
+      }
       agents.push(fixer.agent);
     }
     for (const agent of agents) {
