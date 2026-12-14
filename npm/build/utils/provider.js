@@ -11,6 +11,19 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 
+export function isErgoProfile(model) {
+	return model === 'us.amazon.ergo-1.0' || model === 'global.amazon.ergo-1.0';
+}
+
+// Snapshot the same explicit settings for the parent and the tools it builds.
+// Only infer a provider for unambiguous profiles. Explicit settings win.
+export function resolveAgentTarget(options = {}, env = process.env) {
+	const model = options.model || env.MODEL_NAME;
+	const provider = options.provider || env.FORCE_PROVIDER?.toLowerCase() ||
+		(isErgoProfile(model) ? 'bedrock' : null);
+	return { provider, model: options.model || (provider && model) || null };
+}
+
 export const DEFAULT_MODELS = {
 	anthropic: 'claude-sonnet-4-6',
 	openai: 'gpt-5.2',
@@ -20,7 +33,7 @@ export const DEFAULT_MODELS = {
 
 /**
  * Create a provider instance from a config object.
- * @param {{ provider: string, apiKey?: string, baseURL?: string, headers?: Record<string, string> | (() => Record<string, string>), region?: string, accessKeyId?: string, secretAccessKey?: string, sessionToken?: string }} config
+ * @param {{ provider: string, model?: string, apiKey?: string, baseURL?: string, headers?: Record<string, string> | (() => Record<string, string>), region?: string, accessKeyId?: string, secretAccessKey?: string, sessionToken?: string }} config
  * @returns {object} AI SDK provider instance
  */
 export function createProviderInstance(config) {
@@ -63,6 +76,14 @@ export function createProviderInstance(config) {
 
 		case 'bedrock': {
 			const bedrockConfig = {};
+			// Use native Converse for both bearer and SigV4 authentication.
+			if (config.apiKey && !config.baseURL) {
+				if (config.model === 'us.amazon.ergo-1.0' &&
+					!/^us-(east|west)-[12]$/.test(config.region || process.env.AWS_REGION)) {
+					throw new Error('US Ergo requires an explicit US AWS_REGION');
+				}
+				bedrockConfig.fetch = (url, init) => fetch(url, { ...init, redirect: 'error' });
+			}
 			if (config.apiKey) {
 				bedrockConfig.apiKey = config.apiKey;
 			} else if (config.accessKeyId && config.secretAccessKey) {
@@ -97,7 +118,7 @@ export function resolveApiKey(providerName) {
 		case 'google':
 			return process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
 		case 'bedrock':
-			return process.env.AWS_BEDROCK_API_KEY;
+			return process.env.AWS_BEDROCK_API_KEY || process.env.AWS_BEARER_TOKEN_BEDROCK;
 		default:
 			return undefined;
 	}
@@ -143,7 +164,7 @@ export async function createLanguageModel(providerName, modelName, extra) {
 		const apiKey = resolveApiKey(providerName);
 		const baseURL = resolveBaseUrl(providerName);
 		const headers = extra?.headers;
-		const provider = createProviderInstance({ provider: providerName, ...(apiKey ? { apiKey } : {}), ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) });
+		const provider = createProviderInstance({ provider: providerName, model: resolvedModel, ...(apiKey ? { apiKey } : {}), ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) });
 		return provider(resolvedModel);
 	} catch {
 		return null;
