@@ -1,7 +1,8 @@
+import { isRetryableError } from '../../src/agent/RetryManager.js';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { ProbeAgent } from '../../src/agent/ProbeAgent.js';
 import { JsonFixingAgent, MermaidFixingAgent } from '../../src/agent/schemaUtils.js';
-import { createLanguageModel, createProviderInstance, US_ERGO } from '../../src/utils/provider.js';
+import { resolveAgentTarget, createLanguageModel, createProviderInstance, US_ERGO } from '../../src/utils/provider.js';
 
 describe('US Ergo bearer routing', () => {
   let original;
@@ -48,13 +49,16 @@ describe('US Ergo bearer routing', () => {
       { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'one', toolName: 'search', input: {} }] },
       { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'one', toolName: 'search', output: { type: 'text', value: 'done' } }] }
     ];
-    await model.doGenerate({ prompt, temperature: 0.3, topP: 0.8, maxOutputTokens: 9000 });
+    const schema = { type: 'object', required: ['issues'], properties: { issues: { type: 'array', items: { type: 'string' } } } };
+    await model.doGenerate({ prompt, temperature: 0.3, topP: 0.8, maxOutputTokens: 9000,
+      responseFormat: { type: 'json', schema } });
     const [url, init] = spy.mock.calls[0];
     expect(String(url)).toBe('https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions');
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer test-only');
     expect(init.redirect).toBe('error');
     const body = JSON.parse(init.body);
     expect(body).toMatchObject({ model: US_ERGO, max_completion_tokens: 9000, reasoning_effort: 'low' });
+    expect(body.response_format).toMatchObject({ type: 'json_schema', json_schema: { strict: true, schema } });
     expect(body.messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'one' });
     for (const k of ['temperature', 'top_p', 'max_tokens']) expect(body).not.toHaveProperty(k);
   });
@@ -62,7 +66,7 @@ describe('US Ergo bearer routing', () => {
   test('fails closed when the key is missing or region is invalid', () => {
     delete process.env.AWS_BEDROCK_API_KEY;
     process.env.OPENAI_API_KEY = 'unrelated-stub';
-    expect(() => new ProbeAgent({ provider: 'bedrock', model: US_ERGO })).toThrow('Missing Bedrock credentials');
+    expect(() => new ProbeAgent({ provider: 'bedrock', model: US_ERGO })).toThrow('Missing credentials for forced provider');
     expect(() => createProviderInstance({ provider: 'bedrock', apiKey: 'stub', region: 'us-x.invalid', model: US_ERGO })).toThrow('US AWS_REGION');
   });
 
@@ -75,5 +79,19 @@ describe('US Ergo bearer routing', () => {
       const factory = createProviderInstance({ provider: 'bedrock', model: US_ERGO, region: 'us-west-2', ...config });
       expect(factory(config.model || US_ERGO).provider).not.toBe('bedrock-ergo.chat');
     }
+  });
+});
+
+describe('explicit routing and provider errors', () => {
+  test('passes environment selections to child tools and respects explicit options', () => {
+    const env = { FORCE_PROVIDER: 'GOOGLE', MODEL_NAME: 'configured-model' };
+    expect(resolveAgentTarget({}, env)).toEqual({ provider: 'google', model: env.MODEL_NAME });
+    const target = { provider: 'openai', model: 'custom-model' };
+    expect(resolveAgentTarget(target, env)).toEqual(target);
+    expect(resolveAgentTarget({}, {})).toEqual({ provider: null, model: null });
+  });
+  test('numeric codes do not mask aborts or throttling errors', () => {
+    expect(isRetryableError(new DOMException('aborted', 'AbortError'))).toBe(false);
+    expect(isRetryableError({ code: 429 })).toBe(true);
   });
 });
