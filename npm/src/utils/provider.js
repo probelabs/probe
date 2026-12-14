@@ -11,44 +11,17 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 
-export const US_ERGO = 'us.amazon.ergo-1.0';
+export function isErgoProfile(model) {
+	return model === 'us.amazon.ergo-1.0' || model === 'global.amazon.ergo-1.0';
+}
 
 // Snapshot the same explicit settings for the parent and the tools it builds.
 // Only infer a provider for unambiguous profiles. Explicit settings win.
 export function resolveAgentTarget(options = {}, env = process.env) {
 	const model = options.model || env.MODEL_NAME;
 	const provider = options.provider || env.FORCE_PROVIDER?.toLowerCase() ||
-		(model === US_ERGO ? 'bedrock' : null);
+		(isErgoProfile(model) ? 'bedrock' : null);
 	return { provider, model: options.model || (provider && model) || null };
-}
-
-// Bedrock Converse rejects Probe's sampling defaults for Ergo. Use AWS's
-// stateless chat interface for bearer-authenticated US Ergo calls. This
-// factory is shared by the parent, cloned agents, delegates and dedup checks.
-function createErgoProvider(config) {
-	const region = config.region || process.env.AWS_REGION;
-	if (!/^us-(east|west)-[12]$/.test(region)) {
-		throw new Error('US Ergo requires an explicit US AWS_REGION');
-	}
-	return createOpenAICompatible({
-		name: 'bedrock-ergo',
-		baseURL: `https://bedrock-runtime.${region}.amazonaws.com/openai/v1`,
-		apiKey: config.apiKey,
-		...(config.headers && { headers: config.headers }),
-		supportsStructuredOutputs: true,
-		includeUsage: true,
-		fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
-		transformRequestBody(body) {
-			if (body.model !== US_ERGO) throw new Error('Unexpected Bedrock Ergo model');
-			const request = { ...body };
-			delete request.temperature;
-			delete request.top_p;
-			delete request.max_tokens;
-			request.max_completion_tokens = body.max_completion_tokens ?? body.max_tokens ?? 8192;
-			request.reasoning_effort ??= 'low';
-			return request;
-		},
-	});
 }
 
 export const DEFAULT_MODELS = {
@@ -102,11 +75,15 @@ export function createProviderInstance(config) {
 			});
 
 		case 'bedrock': {
-			// Never bypass a custom endpoint or replace SigV4 credentials.
-			if (config.model === US_ERGO && config.apiKey && !config.baseURL) {
-				return createErgoProvider(config);
-			}
 			const bedrockConfig = {};
+			// Use native Converse for both bearer and SigV4 authentication.
+			if (config.apiKey && !config.baseURL) {
+				if (config.model === 'us.amazon.ergo-1.0' &&
+					!/^us-(east|west)-[12]$/.test(config.region || process.env.AWS_REGION)) {
+					throw new Error('US Ergo requires an explicit US AWS_REGION');
+				}
+				bedrockConfig.fetch = (url, init) => fetch(url, { ...init, redirect: 'error' });
+			}
 			if (config.apiKey) {
 				bedrockConfig.apiKey = config.apiKey;
 			} else if (config.accessKeyId && config.secretAccessKey) {

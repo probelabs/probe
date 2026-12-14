@@ -27,7 +27,7 @@ const REQUEST_TIMEOUT_DEFAULT = 120000;
 const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
-import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget } from '../utils/provider.js';
+import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
 import { streamText, generateText, tool, stepCountIs, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
@@ -2046,6 +2046,13 @@ export class ProbeAgent {
    * @private
    */
   _buildThinkingProviderOptions(maxResponseTokens) {
+    if (this.apiType === 'bedrock' && isErgoProfile(this.model)) {
+      const effort = this.thinkingEffort ?? 'low';
+      const maxReasoningEffort = typeof effort === 'number'
+        ? (effort <= 4000 ? 'low' : effort <= 10000 ? 'medium' : 'high')
+        : effort;
+      return { bedrock: { reasoningConfig: { maxReasoningEffort } } };
+    }
     if (!this.thinkingEffort) return undefined;
 
     const effort = this.thinkingEffort;
@@ -2498,6 +2505,8 @@ export class ProbeAgent {
       provider: 'bedrock', model: modelName, apiKey, accessKeyId, secretAccessKey, sessionToken, region, baseURL, ...(this.providerHeaders && { headers: this.providerHeaders })
     });
     this.model = modelName || DEFAULT_MODELS.bedrock;
+    // Ergo's completion budget includes its reasoning tokens.
+    if (isErgoProfile(this.model)) this.maxResponseTokens ??= 8192;
     this.apiType = 'bedrock';
 
     if (this.debug) {
@@ -5854,6 +5863,7 @@ Double-check your response based on the criteria above. If everything looks good
       outline: this.outline,
       searchDelegate: this.searchDelegate,
       maxResponseTokens: this.maxResponseTokens,
+      thinkingEffort: this.thinkingEffort,
       maxIterations: this.maxIterations,
       disableMermaidValidation: this.disableMermaidValidation,
       disableJsonValidation: this.disableJsonValidation,
