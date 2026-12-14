@@ -78,7 +78,7 @@
   "author": "probelabs",
   "license": "ISC",
   "dependencies": {
-    "@ai-sdk/amazon-bedrock": "^4.0.77",
+    "@ai-sdk/amazon-bedrock": "^4.0.222",
     "@ai-sdk/anthropic": "^3.0.58",
     "@ai-sdk/google": "^3.0.43",
     "@ai-sdk/openai": "^3.0.41",
@@ -103,6 +103,7 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@smithy/eventstream-codec": "^4.5.2",
     "@jest/globals": "^29.7.0",
     "@types/fs-extra": "^11.0.4",
     "@types/node": "^20.17.19",

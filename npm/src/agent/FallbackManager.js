@@ -388,7 +388,7 @@ export function buildFallbackProvidersFromEnv(options = {}) {
   const awsAccessKeyId = process.env.AWS_ACCESS_KEY_ID;
   const awsSecretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
   const awsRegion = process.env.AWS_REGION;
-  const awsApiKey = process.env.AWS_BEDROCK_API_KEY;
+  const awsApiKey = process.env.AWS_BEDROCK_API_KEY || process.env.AWS_BEARER_TOKEN_BEDROCK;
 
   // Get custom URLs
   const llmBaseUrl = process.env.LLM_BASE_URL;

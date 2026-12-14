@@ -27,7 +27,7 @@ const REQUEST_TIMEOUT_DEFAULT = 120000;
 const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
-import { createProviderInstance, DEFAULT_MODELS } from '../utils/provider.js';
+import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
 import { streamText, generateText, tool, stepCountIs, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
@@ -487,8 +487,9 @@ export class ProbeAgent {
     this.cwd = options.cwd || this.workspaceRoot;
 
     // API configuration
-    this.clientApiProvider = options.provider || null;
-    this.clientApiModel = options.model || null;
+    const target = resolveAgentTarget(options);
+    this.clientApiProvider = target.provider;
+    this.clientApiModel = target.model;
     this.clientApiKey = null; // Will be set from environment
     this.clientApiUrl = null;
     this.providerHeaders = options.providerHeaders || null;
@@ -1324,7 +1325,7 @@ export class ProbeAgent {
     const awsSecretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
     const awsRegion = process.env.AWS_REGION;
     const awsSessionToken = process.env.AWS_SESSION_TOKEN;
-    const awsApiKey = process.env.AWS_BEDROCK_API_KEY;
+    const awsApiKey = process.env.AWS_BEDROCK_API_KEY || process.env.AWS_BEARER_TOKEN_BEDROCK;
 
     // Get custom API URLs if provided
     const llmBaseUrl = process.env.LLM_BASE_URL;
@@ -1365,6 +1366,9 @@ export class ProbeAgent {
         this.initializeBedrockModel(awsAccessKeyId, awsSecretAccessKey, awsRegion, awsSessionToken, awsApiKey, awsBedrockBaseUrl, modelName);
         this.initializeFallbackManager(forceProvider, modelName);
         return;
+      }
+      if (this.fallbackConfig === false || process.env.DISABLE_FALLBACK === '1') {
+        throw new Error(`Missing credentials for forced provider "${forceProvider}" with fallback disabled`);
       }
       console.warn(`WARNING: Forced provider "${forceProvider}" selected but required API key is missing or invalid! Falling back to auto-detection.`);
     }
@@ -1819,6 +1823,13 @@ export class ProbeAgent {
    * @private
    */
   async streamTextWithRetryAndFallback(options, consumeResult) {
+    // Engine adapters consume maxTokens. The AI SDK uses maxOutputTokens
+    // for the completion budget (distinct from Probe's tool output limit).
+    // Keep SDK defaults when no explicit response budget was configured.
+    if (this.maxResponseTokens && options.maxOutputTokens == null) {
+      options = { ...options, maxOutputTokens: this.maxResponseTokens };
+    }
+
     // Wrap the model with per-call concurrency gating if limiter is configured.
     // This acquires/releases the slot around each individual LLM API call (doStream/doGenerate)
     // instead of holding it for the entire multi-step agent session.
@@ -2035,6 +2046,13 @@ export class ProbeAgent {
    * @private
    */
   _buildThinkingProviderOptions(maxResponseTokens) {
+    if (this.apiType === 'bedrock' && isErgoProfile(this.model)) {
+      const effort = this.thinkingEffort ?? 'low';
+      const maxReasoningEffort = typeof effort === 'number'
+        ? (effort <= 4000 ? 'low' : effort <= 10000 ? 'medium' : 'high')
+        : effort;
+      return { bedrock: { reasoningConfig: { maxReasoningEffort } } };
+    }
     if (!this.thinkingEffort) return undefined;
 
     const effort = this.thinkingEffort;
@@ -2484,9 +2502,11 @@ export class ProbeAgent {
    */
   initializeBedrockModel(accessKeyId, secretAccessKey, region, sessionToken, apiKey, baseURL, modelName) {
     this.provider = createProviderInstance({
-      provider: 'bedrock', apiKey, accessKeyId, secretAccessKey, sessionToken, region, baseURL, ...(this.providerHeaders && { headers: this.providerHeaders })
+      provider: 'bedrock', model: modelName, apiKey, accessKeyId, secretAccessKey, sessionToken, region, baseURL, ...(this.providerHeaders && { headers: this.providerHeaders })
     });
     this.model = modelName || DEFAULT_MODELS.bedrock;
+    // Ergo's completion budget includes its reasoning tokens.
+    if (isErgoProfile(this.model)) this.maxResponseTokens ??= 8192;
     this.apiType = 'bedrock';
 
     if (this.debug) {
@@ -5843,6 +5863,7 @@ Double-check your response based on the criteria above. If everything looks good
       outline: this.outline,
       searchDelegate: this.searchDelegate,
       maxResponseTokens: this.maxResponseTokens,
+      thinkingEffort: this.thinkingEffort,
       maxIterations: this.maxIterations,
       disableMermaidValidation: this.disableMermaidValidation,
       disableJsonValidation: this.disableJsonValidation,

@@ -1774,6 +1774,8 @@ When presented with broken JSON, analyze it thoroughly and provide the corrected
         debug: this.options.debug,
         tracer: this.options.tracer,
         allowEdit: this.options.allowEdit,
+        // Syntax repair needs only the supplied text, never repository tools or delegates.
+        disableTools: true,
         maxIterations: 5,  // Allow multiple iterations for JSON fixing
         disableJsonValidation: true  // CRITICAL: Disable JSON validation in nested agent to prevent infinite recursion
       });
@@ -2006,6 +2008,8 @@ When presented with a broken Mermaid diagram, analyze it thoroughly and provide 
         debug: this.options.debug,
         tracer: this.options.tracer,
         allowEdit: this.options.allowEdit,
+        // Syntax repair needs only the supplied text, never repository tools or delegates.
+        disableTools: true,
         maxIterations: 10,  // Allow more iterations for mermaid fixing to handle complex diagrams
         disableMermaidValidation: true  // CRITICAL: Disable mermaid validation in nested agent to prevent infinite recursion
       });

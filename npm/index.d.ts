@@ -86,7 +86,7 @@ export interface ProbeAgentOptions {
   /** Working directory for resolving relative paths (independent of allowedFolders security) */
   cwd?: string;
   /** Force specific AI provider */
-  provider?: 'anthropic' | 'openai' | 'google' | 'codex';
+  provider?: 'anthropic' | 'openai' | 'google' | 'bedrock' | 'codex';
   /** Override model name */
   model?: string;
   /** Enable debug mode */

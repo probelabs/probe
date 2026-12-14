@@ -42,7 +42,7 @@ function isRetryableError(error, retryableErrors = DEFAULT_RETRYABLE_ERRORS) {
   const errorString = error.toString().toLowerCase();
   const errorMessage = (error.message || '').toLowerCase();
   const errorName = (error.name || error.constructor?.name || '').toLowerCase();
-  const errorCode = (error.code || '').toLowerCase();
+  const errorCode = String(error.code ?? '').toLowerCase();
   const errorType = (error.type || '').toLowerCase();
   const statusCode = error.statusCode || error.status;
 

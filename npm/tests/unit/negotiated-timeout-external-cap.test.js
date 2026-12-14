@@ -34,15 +34,15 @@ async function extractCallbacks(agentOpts = {}) {
   agent.provider = null;
 
   let capturedOptions = null;
-  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consumeResult) => {
     capturedOptions = opts;
-    return {
+    return consumeResult({
       text: Promise.resolve('test response'),
       usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
       response: { messages: Promise.resolve([]) },
       experimental_providerMetadata: undefined,
       steps: Promise.resolve([]),
-    };
+    });
   });
 
   await agent.answer('test question');
