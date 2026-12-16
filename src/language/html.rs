@@ -1,4 +1,5 @@
 use super::language_trait::LanguageImpl;
+use crate::utils::text::truncate_to_char_boundary;
 use tree_sitter::{Language as TSLanguage, Node};
 
 /// Implementation of LanguageImpl for HTML
@@ -141,7 +142,7 @@ impl HtmlLanguage {
             {
                 // Truncate long attribute values
                 if attr.len() > 40 {
-                    sig_attrs.push(format!("{}...", &attr[..40]));
+                    sig_attrs.push(format!("{}...", truncate_to_char_boundary(&attr, 40)));
                 } else {
                     sig_attrs.push(attr);
                 }
@@ -173,7 +174,8 @@ impl HtmlLanguage {
                 {
                     // Truncate long attribute values
                     if attr_text.len() > 40 {
-                        sig_attrs.push(format!("{}...", &attr_text[..40]));
+                        let truncated = truncate_to_char_boundary(&attr_text, 40);
+                        sig_attrs.push(format!("{}...", truncated));
                     } else {
                         sig_attrs.push(attr_text);
                     }
@@ -365,7 +367,10 @@ impl LanguageImpl for HtmlLanguage {
                 let comment_text = self.get_node_text(node, source);
                 // Truncate long comments
                 if comment_text.len() > 60 {
-                    Some(format!("{}...", &comment_text[..60].trim()))
+                    Some(format!(
+                        "{}...",
+                        truncate_to_char_boundary(&comment_text, 60).trim()
+                    ))
                 } else {
                     Some(comment_text.trim().to_string())
                 }
@@ -676,5 +681,51 @@ describe("Component tests", function() {
         if let Some(footer) = find_element_by_tag(root, "footer") {
             assert!(lang.is_semantic_element(&footer));
         }
+    }
+
+    #[test]
+    fn test_html_signatures_truncate_on_char_boundary() {
+        let lang = HtmlLanguage::new();
+
+        // aria-label attribute whose 40-byte offset lands inside 3-byte '表'
+        let attr_val = format!("{}表tail", "x".repeat(40 - 1 - "aria-label=\"".len()));
+        let elem_source = format!(r#"<div aria-label="{attr_val}">hello</div>"#);
+        let elem_tree = parse_html(&elem_source);
+        let div = get_first_node_of_kind(elem_tree.root_node(), "element").unwrap();
+        let div_start_tag = get_first_node_of_kind(div, "start_tag").unwrap();
+        let div_attrs =
+            lang.extract_attributes_from_start_tag(&div_start_tag, elem_source.as_bytes());
+        assert!(
+            div_attrs.contains("..."),
+            "expected truncated aria-label attr: {div_attrs}"
+        );
+        assert!(!div_attrs.contains('表'));
+
+        // <script> start_tag attribute whose 40-byte offset lands inside '表'
+        let script_attr = format!("{}表tail", "x".repeat(40 - 1 - "id=\"".len()));
+        let script_source = format!(r#"<script id="{script_attr}">console.log(1);</script>"#);
+        let script_tree = parse_html(&script_source);
+        let script = get_first_node_of_kind(script_tree.root_node(), "script_element").unwrap();
+        let start_tag = get_first_node_of_kind(script, "start_tag").unwrap();
+        let extracted =
+            lang.extract_attributes_from_start_tag(&start_tag, script_source.as_bytes());
+        assert!(
+            extracted.contains("..."),
+            "expected truncated script attr: {extracted}"
+        );
+        assert!(!extracted.contains('表'));
+
+        // Comment whose 60-byte offset lands inside '表'
+        let comment_source = format!("<!-- {}表 trailing -->", "x".repeat(60 - 1 - "<!-- ".len()));
+        let comment_tree = parse_html(&comment_source);
+        let comment = get_first_node_of_kind(comment_tree.root_node(), "comment").unwrap();
+        let comment_sig = lang
+            .get_symbol_signature(&comment, comment_source.as_bytes())
+            .unwrap();
+        assert!(
+            comment_sig.ends_with("..."),
+            "expected truncated comment: {comment_sig}"
+        );
+        assert!(!comment_sig.contains('表'));
     }
 }

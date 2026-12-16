@@ -1,4 +1,5 @@
 use super::language_trait::LanguageImpl;
+use crate::utils::text::truncate_to_char_boundary;
 use tree_sitter::{Language as TSLanguage, Node};
 
 /// Implementation of LanguageImpl for Markdown
@@ -88,20 +89,6 @@ impl MarkdownLanguage {
         }
         None
     }
-}
-
-/// Returns the longest prefix of `text` that fits in `max_bytes` and ends on a
-/// UTF-8 char boundary; slicing at a raw byte offset panics when a multi-byte
-/// character straddles it.
-fn truncate_to_char_boundary(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 impl LanguageImpl for MarkdownLanguage {
@@ -522,15 +509,6 @@ describe("test suite", () => {
         );
         assert!(sig.len() <= limit + "...".len());
         assert!(!sig.contains('\u{2014}'));
-    }
-
-    #[test]
-    fn test_truncate_to_char_boundary() {
-        assert_eq!(truncate_to_char_boundary("short", 50), "short");
-        assert_eq!(truncate_to_char_boundary("abcdef", 3), "abc");
-        // The em dash occupies bytes 1..4, so a 2-byte budget backs off to 1.
-        assert_eq!(truncate_to_char_boundary("a\u{2014}b", 2), "a");
-        assert_eq!(truncate_to_char_boundary("a\u{2014}b", 4), "a\u{2014}");
     }
 
     #[test]
