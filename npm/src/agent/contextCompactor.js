@@ -28,8 +28,9 @@ const CONTEXT_LIMIT_ERROR_PATTERNS = [
   'too many tokens',
   'token limit',
   'context limit',
-  'exceed',  // Catches "exceeds", "exceed maximum", etc.
-  'over the limit',
+  'tokens over the limit',
+  'context length exceed',
+  'tokens exceed maximum',
   'maximum tokens'
 ];
 
@@ -46,6 +47,12 @@ export function isContextLimitError(error) {
   // Get error message in various forms
   const errorMessage = (typeof error === 'string' ? error : (error?.message || '')).toLowerCase();
   const errorString = error.toString().toLowerCase();
+
+  // Per-minute quotas and elapsed deadlines are unrelated to input size.
+  const status = error.lastError?.statusCode ?? error.statusCode ?? error.status;
+  if (Number(status) === 429 || /rate[ _-]?limit|tokens per minute|deadline exceeded/.test(errorMessage)) {
+    return false;
+  }
 
   // Check if any pattern matches
   for (const pattern of CONTEXT_LIMIT_ERROR_PATTERNS) {
