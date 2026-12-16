@@ -1619,13 +1619,37 @@ export class ProbeAgent {
       this.retryManager = this._createRetryManager();
     }
 
+    // The SDK can deliver a provider error via onError, then resolve text
+    // with a partial answer or reject steps with a generic no-output error.
+    // Keep the error local to one attempt, including fallback attempts.
+    const runAttempt = async (streamOptions) => {
+      if (!consumeResult) return streamText(streamOptions);
+
+      let streamError;
+      const result = streamText({
+        ...streamOptions,
+        onError: async (event) => {
+          const err = event.error;
+          streamError ??= err instanceof Error
+            ? err
+            : new Error(err?.message || 'The provider reported a stream error');
+          await streamOptions.onError?.(event);
+        }
+      });
+      let value;
+      try {
+        value = await consumeResult(result);
+      } catch (error) {
+        throw streamError ?? error;
+      }
+      if (streamError) throw streamError;
+      return value;
+    };
+
     // If no fallback manager, just use retry with current provider
     if (!this.fallbackManager) {
       return await this.retryManager.executeWithRetry(
-        async () => {
-          const result = streamText({ ...options, abortSignal: controller.signal });
-          return consumeResult ? await consumeResult(result) : result;
-        },
+        () => runAttempt({ ...options, abortSignal: controller.signal }),
         {
           provider: this.apiType,
           model: this.model,
@@ -1664,10 +1688,7 @@ export class ProbeAgent {
         });
 
         return await providerRetryManager.executeWithRetry(
-          async () => {
-            const result = streamText(fallbackOptions);
-            return consumeResult ? await consumeResult(result) : result;
-          },
+          () => runAttempt(fallbackOptions),
           {
             provider: config.provider,
             model: model,
@@ -5341,8 +5362,21 @@ Double-check your response based on the criteria above. If everything looks good
             }
           }
 
-          console.error(`Error during streamText:`, error);
-          finalResult = `Error: Failed to get response from AI model. ${error.message}`;
+          // SDK retry errors wrap the last HTTP failure. Retain its status
+          // without logging request bodies or headers from the SDK object.
+          const failure = error.lastError ?? error;
+          const status = failure.statusCode ?? failure.status;
+          const headers = failure.responseHeaders;
+          const requestId = headers?.['x-request-id'] ?? headers?.['x-tyk-ai-request-id'];
+          if (Number.isInteger(status)) {
+            const id = typeof requestId === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(requestId) ? requestId : undefined;
+            const date = Date.parse(headers?.date);
+            console.error('Provider stream failed:', JSON.stringify({
+              status, requestId: id, responseDate: Number.isFinite(date) ? new Date(date).toISOString() : undefined
+            }));
+          }
+          const http = Number.isInteger(status) && status >= 400 && status <= 599 ? `HTTP ${status}: ` : '';
+          finalResult = `Error: Failed to get response from AI model. ${http}${error.message}`;
           throw new Error(finalResult);
         }
       }

@@ -48,6 +48,17 @@ describe('Context Compactor', () => {
       expect(isContextLimitError(errorString)).toBe(true);
     });
 
+    it.each([
+      'context deadline exceeded',
+      'Rate limit exceeded',
+      'Account spending over the limit',
+      'Token limit exceeded for tokens per minute',
+      { statusCode: 429, message: 'Token limit exceeded' },
+      { lastError: { statusCode: 429 }, message: 'Failed after 3 attempts: token limit exceeded' }
+    ])('does not compact on a provider limit or deadline (%#)', error => {
+      expect(isContextLimitError(error)).toBe(false);
+    });
+
     it('should not match unrelated errors', () => {
       const error = new Error('Network connection failed');
       expect(isContextLimitError(error)).toBe(false);
