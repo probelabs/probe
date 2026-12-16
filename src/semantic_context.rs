@@ -377,53 +377,72 @@ pub fn classify_text_matches_in_block(
     matched_keywords: Option<&Vec<String>>,
     leading_comments: &[SourceComment],
 ) -> Vec<SourceMatch> {
-    let mut matches = Vec::new();
-    let Some(keywords) = matched_keywords else {
-        return matches;
-    };
+    // Visit lines in source order so the lexer only needs to advance. Keep a
+    // bucket per keyword to preserve the JSON order, including duplicate terms.
+    let mut groups: Vec<_> = matched_keywords
+        .into_iter()
+        .flatten()
+        .filter(|word| !word.is_empty())
+        .map(|word| (word.as_str(), word.to_lowercase(), Vec::new()))
+        .collect();
+    if groups.is_empty() {
+        return Vec::new();
+    }
 
-    for keyword in keywords {
-        if keyword.is_empty() {
-            continue;
-        }
-        let needle = keyword.to_lowercase();
-        for (line_idx, line) in code.lines().enumerate() {
-            let haystack = line.to_lowercase();
-            let mut search_start = 0;
-            while let Some(relative_pos) = haystack[search_start..].find(&needle) {
-                let byte_start = search_start + relative_pos;
-                let byte_end = byte_start + needle.len();
-                let line_no = start_line + line_idx;
-                let kind = classify_match_kind_at(code, line_idx, byte_start);
-                let comment_role = if kind == "comment"
-                    && leading_comments
-                        .iter()
-                        .any(|comment| line_no >= comment.start_line && line_no <= comment.end_line)
-                {
-                    Some("leading".to_string())
-                } else {
-                    None
-                };
+    // The JSON caller passes at most one range. Also handle arbitrary
+    // overlapping or unordered ranges without searching them on each line.
+    let mut ranges: Vec<&SourceComment> = Vec::new();
+    if leading_comments.len() > 1 {
+        ranges.extend(leading_comments.iter());
+        ranges.sort_unstable_by_key(|c| c.start_line);
+    }
+    let mut ranges = ranges.into_iter().peekable();
+    let mut leading_until = None;
 
+    let mut state = LexicalState::default();
+    let mut kinds = Vec::new();
+    for (line_idx, line) in code.lines().enumerate() {
+        state.classify_line(line, &mut kinds);
+        let line_no = start_line + line_idx;
+        let haystack = line.to_lowercase();
+        let is_leading = match leading_comments {
+            [] => false,
+            [c] => (c.start_line..=c.end_line).contains(&line_no),
+            _ => {
+                while let Some(c) = ranges.next_if(|c| c.start_line <= line_no) {
+                    leading_until = leading_until.max(Some(c.end_line));
+                }
+                leading_until.is_some_and(|end| line_no <= end)
+            }
+        };
+
+        for (keyword, needle, matches) in &mut groups {
+            for (byte_start, matched) in haystack.match_indices(needle.as_str()) {
+                let byte_end = byte_start + matched.len();
+                // Columns historically refer to the lowercase haystack. Unicode
+                // case conversion can expand it past the original line length.
+                let kind = kinds[byte_start.min(line.len())];
                 matches.push(SourceMatch {
                     text: line
                         .get(byte_start..byte_end)
-                        .unwrap_or(keyword.as_str())
+                        .unwrap_or(keyword)
                         .to_string(),
                     start_line: line_no,
                     start_column: byte_start + 1,
                     end_line: line_no,
                     end_column: byte_end + 1,
-                    kind,
-                    comment_role,
+                    kind: kind.as_str().to_string(),
+                    comment_role: (matches!(kind, MatchKind::Comment) && is_leading)
+                        .then(|| "leading".to_string()),
                 });
-
-                search_start = byte_end;
             }
         }
     }
 
-    matches
+    groups
+        .into_iter()
+        .flat_map(|(_, _, matches)| matches)
+        .collect()
 }
 
 pub fn classify_scope_from_node(
@@ -814,106 +833,91 @@ fn ends_block_comment(trimmed: &str) -> bool {
     trimmed.contains("*/") || trimmed.contains("-->")
 }
 
-fn classify_match_kind_at(code: &str, target_line_idx: usize, target_byte_start: usize) -> String {
-    let mut state = LexicalState::default();
-
-    for (line_idx, line) in code.lines().enumerate() {
-        state.line_comment = false;
-        let stop_at = if line_idx == target_line_idx {
-            Some(target_byte_start)
-        } else {
-            None
-        };
-
-        if scan_line_until(line, stop_at, &mut state) {
-            return if state.block_comment_end.is_some() {
-                "comment".to_string()
-            } else if state.line_comment {
-                "comment".to_string()
-            } else if state.quote.is_some() {
-                "string".to_string()
-            } else {
-                "code".to_string()
-            };
-        }
-    }
-
-    "code".to_string()
+#[derive(Clone, Copy)]
+enum MatchKind {
+    Code,
+    Comment,
+    String,
 }
 
-fn scan_line_until(line: &str, stop_at: Option<usize>, state: &mut LexicalState) -> bool {
-    let mut idx = 0;
-    let line_len = line.len();
-    let stop = stop_at.unwrap_or(line_len).min(line_len);
-
-    while idx < stop {
-        let rest = &line[idx..];
-
-        if let Some(end_marker) = state.block_comment_end {
-            if let Some(end_offset) = rest.find(end_marker) {
-                let end_idx = idx + end_offset + end_marker.len();
-                if end_idx > stop {
-                    return true;
-                }
-                state.block_comment_end = None;
-                idx = end_idx;
-                continue;
-            }
-            return stop_at.is_some();
+impl MatchKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Comment => "comment",
+            Self::String => "string",
         }
-
-        if let Some(quote) = state.quote {
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            if state.escaped {
-                state.escaped = false;
-            } else if ch == '\\' {
-                state.escaped = true;
-            } else if ch == quote {
-                state.quote = None;
-            }
-            idx += ch.len_utf8();
-            continue;
-        }
-
-        if rest.starts_with("//") || rest.starts_with('#') {
-            if stop_at.is_none() {
-                return false;
-            }
-            state.line_comment = true;
-            return true;
-        }
-        if rest.starts_with("/*") {
-            state.block_comment_end = Some("*/");
-            idx += 2;
-            continue;
-        }
-        if rest.starts_with("<!--") {
-            state.block_comment_end = Some("-->");
-            idx += 4;
-            continue;
-        }
-
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        if matches!(ch, '"' | '\'' | '`') {
-            state.quote = Some(ch);
-            state.escaped = false;
-        }
-        idx += ch.len_utf8();
     }
-
-    stop_at.is_some()
 }
 
 #[derive(Default)]
 struct LexicalState {
     block_comment_end: Option<&'static str>,
-    line_comment: bool,
     quote: Option<char>,
     escaped: bool,
+}
+
+impl LexicalState {
+    fn kind(&self) -> MatchKind {
+        if self.block_comment_end.is_some() {
+            MatchKind::Comment
+        } else if self.quote.is_some() {
+            MatchKind::String
+        } else {
+            MatchKind::Code
+        }
+    }
+
+    /// Record the state just before each byte, plus the end-of-line position.
+    /// The first byte of an opening delimiter is still code, the remaining
+    /// bytes are inside it. A closing delimiter is entirely inside its span.
+    fn classify_line(&mut self, line: &str, kinds: &mut Vec<MatchKind>) {
+        kinds.clear();
+        kinds.reserve(line.len() + 1);
+        while kinds.len() < line.len() {
+            let idx = kinds.len();
+            let rest = &line[idx..];
+
+            if let Some(end_marker) = self.block_comment_end {
+                if let Some(offset) = rest.find(end_marker) {
+                    kinds.resize(idx + offset + end_marker.len(), MatchKind::Comment);
+                    self.block_comment_end = None;
+                    continue;
+                }
+                kinds.resize(line.len() + 1, MatchKind::Comment);
+                return;
+            }
+
+            let ch = rest.chars().next().unwrap();
+            if let Some(quote) = self.quote {
+                kinds.resize(idx + ch.len_utf8(), MatchKind::String);
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == quote {
+                    self.quote = None;
+                }
+                continue;
+            }
+
+            kinds.resize(idx + ch.len_utf8(), MatchKind::Code);
+            if rest.starts_with("//") || ch == '#' {
+                kinds.resize(line.len() + 1, MatchKind::Comment);
+                return;
+            } else if rest.starts_with("/*") {
+                self.block_comment_end = Some("*/");
+                kinds.resize(idx + 2, MatchKind::Comment);
+            } else if rest.starts_with("<!--") {
+                self.block_comment_end = Some("-->");
+                kinds.resize(idx + 4, MatchKind::Comment);
+            } else if matches!(ch, '"' | '\'' | '`') {
+                self.quote = Some(ch);
+                self.escaped = false;
+            }
+        }
+        kinds.push(self.kind());
+    }
 }
 
 fn extract_name_after_keyword(line: &str, prefix: &str) -> Option<String> {
@@ -944,6 +948,109 @@ fn normalize_symbol_kind(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lexical_state_before_each_byte_and_at_end_of_line() {
+        // c = code, m = comment, s = string. Each row includes its EOL state.
+        for (code, expected) in [
+            ("//x\r\n#ok\nx", "cmmm cmmm cc"),
+            ("/*x*/a", "cmmmmcc"),
+            ("/*/ \n*/", "cmmmm mmc"),
+            ("<!--\n\n-->xy", "cmmmm m mmmccc"),
+            ("'a\\'b' x", "csssssccc"),
+            ("\"é\"//", "cssscmm"),
+            ("`x\\\n`#`#x", "csss ssscmm"),
+        ] {
+            let mut state = LexicalState::default();
+            let mut kinds = Vec::new();
+            let mut rows = Vec::new();
+            for line in code.lines() {
+                state.classify_line(line, &mut kinds);
+                assert_eq!(kinds.len(), line.len() + 1);
+                rows.push(
+                    kinds
+                        .iter()
+                        .map(|kind| match kind {
+                            MatchKind::Code => 'c',
+                            MatchKind::Comment => 'm',
+                            MatchKind::String => 's',
+                        })
+                        .collect::<String>(),
+                );
+            }
+            assert_eq!(rows.join(" "), expected, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn unsorted_leading_comment_ranges_can_overlap_and_have_gaps() {
+        let comments = [(8, 8), (4, 6), (5, 5)].map(|(start_line, end_line)| SourceComment {
+            kind: "leading".to_owned(),
+            start_line,
+            end_line,
+            text: String::new(),
+        });
+        let matches = classify_text_matches_in_block(
+            &"//x\n".repeat(7),
+            3,
+            Some(&vec!["x".to_owned()]),
+            &comments,
+        );
+        let leading: Vec<_> = matches
+            .iter()
+            .filter(|m| m.comment_role.is_some())
+            .map(|m| m.start_line)
+            .collect();
+        assert_eq!(leading, [4, 5, 6, 8]);
+    }
+
+    #[test]
+    fn match_order_columns_and_roles_survive_case_expansion_and_duplicate_keywords() {
+        let code = "// Foo\n\"foo\" FOO # foo\nİİİ foo\nééé";
+        let comments = leading_comments_from_block(code, 10);
+        let keywords = ["éé", "foo", "", "//", "FOO"].map(String::from).to_vec();
+        let matches = classify_text_matches_in_block(code, 10, Some(&keywords), &comments);
+        let actual: Vec<_> = matches
+            .iter()
+            .map(|m| {
+                assert_eq!(m.start_line, m.end_line);
+                (
+                    m.text.as_str(),
+                    m.start_line,
+                    m.start_column,
+                    m.end_column,
+                    m.kind.as_str(),
+                    m.comment_role.as_deref(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("éé", 13, 1, 5, "code", None),
+            ("Foo", 10, 4, 7, "comment", Some("leading")),
+            ("foo", 11, 2, 5, "string", None),
+            ("FOO", 11, 7, 10, "code", None),
+            ("foo", 11, 13, 16, "comment", None),
+            ("foo", 12, 11, 14, "code", None),
+            ("//", 10, 1, 3, "code", None),
+            ("Foo", 10, 4, 7, "comment", Some("leading")),
+            ("foo", 11, 2, 5, "string", None),
+            ("FOO", 11, 7, 10, "code", None),
+            ("foo", 11, 13, 16, "comment", None),
+            ("FOO", 12, 11, 14, "code", None),
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn dense_single_line_and_multiline_matches_keep_all_hits() {
+        let code = format!("/*{}*/\n{}", "x".repeat(16_384), "x\n".repeat(16_384));
+        let keywords = vec!["x".to_string()];
+        let matches = classify_text_matches_in_block(&code, 1, Some(&keywords), &[]);
+        assert_eq!(matches.len(), 32_768);
+        assert!(matches[..16_384].iter().all(|m| m.kind == "comment"));
+        assert!(matches[16_384..].iter().all(|m| m.kind == "code"));
+        assert_eq!(matches.last().unwrap().start_line, 16_385);
+    }
 
     #[test]
     fn test_classify_text_matches_in_comments_and_strings() {
