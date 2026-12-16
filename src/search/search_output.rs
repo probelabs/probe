@@ -1,6 +1,6 @@
 use anyhow::Result;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1229,96 +1229,164 @@ use crate::language::language_trait::LanguageImpl;
 use crate::language::tree_cache::get_or_parse_tree_pooled;
 use tree_sitter::Node;
 
-/// Helper to get file extension as a &str
-/// Find comments that precede a given node using tree-sitter AST
-fn find_preceding_comments(
-    node: &tree_sitter::Node,
-    source: &str,
-    node_line: usize,
-) -> Vec<(usize, usize, String)> {
-    let mut comments = Vec::new();
-    let source_bytes = source.as_bytes();
-    let source_lines: Vec<&str> = source.lines().collect();
-
-    // Get the root node to search for comments
-    let mut current = *node;
-    while let Some(parent) = current.parent() {
-        current = parent;
-    }
-    let root = current;
-
-    // Find all comment nodes that appear before this node
-    let mut all_comments = Vec::new();
-    let mut cursor = root.walk();
-    find_comment_nodes_with_range(&mut cursor, source_bytes, node_line, &mut all_comments);
-
-    // Sort comments by their line position
-    all_comments.sort_by_key(|(start_line, _, _)| *start_line);
-
-    // Find comments that are actually immediately preceding this node
-    // A comment is considered "immediately preceding" if:
-    // 1. It appears before the target line
-    // 2. There are no non-empty, non-comment lines between the comment and the target node
-    for (comment_start_line, comment_end_line, comment_text) in all_comments {
-        if comment_start_line < node_line {
-            // Check if there are any non-empty, non-comment lines between this comment and the target node
-            let mut is_immediately_preceding = true;
-
-            // Look at all lines between the comment end and the target node
-            for line_num in (comment_end_line + 1)..node_line {
-                if line_num > 0 && line_num <= source_lines.len() {
-                    let line = source_lines[line_num - 1].trim();
-                    // If we find a non-empty line that's not a comment, this comment doesn't immediately precede the target
-                    if !line.is_empty()
-                        && !line.starts_with("//")
-                        && !line.starts_with("/*")
-                        && !line.starts_with("*")
-                    {
-                        is_immediately_preceding = false;
-                        break;
-                    }
-                }
-            }
-
-            // Also check that the comment is within a reasonable distance (max 3 lines)
-            // to avoid associating distant comments
-            if is_immediately_preceding && (node_line - comment_end_line) <= 3 {
-                comments.push((comment_start_line, comment_end_line, comment_text));
-            }
-        }
-    }
-
-    comments
+/// One shared ancestor chain per subtree, even if thousands of rows match.
+/// Parent indices also avoid repeated tree-sitter walks from the root.
+struct OutlineNode<'a> {
+    node: Node<'a>,
+    parent: Option<usize>,
+    depth: usize,
 }
 
-/// Recursively find comment nodes in the AST with their line ranges
-fn find_comment_nodes_with_range(
-    cursor: &mut tree_sitter::TreeCursor,
-    source: &[u8],
-    target_line: usize,
-    comments: &mut Vec<(usize, usize, String)>,
-) {
-    let node = cursor.node();
-    let node_start_line = node.start_position().row + 1;
-    let node_end_line = node.end_position().row + 1;
+#[derive(Default)]
+struct OutlinePaths<'a> {
+    nodes: Vec<OutlineNode<'a>>,
+    deepest: HashMap<usize, usize>,
+}
 
-    // Check if this node is a comment and appears before the target line
-    if is_comment_node(&node) && node_start_line < target_line {
-        if let Ok(comment_text) = node.utf8_text(source) {
-            comments.push((node_start_line, node_end_line, comment_text.to_string()));
-        }
-    }
-
-    // Recursively search children
-    if cursor.goto_first_child() {
-        loop {
-            find_comment_nodes_with_range(cursor, source, target_line, comments);
-            if !cursor.goto_next_sibling() {
+impl<'a> OutlinePaths<'a> {
+    /// A tree cursor visits start and end positions in source order. Finish
+    /// each requested row once we pass it. Nodes sharing the boundary row
+    /// still compete on depth, with the first node winning ties.
+    fn advance(&mut self, pending: &mut &[usize], row: usize, current: Option<usize>) {
+        while let Some(&line) = pending.first() {
+            if line > row {
                 break;
             }
+            if let Some(id) = current {
+                let depth = self.nodes[id].depth;
+                let previous = self.deepest.get(&line).map_or(0, |&i| self.nodes[i].depth);
+                if depth > previous {
+                    self.deepest.insert(line, id);
+                }
+            }
+            if line == row {
+                break;
+            }
+            *pending = &pending[1..];
         }
-        cursor.goto_parent();
     }
+
+    fn ancestors(&self, start: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(start, |&id| self.nodes[id].parent)
+    }
+}
+
+struct OutlineIndex<'a> {
+    paths: OutlinePaths<'a>,
+    comments: HashMap<usize, Vec<Node<'a>>>,
+    source: &'a str,
+    lines: &'a [&'a str],
+    language: &'a dyn LanguageImpl,
+}
+
+impl<'a> OutlineIndex<'a> {
+    fn new(
+        tree: &'a tree_sitter::Tree,
+        language: &'a dyn LanguageImpl,
+        source: &'a str,
+        lines: &'a [&'a str],
+        requested: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let mut rows = Vec::new();
+        for line in requested {
+            rows.push(line);
+            if let Some(next) = documented_line(lines, line) {
+                rows.push(next);
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let mut pending = rows.as_slice();
+        let mut paths = OutlinePaths::default();
+        let mut comments: HashMap<usize, Vec<Node>> = HashMap::new();
+        let mut cursor = tree.walk();
+        let mut stack: Vec<Option<usize>> = Vec::new();
+        loop {
+            let node = cursor.node();
+            let first = node.start_position().row + 1;
+            let last = node.end_position().row + 1;
+            let parent = stack.last().copied().flatten();
+            paths.advance(&mut pending, first, parent);
+            // Ignore the root alone (depth zero), but retain it as an ancestor.
+            let current = pending.first().filter(|&&line| line <= last).map(|_| {
+                let id = paths.nodes.len();
+                paths.nodes.push(OutlineNode {
+                    node,
+                    parent,
+                    depth: stack.len(),
+                });
+                id
+            });
+            stack.push(current);
+            if is_comment_node(&node) {
+                // The previous lookup accepted comments starting before the
+                // target and ending at most three lines before it. Index those
+                // possible targets in source order, including multiline comments.
+                for target in last.max(first + 1)..=last + 3 {
+                    comments.entry(target).or_default().push(node);
+                }
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                let current = stack.pop().flatten();
+                paths.advance(&mut pending, cursor.node().end_position().row + 1, current);
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return Self {
+                        paths,
+                        comments,
+                        source,
+                        lines,
+                        language,
+                    };
+                }
+            }
+        }
+    }
+
+    fn preceding_comments(&self, line: usize) -> Vec<(usize, usize, String)> {
+        let Some(candidates) = self.comments.get(&line) else {
+            return Vec::new();
+        };
+        candidates
+            .iter()
+            .filter_map(|comment| {
+                let end = comment.end_position().row + 1;
+                for row in end + 1..line {
+                    let text = self.lines.get(row - 1).copied().unwrap_or_default().trim();
+                    if !text.is_empty()
+                        && !text.starts_with("//")
+                        && !text.starts_with("/*")
+                        && !text.starts_with('*')
+                    {
+                        return None;
+                    }
+                }
+                let text = comment.utf8_text(self.source.as_bytes()).ok()?;
+                Some((comment.start_position().row + 1, end, text.to_string()))
+            })
+            .collect()
+    }
+}
+
+/// Look ahead past documentation, attributes and blank lines just as the
+/// single-line lookup does. Index the candidate line in the same cursor pass.
+fn documented_line(lines: &[&str], line: usize) -> Option<usize> {
+    let text = lines.get(line.checked_sub(1)?)?.trim();
+    if !text.starts_with("///") && !text.starts_with("/**") {
+        return None;
+    }
+    (line + 1..=(line + 10).min(lines.len())).find(|&next| {
+        let text = lines[next - 1].trim();
+        !text.starts_with("///")
+            && !text.starts_with("/**")
+            && !text.starts_with("#[")
+            && !text.is_empty()
+    })
 }
 
 /// Check if a node represents a comment
@@ -1345,112 +1413,54 @@ fn file_extension(path: &std::path::Path) -> &str {
     path.extension().and_then(|ext| ext.to_str()).unwrap_or("")
 }
 
+fn parse_outline(
+    file_path: &str,
+    source: &str,
+) -> Option<(tree_sitter::Tree, Box<dyn LanguageImpl>)> {
+    let extension = crate::language::factory::effective_extension(
+        std::path::Path::new(file_path),
+        source.lines().next(),
+    );
+    let language = get_language_impl(extension)?;
+    let tree = get_or_parse_tree_pooled(file_path, source, extension).ok()?;
+    Some((tree, language))
+}
+
 pub fn collect_parent_context_for_line(
     file_path: &str,
     line_num: usize,
     source: &str,
 ) -> Vec<crate::models::ParentContext> {
+    let Some((tree, language)) = parse_outline(file_path, source) else {
+        return Vec::new();
+    };
+    let lines: Vec<_> = source.lines().collect();
+    let index = OutlineIndex::new(&tree, language.as_ref(), source, &lines, [line_num]);
+    indexed_parent_context(&index, line_num)
+}
+
+fn indexed_parent_context(
+    index: &OutlineIndex,
+    line_num: usize,
+) -> Vec<crate::models::ParentContext> {
+    let source_lines = index.lines;
+    let language_impl = index.language;
     let mut contexts = Vec::new();
-
-    // Get file extension and language implementation (extensionless shell
-    // scripts resolve via first-line shebang sniffing)
-    let extension = crate::language::factory::effective_extension(
-        std::path::Path::new(file_path),
-        source.lines().next(),
-    );
-    let language_impl = match get_language_impl(extension) {
-        Some(lang) => lang,
-        None => return contexts, // Return empty if can't get language
-    };
-
-    // Parse the tree (using cached tree if available)
-    let tree = match get_or_parse_tree_pooled(file_path, source, extension) {
-        Ok(t) => t,
-        Err(_) => return contexts, // Return empty if can't parse
-    };
-
-    let root_node = tree.root_node();
-
-    // Find the node at the target line
-    let mut target_node = find_node_at_line(&root_node, line_num);
-
-    // Special handling for doc comments: if this line is a comment that precedes a function,
-    // we should find the function it documents and use that as the context
-    if let Some(_node) = target_node {
-        let source_lines: Vec<&str> = source.lines().collect();
-        if line_num > 0 && line_num <= source_lines.len() {
-            let line_content = source_lines[line_num - 1].trim();
-
-            // Check if this is a doc comment (/// or /**)
-            if line_content.starts_with("///") || line_content.starts_with("/**") {
-                if std::env::var("DEBUG").unwrap_or_default() == "1" {
-                    eprintln!(
-                        "DEBUG: Found doc comment at line {}: {}",
-                        line_num, line_content
-                    );
-                }
-                // Look for the next non-comment, non-attribute line to find the function
-                for next_line in line_num + 1..=(line_num + 10).min(source_lines.len()) {
-                    let next_content = source_lines[next_line - 1].trim();
-                    if !next_content.starts_with("///")
-                        && !next_content.starts_with("/**")
-                        && !next_content.starts_with("#[")
-                        && !next_content.is_empty()
-                    {
-                        // This might be the function - find its node
-                        if std::env::var("DEBUG").unwrap_or_default() == "1" {
-                            eprintln!(
-                                "DEBUG: Looking at next line {}: {}",
-                                next_line, next_content
-                            );
-                        }
-                        if let Some(func_node) = find_node_at_line(&root_node, next_line) {
-                            if std::env::var("DEBUG").unwrap_or_default() == "1" {
-                                eprintln!(
-                                    "DEBUG: Found node at line {}: {}",
-                                    next_line,
-                                    func_node.kind()
-                                );
-                            }
-                            // Look for function in the ancestry
-                            let mut current = func_node;
-                            loop {
-                                if matches!(current.kind(), "function_item" | "function_definition")
-                                {
-                                    target_node = Some(current);
-                                    if std::env::var("DEBUG").unwrap_or_default() == "1" {
-                                        eprintln!(
-                                            "DEBUG: Found function node: {} at lines {}-{}",
-                                            current.kind(),
-                                            current.start_position().row + 1,
-                                            current.end_position().row + 1
-                                        );
-                                        eprintln!(
-                                            "DEBUG: Updated target_node for doc comment on line {}",
-                                            line_num
-                                        );
-                                    }
-                                    break;
-                                }
-                                if let Some(parent) = current.parent() {
-                                    current = parent;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        // If we found a function, we're done with this doc comment
-                        if target_node.is_some() {
-                            break;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(target_node) = target_node {
+    let paths = &index.paths;
+    if let Some(&id) = paths.deepest.get(&line_num) {
+        let documented = documented_line(source_lines, line_num)
+            .and_then(|line| paths.deepest.get(&line).copied());
+        let target = paths
+            .ancestors(documented)
+            .find(|&id| {
+                matches!(
+                    paths.nodes[id].node.kind(),
+                    "function_item" | "function_definition"
+                )
+            })
+            .unwrap_or(id);
+        let target_node = paths.nodes[target].node;
+        let ancestors = paths.ancestors(paths.nodes[target].parent);
         if std::env::var("DEBUG").unwrap_or_default() == "1" {
             eprintln!(
                 "DEBUG: Processing contexts for target_node: {} at lines {}-{}",
@@ -1474,7 +1484,6 @@ pub fn collect_parent_context_for_line(
         ) {
             let start_line = target_node.start_position().row + 1;
             let end_line = target_node.end_position().row + 1;
-            let source_lines: Vec<&str> = source.lines().collect();
 
             // For functions, try to find the actual function declaration line
             let context_line = if matches!(
@@ -1548,8 +1557,8 @@ pub fn collect_parent_context_for_line(
 
         // Then traverse up to collect the complete hierarchy
         // This includes ALL structural parents (functions, loops, conditionals, etc.)
-        let mut current = target_node;
-        while let Some(parent) = current.parent() {
+        for id in ancestors {
+            let parent = paths.nodes[id].node;
             let start_line = parent.start_position().row + 1;
             let end_line = parent.end_position().row + 1;
 
@@ -1589,7 +1598,6 @@ pub fn collect_parent_context_for_line(
                 if parent.kind() == "match_arm" {
                     // For match arms, we want to show the complete pattern up to "=> {"
                     // Find where the pattern ends (look for "=>")
-                    let source_lines: Vec<&str> = source.lines().collect();
                     let mut pattern_end_line = start_line;
 
                     for line_idx in start_line..=end_line.min(start_line + 20) {
@@ -1615,7 +1623,7 @@ pub fn collect_parent_context_for_line(
                                     end_line: pattern_end_line,
                                     context_line: source_lines[line_num - 1].to_string(),
                                     preceding_comments: if line_num == start_line {
-                                        find_preceding_comments(&parent, source, start_line)
+                                        index.preceding_comments(start_line)
                                     } else {
                                         Vec::new()
                                     },
@@ -1630,7 +1638,6 @@ pub fn collect_parent_context_for_line(
                         "function_item" | "function_definition" | "method_definition" | "function"
                     ) {
                         // Look for function declaration both backward and forward from the reported start position
-                        let source_lines: Vec<&str> = source.lines().collect();
                         let mut found_line = None;
                         let start_row = parent.start_position().row;
 
@@ -1666,17 +1673,15 @@ pub fn collect_parent_context_for_line(
 
                         // Fallback to the original behavior if we can't find a function declaration
                         let result = found_line.or_else(|| {
-                            source
-                                .lines()
-                                .nth(parent.start_position().row)
+                            source_lines
+                                .get(parent.start_position().row)
                                 .map(|s| s.to_string())
                         });
 
                         result
                     } else {
-                        source
-                            .lines()
-                            .nth(parent.start_position().row)
+                        source_lines
+                            .get(parent.start_position().row)
                             .map(|s| s.to_string())
                     };
 
@@ -1687,8 +1692,7 @@ pub fn collect_parent_context_for_line(
                             .any(|existing| existing.start_line == start_line);
 
                         if !already_exists {
-                            let preceding_comments =
-                                find_preceding_comments(&parent, source, start_line);
+                            let preceding_comments = index.preceding_comments(start_line);
                             contexts.push(crate::models::ParentContext {
                                 node_type: parent.kind().to_string(),
                                 start_line,
@@ -1700,7 +1704,6 @@ pub fn collect_parent_context_for_line(
                     }
                 }
             }
-            current = parent;
         }
     }
 
@@ -1719,26 +1722,57 @@ pub enum OutlineLineType {
     ClosingBrace,      // Should be dimmed
 }
 
-/// Collect all lines to display for outline format with their types
-/// Returns (lines_with_types, closing_brace_contexts) where closing_brace_contexts maps line numbers to ParentContext
+type OutlineLines = (
+    Vec<(usize, OutlineLineType)>,
+    HashMap<usize, crate::models::ParentContext>,
+);
+
+/// Collect lines with display types and closing brace contexts for a single result.
 pub fn collect_outline_lines(
     result: &SearchResult,
     file_path: &str,
     file_cache: &HashMap<PathBuf, Arc<String>>,
-) -> (
-    Vec<(usize, OutlineLineType)>,
-    std::collections::HashMap<usize, crate::models::ParentContext>,
-) {
-    let mut lines = Vec::new();
-    let mut closing_brace_contexts = std::collections::HashMap::new();
+) -> OutlineLines {
+    collect_file_outline_lines(&[result], file_path, file_cache)
+}
 
-    // Get the source file from cache
-    let file_path_buf = PathBuf::from(file_path);
-    let full_source = match file_cache.get(&file_path_buf) {
-        Some(content) => content.as_str(),
-        None => return (lines, closing_brace_contexts),
+/// Both text and XML use one parse, source line table and outline index per file.
+/// Keep per-result context scope: only matches in that result determine shared parents.
+fn collect_file_outline_lines(
+    results: &[&SearchResult],
+    file_path: &str,
+    file_cache: &HashMap<PathBuf, Arc<String>>,
+) -> OutlineLines {
+    let Some(source) = file_cache.get(Path::new(file_path)) else {
+        return OutlineLines::default();
     };
+    let source_lines: Vec<_> = source.lines().collect();
+    let matches: Vec<_> = results.iter().map(|r| outline_matched_lines(r)).collect();
+    let parsed = parse_outline(file_path, source);
+    let index = parsed.as_ref().map(|(tree, language)| {
+        OutlineIndex::new(
+            tree,
+            language.as_ref(),
+            source,
+            &source_lines,
+            matches.iter().flatten().copied(),
+        )
+    });
+    let mut lines = BTreeMap::new();
+    let mut closing = HashMap::new();
+    for (result, matched_lines) in results.iter().zip(matches) {
+        let (result_lines, result_closing) =
+            result_outline(result, &source_lines, index.as_ref(), matched_lines);
+        // Preserve the first display type and last closing context across results.
+        for (line, kind) in result_lines {
+            lines.entry(line).or_insert(kind);
+        }
+        closing.extend(result_closing);
+    }
+    (lines.into_iter().collect(), closing)
+}
 
+fn outline_matched_lines(result: &SearchResult) -> Vec<usize> {
     // Debug: Check if we have matched lines
     if std::env::var("DEBUG").unwrap_or_default() == "1" {
         eprintln!(
@@ -1750,59 +1784,45 @@ pub fn collect_outline_lines(
     }
 
     // Collect matched lines - if we don't have specific matched_lines, find them in the result
-    let matched_lines: Vec<usize> = if let Some(matched_line_indices) = &result.matched_lines {
-        if !matched_line_indices.is_empty() {
-            // Convert matched line indices to absolute line numbers
-            matched_line_indices
-                .iter()
-                .map(|&idx| result.lines.0 + idx)
-                .collect()
-        } else {
-            // If matched_lines is empty, scan the result for actual matches
-            let mut found_lines = Vec::new();
-            if let Some(keywords) = &result.matched_keywords {
-                let result_lines: Vec<&str> = result.code.lines().collect();
-                for (idx, line) in result_lines.iter().enumerate() {
-                    for keyword in keywords {
-                        if line.to_lowercase().contains(&keyword.to_lowercase()) {
-                            found_lines.push(result.lines.0 + idx);
-                            break;
-                        }
-                    }
-                }
-            }
-            if found_lines.is_empty() {
-                vec![result.lines.0]
-            } else {
-                found_lines
+    if let Some(indices) = result
+        .matched_lines
+        .as_ref()
+        .filter(|indices| !indices.is_empty())
+    {
+        return indices.iter().map(|&idx| result.lines.0 + idx).collect();
+    }
+    let mut found_lines = Vec::new();
+    if let Some(keywords) = &result.matched_keywords {
+        let keywords: Vec<_> = keywords.iter().map(|word| word.to_lowercase()).collect();
+        for (idx, line) in result.code.lines().enumerate() {
+            let line = line.to_lowercase();
+            if keywords.iter().any(|keyword| line.contains(keyword)) {
+                found_lines.push(result.lines.0 + idx);
             }
         }
-    } else {
-        // No matched_lines field - scan the result for actual matches
-        let mut found_lines = Vec::new();
-        if let Some(keywords) = &result.matched_keywords {
-            let result_lines: Vec<&str> = result.code.lines().collect();
-            for (idx, line) in result_lines.iter().enumerate() {
-                for keyword in keywords {
-                    if line.to_lowercase().contains(&keyword.to_lowercase()) {
-                        found_lines.push(result.lines.0 + idx);
-                        break;
-                    }
-                }
-            }
-        }
-        if found_lines.is_empty() {
-            vec![result.lines.0]
-        } else {
-            found_lines
-        }
-    };
+    }
+    if found_lines.is_empty() {
+        found_lines.push(result.lines.0);
+    }
+    found_lines
+}
+
+fn result_outline(
+    result: &SearchResult,
+    source_lines: &[&str],
+    index: Option<&OutlineIndex>,
+    matched_lines: Vec<usize>,
+) -> OutlineLines {
+    let mut lines = Vec::new();
+    let mut closing_brace_contexts = HashMap::new();
 
     if !matched_lines.is_empty() {
         // Collect parent contexts for all matched lines
         let mut all_contexts = Vec::new();
         for &line_num in &matched_lines {
-            let contexts = collect_parent_context_for_line(file_path, line_num, full_source);
+            let contexts = index
+                .map(|index| indexed_parent_context(index, line_num))
+                .unwrap_or_default();
             if std::env::var("DEBUG").unwrap_or_default() == "1" {
                 eprintln!(
                     "DEBUG: Parent contexts for line {}: {} contexts found",
@@ -1838,7 +1858,6 @@ pub fn collect_outline_lines(
         }
 
         // Add the function signature lines (from start to opening brace or a few lines)
-        let source_lines: Vec<&str> = full_source.lines().collect();
         let mut sig_end_line = result.lines.0;
 
         // Find where the signature ends (at opening brace or after params)
@@ -1893,7 +1912,6 @@ pub fn collect_outline_lines(
             // TEMPORARILY DISABLED: If this matched line is a comment, also include the code that follows it
             let _disabled = true; // Set to false to re-enable
             if !_disabled {
-                let source_lines: Vec<&str> = full_source.lines().collect();
                 if let Some(line_content) = source_lines.get(line_num - 1) {
                     if is_comment_line(line_content) {
                         // Add up to 3 lines of non-comment code following the comment
@@ -2021,12 +2039,14 @@ pub fn collect_outline_lines(
     // Sort by line number and deduplicate (keeping the most specific type for each line)
     lines.sort_unstable_by_key(|(line, _)| *line);
 
-    // Custom deduplication that preserves the most important line type
-    let mut deduped_lines = Vec::new();
-    let mut seen_lines = std::collections::HashMap::new();
-
+    // Equal line numbers are adjacent, so replacement never needs a linear scan.
+    let mut deduped_lines: Vec<(usize, OutlineLineType)> = Vec::new();
     for (line, line_type) in lines {
-        if let Some(existing_type) = seen_lines.get(&line).copied() {
+        if let Some((_, existing)) = deduped_lines
+            .last_mut()
+            .filter(|(previous, _)| *previous == line)
+        {
+            let existing_type = *existing;
             // Preserve more specific types over generic ones
             let should_replace = match (existing_type, line_type) {
                 // MatchedLine is most important
@@ -2042,28 +2062,13 @@ pub fn collect_outline_lines(
             };
 
             if should_replace {
-                seen_lines.insert(line, line_type);
-                // Find and update existing entry
-                if let Some(pos) = deduped_lines.iter().position(|(l, _)| *l == line) {
-                    deduped_lines[pos] = (line, line_type);
-                }
+                *existing = line_type;
             }
         } else {
-            seen_lines.insert(line, line_type);
             deduped_lines.push((line, line_type));
         }
     }
-
-    deduped_lines.sort_unstable_by_key(|(line, _)| *line);
-
-    // Pass block info to the contexts for gap analysis
-    let mut enhanced_closing_brace_contexts = std::collections::HashMap::new();
-    for (line_num, context) in closing_brace_contexts {
-        // We'll determine if this block has gaps during rendering
-        enhanced_closing_brace_contexts.insert(line_num, context);
-    }
-
-    (deduped_lines, enhanced_closing_brace_contexts)
+    (deduped_lines, closing_brace_contexts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2090,6 +2095,19 @@ pub fn render_outline_lines(
         None => return,
     };
     let source_lines: Vec<&str> = source.lines().collect();
+
+    // Compile once per file, retaining replacement order and quoted case sensitivity.
+    let highlights: Vec<_> = keywords
+        .iter()
+        .flatten()
+        .filter_map(|keyword| {
+            let pattern = match keyword.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                Some(exact) => regex::escape(exact),
+                None => format!(r"(?i){}", regex::escape(keyword)),
+            };
+            Regex::new(&format!("({pattern})")).ok()
+        })
+        .collect();
 
     // Get the last displayed line for this file, defaulting to 0 if first time
     let mut last_displayed = *last_displayed_per_file.get(file_path).unwrap_or(&0);
@@ -2147,23 +2165,14 @@ pub fn render_outline_lines(
         if line_num > 0 && line_num <= source_lines.len() {
             let mut line_content = source_lines[line_num - 1].to_string();
 
-            // Apply keyword highlighting for all line types (not just matched lines)
-            // This ensures function signatures and other contexts with keywords are highlighted
-            if let Some(keywords) = keywords {
-                for keyword in keywords {
-                    let pattern = if keyword.starts_with('"') && keyword.ends_with('"') {
-                        regex::escape(&keyword[1..keyword.len() - 1])
-                    } else {
-                        format!(r"(?i){}", regex::escape(keyword))
-                    };
-                    if let Ok(re) = Regex::new(&format!("({})", pattern)) {
-                        line_content = re
-                            .replace_all(&line_content, |caps: &regex::Captures| {
-                                use colored::*;
-                                caps[1].bright_yellow().bold().to_string()
-                            })
-                            .to_string();
-                    }
+            for re in &highlights {
+                if let std::borrow::Cow::Owned(replaced) =
+                    re.replace_all(&line_content, |caps: &regex::Captures| {
+                        use colored::*;
+                        caps[1].bright_yellow().bold().to_string()
+                    })
+                {
+                    line_content = replaced;
                 }
             }
 
@@ -2241,63 +2250,6 @@ fn find_shared_parent_context(
     }
 
     shared
-}
-
-/// Find the deepest tree-sitter node at a specific line number using cursor traversal
-fn find_node_at_line<'a>(node: &'a Node<'a>, target_line: usize) -> Option<Node<'a>> {
-    let mut cursor = node.walk();
-    let mut best_match = None;
-    let mut best_depth = 0;
-
-    // Use cursor to avoid lifetime issues
-    traverse_for_line(
-        &mut cursor,
-        target_line,
-        &mut best_match,
-        &mut best_depth,
-        0,
-    );
-
-    best_match
-}
-
-/// Helper function to traverse tree with cursor and find the deepest node at target line
-fn traverse_for_line<'a>(
-    cursor: &mut tree_sitter::TreeCursor<'a>,
-    target_line: usize,
-    best_match: &mut Option<Node<'a>>,
-    best_depth: &mut usize,
-    current_depth: usize,
-) {
-    let node = cursor.node();
-    let node_start = node.start_position().row + 1;
-    let node_end = node.end_position().row + 1;
-
-    // Check if this node contains the target line
-    if node_start <= target_line && target_line <= node_end {
-        // This is a candidate - check if it's deeper than current best
-        if current_depth > *best_depth {
-            *best_match = Some(node);
-            *best_depth = current_depth;
-        }
-
-        // Traverse children
-        if cursor.goto_first_child() {
-            loop {
-                traverse_for_line(
-                    cursor,
-                    target_line,
-                    best_match,
-                    best_depth,
-                    current_depth + 1,
-                );
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-            cursor.goto_parent();
-        }
-    }
 }
 
 /// Check if a node represents a contextual parent (control structures, functions, etc.)
@@ -2695,8 +2647,16 @@ fn format_and_print_outline_results(
     // or unavailable.
     let mut files: Vec<(String, Vec<&SearchResult>)> = files_map.into_iter().collect();
     files.sort_by(|a, b| {
-        let rank_a = a.1.iter().filter_map(|r| r.rank).min().unwrap_or(usize::MAX);
-        let rank_b = b.1.iter().filter_map(|r| r.rank).min().unwrap_or(usize::MAX);
+        let rank_a =
+            a.1.iter()
+                .filter_map(|r| r.rank)
+                .min()
+                .unwrap_or(usize::MAX);
+        let rank_b =
+            b.1.iter()
+                .filter_map(|r| r.rank)
+                .min()
+                .unwrap_or(usize::MAX);
         rank_a.cmp(&rank_b).then_with(|| a.0.cmp(&b.0))
     });
 
@@ -2735,13 +2695,6 @@ fn format_and_print_outline_results(
         println!("{} {}", "File:".dimmed(), file_path.bold());
         println!();
 
-        // Track lines for this entire file
-        let mut all_lines_for_file: Vec<(usize, OutlineLineType)> = Vec::new();
-        let mut all_closing_brace_contexts: std::collections::HashMap<
-            usize,
-            crate::models::ParentContext,
-        > = std::collections::HashMap::new();
-
         // Collect all matched keywords from all results for this file
         let mut all_keywords: Option<Vec<String>> = None;
         for result in file_results {
@@ -2759,59 +2712,8 @@ fn format_and_print_outline_results(
             }
         }
 
-        // Process each result and collect all lines to display
-        for result in file_results {
-            // Collect lines for this result
-            let (lines_to_display, closing_brace_contexts) =
-                collect_outline_lines(result, &result.file, file_cache);
-
-            // Merge into the file-level collections
-            for line in lines_to_display {
-                if !all_lines_for_file.iter().any(|(l, _)| *l == line.0) {
-                    all_lines_for_file.push(line);
-                }
-            }
-
-            for (line_num, context) in closing_brace_contexts {
-                all_closing_brace_contexts.insert(line_num, context);
-            }
-        }
-
-        // Sort all lines for this file by line number
-        all_lines_for_file.sort_by_key(|(line, _)| *line);
-
-        // Remove duplicates, keeping the most important line type
-        let mut deduped_lines = Vec::new();
-        let mut seen_lines = std::collections::HashMap::new();
-
-        for (line, line_type) in all_lines_for_file {
-            if let Some(existing_type) = seen_lines.get(&line).copied() {
-                // Preserve more specific types over generic ones
-                let should_replace = match (existing_type, line_type) {
-                    // MatchedLine is most important
-                    (_, OutlineLineType::MatchedLine) => true,
-                    (OutlineLineType::MatchedLine, _) => false,
-                    // FunctionSignature is more important than context
-                    (OutlineLineType::ParentContext, OutlineLineType::FunctionSignature) => true,
-                    (OutlineLineType::NestedContext, OutlineLineType::FunctionSignature) => true,
-                    (OutlineLineType::FunctionSignature, OutlineLineType::ParentContext) => false,
-                    (OutlineLineType::FunctionSignature, OutlineLineType::NestedContext) => false,
-                    // Keep first occurrence otherwise
-                    _ => false,
-                };
-
-                if should_replace {
-                    seen_lines.insert(line, line_type);
-                    // Find and update existing entry
-                    if let Some(pos) = deduped_lines.iter().position(|(l, _)| *l == line) {
-                        deduped_lines[pos] = (line, line_type);
-                    }
-                }
-            } else {
-                seen_lines.insert(line, line_type);
-                deduped_lines.push((line, line_type));
-            }
-        }
+        let (deduped_lines, all_closing_brace_contexts) =
+            collect_file_outline_lines(file_results, file_path, file_cache);
 
         // IMPORTANT: These must be per-file to avoid cross-file interference
         let mut displayed_lines_for_this_file: std::collections::HashSet<usize> =
@@ -2888,8 +2790,16 @@ fn format_and_print_outline_xml_results(
     // or unavailable.
     let mut files: Vec<(String, Vec<&SearchResult>)> = files_map.into_iter().collect();
     files.sort_by(|a, b| {
-        let rank_a = a.1.iter().filter_map(|r| r.rank).min().unwrap_or(usize::MAX);
-        let rank_b = b.1.iter().filter_map(|r| r.rank).min().unwrap_or(usize::MAX);
+        let rank_a =
+            a.1.iter()
+                .filter_map(|r| r.rank)
+                .min()
+                .unwrap_or(usize::MAX);
+        let rank_b =
+            b.1.iter()
+                .filter_map(|r| r.rank)
+                .min()
+                .unwrap_or(usize::MAX);
         rank_a.cmp(&rank_b).then_with(|| a.0.cmp(&b.0))
     });
 
@@ -2899,66 +2809,8 @@ fn format_and_print_outline_xml_results(
     }
 
     for (file_path, file_results) in files.iter() {
-        // Collect all lines to display for this file
-        let mut all_lines_for_file = Vec::new();
-        let mut all_closing_brace_contexts = std::collections::HashMap::new();
-
-        // Process each result and collect all lines to display
-        for result in file_results {
-            // Collect lines for this result
-            let (lines_to_display, closing_brace_contexts) =
-                collect_outline_lines(result, &result.file, file_cache);
-
-            // Merge into the file-level collections
-            for line in lines_to_display {
-                if !all_lines_for_file.iter().any(|(l, _)| *l == line.0) {
-                    all_lines_for_file.push(line);
-                }
-            }
-
-            for (line_num, context) in closing_brace_contexts {
-                all_closing_brace_contexts.insert(line_num, context);
-            }
-        }
-
-        // Sort all lines for this file by line number
-        all_lines_for_file.sort_by_key(|(line, _)| *line);
-
-        // Remove duplicates, keeping the most important line type
-        let mut deduped_lines = Vec::new();
-        let mut seen_lines = std::collections::HashMap::new();
-
-        for (line, line_type) in all_lines_for_file {
-            if let Some(existing_type) = seen_lines.get(&line).copied() {
-                // Preserve more specific types over generic ones
-                let should_replace = match (existing_type, line_type) {
-                    // MatchedLine is most important
-                    (_, OutlineLineType::MatchedLine) => true,
-                    (OutlineLineType::MatchedLine, _) => false,
-                    // FunctionSignature is more important than context
-                    (OutlineLineType::ParentContext, OutlineLineType::FunctionSignature) => true,
-                    (OutlineLineType::NestedContext, OutlineLineType::FunctionSignature) => true,
-                    (OutlineLineType::FunctionSignature, OutlineLineType::ParentContext) => false,
-                    (OutlineLineType::FunctionSignature, OutlineLineType::NestedContext) => false,
-                    // Keep first occurrence otherwise
-                    _ => false,
-                };
-
-                if should_replace {
-                    seen_lines.insert(line, line_type);
-                    // Find and update existing entry
-                    if let Some(pos) = deduped_lines.iter().position(|(l, _)| *l == line) {
-                        deduped_lines[pos] = (line, line_type);
-                    }
-                }
-            } else {
-                seen_lines.insert(line, line_type);
-                deduped_lines.push((line, line_type));
-            }
-        }
-
-        // Sort deduped lines by line number for final output
-        deduped_lines.sort_by_key(|(line, _)| *line);
+        let (deduped_lines, all_closing_brace_contexts) =
+            collect_file_outline_lines(file_results, file_path, file_cache);
 
         // Generate the XML content for this file
         let xml_content = generate_outline_xml_content(
@@ -3111,6 +2963,135 @@ fn generate_outline_xml_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_index_matches_single_line_depth_first_lookup() {
+        // Reference the previous deepest-on-this-row lookup, including its
+        // first-sibling tie break and the root-only case.
+        fn visit<'a>(
+            node: Node<'a>,
+            row: usize,
+            depth: usize,
+            best: &mut (usize, Option<Node<'a>>),
+        ) {
+            if node.start_position().row <= row && row <= node.end_position().row {
+                if depth > best.0 {
+                    *best = (depth, Some(node));
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    visit(child, row, depth + 1, best);
+                }
+            }
+        }
+        for (file, source) in [
+            (
+                "outline-index.yaml",
+                "a:\n  key: [first, second]\n  nested:\n    - value\nb: true\n",
+            ),
+            (
+                "outline-index.rs",
+                "fn first() { call(); call(); }\n\nfn second() {\n    nested(call());\n}\n",
+            ),
+        ] {
+            let (tree, language) = parse_outline(file, source).unwrap();
+            let lines: Vec<_> = source.lines().collect();
+            let index = OutlineIndex::new(
+                &tree,
+                language.as_ref(),
+                source,
+                &lines,
+                1..=lines.len() + 2,
+            );
+            for line in 1..=lines.len() + 2 {
+                let mut path: Vec<_> = index
+                    .paths
+                    .ancestors(index.paths.deepest.get(&line).copied())
+                    .map(|id| index.paths.nodes[id].node)
+                    .collect();
+                path.reverse();
+                let mut best = (0, None);
+                visit(tree.root_node(), line - 1, 0, &mut best);
+                assert_eq!(path.last().copied(), best.1, "{file} line {line}");
+                for pair in path.windows(2) {
+                    assert_eq!(pair[1].parent(), Some(pair[0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outline_comments_preserve_order_distance_and_intervening_code() {
+        let source = "// distant\n/* a\n * b\n */\n// near\n\nfunction f() {}\n// blocked\nconst x = 1;\nfunction g() {}";
+        let (tree, language) = parse_outline("outline-comments.js", source).unwrap();
+        let lines: Vec<_> = source.lines().collect();
+        let index = OutlineIndex::new(&tree, language.as_ref(), source, &lines, [7, 10]);
+        assert_eq!(
+            index.preceding_comments(7),
+            vec![
+                (2, 4, "/* a\n * b\n */".to_string()),
+                (5, 5, "// near".to_string())
+            ]
+        );
+        assert!(index.preceding_comments(10).is_empty());
+    }
+
+    #[test]
+    fn outline_doc_comment_indexes_unmatched_function_after_attributes() {
+        let source = "/// First\n/// Second\n#[inline]\nfn documented() {\n    call();\n}\n";
+        let parents = collect_parent_context_for_line("outline-doc.rs", 1, source);
+        assert!(parents.iter().any(|context| {
+            context.node_type == "function_item" && context.start_line == 4 && context.end_line == 6
+        }));
+    }
+
+    #[test]
+    fn outline_dense_yaml_retains_all_matches_across_results() {
+        let file = "outline-dense.yaml";
+        let source: String = (1..=1024).map(|n| format!("key{n}: value\n")).collect();
+        let cache = HashMap::from([(PathBuf::from(file), Arc::new(source))]);
+        let first = SearchResult {
+            file: file.to_string(),
+            lines: (1, 512),
+            node_type: "block_mapping".to_string(),
+            code: String::new(),
+            symbol_signature: None,
+            matched_by_filename: None,
+            rank: None,
+            score: None,
+            tfidf_score: None,
+            tfidf_rank: None,
+            bm25_score: None,
+            bm25_rank: None,
+            combined_score_rank: None,
+            new_score: None,
+            hybrid2_rank: None,
+            file_unique_terms: None,
+            file_total_matches: None,
+            file_match_rank: None,
+            block_unique_terms: None,
+            block_total_matches: None,
+            parent_file_id: None,
+            block_id: None,
+            matched_lines: Some((0..512).collect()),
+            matched_keywords: None,
+            tokenized_content: None,
+            lsp_info: None,
+            parent_context: None,
+        };
+        let second = SearchResult {
+            lines: (513, 1024),
+            ..first.clone()
+        };
+        let (lines, closing) = collect_file_outline_lines(&[&first, &second], file, &cache);
+        assert_eq!(
+            lines,
+            (1..=1024)
+                .map(|line| (line, OutlineLineType::MatchedLine))
+                .collect::<Vec<_>>()
+        );
+        assert!(closing.is_empty());
+    }
 
     #[test]
     fn test_get_comment_prefix() {

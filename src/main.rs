@@ -387,7 +387,9 @@ fn handle_search(params: SearchParams) -> Result<()> {
                     println!("  - Keep --exact for precise, single-term symbol lookups (e.g. an exact function or variable name)");
                 } else {
                     println!("💡 Tips to improve your search:");
-                    println!("  - Try synonyms or related terms (e.g., \"fetch\" instead of \"get\")");
+                    println!(
+                        "  - Try synonyms or related terms (e.g., \"fetch\" instead of \"get\")"
+                    );
                     println!("  - Use broader terms without AND operators");
                     println!("  - Check spelling of function/class names");
                     println!("  - Remove file type filters to search all files");
@@ -470,26 +472,27 @@ fn handle_search(params: SearchParams) -> Result<()> {
                     let mut file_matches: HashMap<String, (HashSet<String>, usize)> =
                         HashMap::new();
 
+                    // Dense matches can skip thousands of blocks from the same file.
+                    // Resolve each path once, preserving the fallback for missing files.
+                    let cwd = std::env::current_dir().ok();
+                    let mut relative_paths = HashMap::new();
                     for skipped in &limited_results.skipped_files {
-                        // Convert to relative path
-                        let relative_path =
-                            if let Ok(abs_path) = std::fs::canonicalize(&skipped.file) {
-                                if let Ok(current_dir) = std::env::current_dir() {
-                                    if let Ok(rel) = abs_path.strip_prefix(&current_dir) {
-                                        rel.to_string_lossy().to_string()
-                                    } else {
-                                        skipped.file.clone()
-                                    }
-                                } else {
-                                    skipped.file.clone()
-                                }
-                            } else {
-                                skipped.file.clone()
-                            };
-
-                        let entry = file_matches
-                            .entry(relative_path)
-                            .or_insert((HashSet::new(), 0));
+                        let relative_path = relative_paths
+                            .entry(skipped.file.as_str())
+                            .or_insert_with(|| {
+                                cwd.as_ref()
+                                    .and_then(|dir| {
+                                        let abs = std::fs::canonicalize(&skipped.file).ok()?;
+                                        Some(
+                                            abs.strip_prefix(dir)
+                                                .ok()?
+                                                .to_string_lossy()
+                                                .into_owned(),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| skipped.file.clone())
+                            });
+                        let entry = file_matches.entry(relative_path.clone()).or_default();
 
                         // Count unique terms (unique matches)
                         if let Some(keywords) = &skipped.matched_keywords {

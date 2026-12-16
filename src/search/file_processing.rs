@@ -77,6 +77,62 @@ pub struct FileProcessingParams<'a> {
     pub lsp: bool,
 }
 
+/// A filename match may mark every line in a file. Index the hits once rather
+/// than rescanning all of them for every AST block and fallback window.
+struct LineMatchIndex {
+    by_term: Vec<(usize, Vec<usize>)>,
+    all_lines: Vec<usize>,
+}
+
+impl LineMatchIndex {
+    fn new(term_matches: &HashMap<usize, HashSet<usize>>) -> Self {
+        let mut by_term = Vec::with_capacity(term_matches.len());
+        let mut all_lines = Vec::new();
+        for (&term, lines) in term_matches {
+            let mut sorted: Vec<_> = lines.iter().copied().collect();
+            sorted.sort_unstable();
+            all_lines.extend_from_slice(&sorted);
+            by_term.push((term, sorted));
+        }
+        all_lines.sort_unstable();
+        all_lines.dedup();
+        Self { by_term, all_lines }
+    }
+
+    fn terms_in(&self, (start, end): (usize, usize)) -> HashSet<usize> {
+        self.by_term
+            .iter()
+            .filter_map(|(term, lines)| {
+                let first = lines.partition_point(|&line| line < start);
+                lines.get(first).filter(|&&line| line <= end).map(|_| *term)
+            })
+            .collect()
+    }
+
+    /// Only materialize code and tokenize if the AST accepts this span.
+    /// Return the term IDs for keyword reporting, including filename hits.
+    fn accepted_terms(
+        &self,
+        span: (usize, usize),
+        plan: &crate::search::query::QueryPlan,
+        debug_mode: bool,
+    ) -> Option<HashSet<usize>> {
+        if plan.is_simple_query && self.by_term.is_empty() {
+            return None;
+        }
+        let terms = self.terms_in(span);
+        evaluate_block_terms(span, &terms, plan, debug_mode).then_some(terms)
+    }
+
+    /// SearchResult uses sorted, distinct, zero-based offsets within the block.
+    fn relative_lines(&self, (start, end): (usize, usize)) -> Option<Vec<usize>> {
+        let first = self.all_lines.partition_point(|&line| line < start);
+        let tail = &self.all_lines[first..];
+        let count = tail.partition_point(|&line| line <= end);
+        (count > 0).then(|| tail[..count].iter().map(|&line| line - start).collect())
+    }
+}
+
 /// Evaluate whether a block of lines satisfies a complex AST query
 /// using the 'evaluate' method in `elastic_query::Expr`. We assume
 /// the 'term_matches' map uses the same indexing as the AST's QueryPlan term_indices.
@@ -87,22 +143,28 @@ pub fn filter_code_block_with_ast(
     plan: &crate::search::query::QueryPlan,
     debug_mode: bool,
 ) -> bool {
-    // PHASE 3C OPTIMIZATION: Early termination for simple queries
+    // A single span doesn't benefit from building and sorting a reusable index.
     if plan.is_simple_query && term_matches.is_empty() {
         return false;
     }
+    let matched_terms = term_matches
+        .iter()
+        .filter_map(|(&term, lines)| {
+            lines
+                .iter()
+                .any(|&line| block_lines.0 <= line && line <= block_lines.1)
+                .then_some(term)
+        })
+        .collect();
+    evaluate_block_terms(block_lines, &matched_terms, plan, debug_mode)
+}
 
-    // Gather matched term indices for this block
-    let mut matched_terms = HashSet::new();
-    for (&term_idx, lines) in term_matches {
-        if lines
-            .iter()
-            .any(|&l| l >= block_lines.0 && l <= block_lines.1)
-        {
-            matched_terms.insert(term_idx);
-        }
-    }
-
+fn evaluate_block_terms(
+    block_lines: (usize, usize),
+    matched_terms: &HashSet<usize>,
+    plan: &crate::search::query::QueryPlan,
+    debug_mode: bool,
+) -> bool {
     if debug_mode {
         println!(
             "DEBUG: Checking for terms in block {}-{}",
@@ -135,7 +197,7 @@ pub fn filter_code_block_with_ast(
     }
 
     // PHASE 3C OPTIMIZATION: Use fast path evaluation
-    if let Some(result) = plan.ast.evaluate_fast_path(&matched_terms, plan) {
+    if let Some(result) = plan.ast.evaluate_fast_path(matched_terms, plan) {
         if debug_mode {
             println!(
                 "DEBUG: Fast path evaluation for block {}-{}: {}",
@@ -177,7 +239,7 @@ pub fn filter_code_block_with_ast(
     // PHASE 3C OPTIMIZATION: Use cached evaluation when possible
     // Note: We can't use mutable reference in filter_code_block_with_ast,
     // so we fall back to regular evaluation here
-    let result = plan.ast.evaluate(&matched_terms, &plan.term_indices, false);
+    let result = plan.ast.evaluate(matched_terms, &plan.term_indices, false);
 
     if debug_mode {
         println!("DEBUG: ===== EVALUATION RESULT =====");
@@ -412,15 +474,14 @@ fn determine_fallback_node_type(line: &str, extension: Option<&str>) -> String {
     // stands alone — not glued inside identifiers or dotted paths like
     // `org.gnome.desktop.interface` in shell one-liners. Unsupported
     // languages keep the legacy substring behavior for text search.
-    let class_like =
-        if extension.is_some_and(|ext| {
-            crate::language::factory::get_language_impl(ext).is_some()
-        }) {
-            contains_standalone_keyword(trimmed, "class")
-                || contains_standalone_keyword(trimmed, "interface")
-        } else {
-            trimmed.contains("class ") || trimmed.contains("interface ")
-        };
+    let class_like = if extension
+        .is_some_and(|ext| crate::language::factory::get_language_impl(ext).is_some())
+    {
+        contains_standalone_keyword(trimmed, "class")
+            || contains_standalone_keyword(trimmed, "interface")
+    } else {
+        trimmed.contains("class ") || trimmed.contains("interface ")
+    };
 
     if class_like
         || (trimmed.contains("struct ")
@@ -461,6 +522,7 @@ fn determine_fallback_node_type(line: &str, extension: Option<&str>) -> String {
 
 /// Batch processing context for uncovered lines optimization
 struct BatchProcessingContext<'a> {
+    match_index: &'a LineMatchIndex,
     uncovered_lines: &'a [usize],
     covered_lines: &'a mut HashSet<usize>,
     lines: &'a [&'a str],
@@ -472,19 +534,7 @@ struct BatchProcessingContext<'a> {
     debug_mode: bool,
 }
 
-/// ENHANCED BATCH OPTIMIZATION: Process uncovered lines with advanced batching for improved performance
-///
-/// This function implements an enhanced batch processing approach that can improve performance by 3-5 seconds:
-///
-/// 1. **Smart Context Window Merging**: Uses aggressive merging with optimized gap detection
-/// 2. **Pre-filtering Optimization**: Skip contexts unlikely to contain query terms early
-/// 3. **Batch Tokenization Cache**: Pre-tokenize and cache unique context windows
-/// 4. **Single Parser Creation**: Create one parser per file instead of per line
-/// 5. **Reduced Vocabulary Loading**: Load vocabulary once for all compound word processing
-/// 6. **Optimized Memory Locality**: Process merged context windows in sequence for better cache performance
-/// 7. **Early Termination Detection**: Skip processing lines already covered by merged contexts
-///
-/// The function maintains full backward compatibility with the original individual processing.
+/// Merge overlapping fallback windows and check their terms before tokenizing.
 fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     if ctx.uncovered_lines.is_empty() {
         return;
@@ -523,16 +573,17 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         .map(|s| s.to_lowercase())
         .collect();
 
-    // Pre-create a basic text representation for pre-filtering (optimization)
-    let file_text_lower = ctx.lines.join("\n").to_lowercase();
-    let has_potential_matches = query_terms_lower
-        .iter()
-        .any(|term| file_text_lower.contains(term));
-
-    if !has_potential_matches && ctx.debug_mode {
-        println!("DEBUG: SMART MERGING: No query terms found in file content, processing minimal contexts");
+    if ctx.debug_mode {
+        let file_text_lower = ctx.lines.join("\n").to_lowercase();
+        if !query_terms_lower
+            .iter()
+            .any(|term| file_text_lower.contains(term))
+        {
+            println!("DEBUG: SMART MERGING: No query terms found in file content, processing minimal contexts");
+        }
     }
 
+    let skip_test_file = !ctx.params.allow_tests && is_test_file(ctx.params.path);
     // Step 1: Generate all potential context windows with pre-filtering
     for &line_num in ctx.uncovered_lines {
         // Skip if line is already covered by previous processing
@@ -544,7 +595,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         }
 
         // Skip fallback context for test files if allow_tests is false
-        if !ctx.params.allow_tests && is_test_file(ctx.params.path) {
+        if skip_test_file {
             if ctx.debug_mode {
                 println!(
                     "DEBUG: Skipping fallback context for test file: {:?}",
@@ -619,7 +670,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     for (line_num, context_start, context_end, context_start_idx, context_end_idx) in
         context_windows
     {
-        match current_window {
+        match current_window.as_mut() {
             None => {
                 // First window
                 current_window = Some((
@@ -630,33 +681,20 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                     context_end_idx,
                 ));
             }
-            Some((
-                ref mut lines,
-                current_start,
-                current_end,
-                current_start_idx,
-                current_end_idx,
-            )) => {
+            Some((lines, _, current_end, _, current_end_idx)) => {
                 // ENHANCED MERGING: More aggressive gap detection
-                let gap = if context_start > current_end {
-                    context_start - current_end - 1
+                let gap = if context_start > *current_end {
+                    context_start - *current_end - 1
                 } else {
                     0 // Overlapping
                 };
 
                 // Merge if overlapping, adjacent, or within dynamic threshold
-                if context_start <= current_end + dynamic_merge_threshold {
+                if context_start <= *current_end + dynamic_merge_threshold {
                     // SMART MERGING: Extend current window and track all original lines
                     lines.push(line_num);
-                    let new_end = std::cmp::max(current_end, context_end);
-                    let new_end_idx = std::cmp::max(current_end_idx, context_end_idx);
-                    current_window = Some((
-                        lines.clone(),
-                        current_start,
-                        new_end,
-                        current_start_idx,
-                        new_end_idx,
-                    ));
+                    *current_end = (*current_end).max(context_end);
+                    *current_end_idx = (*current_end_idx).max(context_end_idx);
 
                     if ctx.debug_mode && gap > 1 {
                         println!("DEBUG: SMART MERGING: Merged contexts with gap of {gap} lines (threshold: {dynamic_merge_threshold})");
@@ -703,23 +741,24 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         }
     }
 
-    // TOKENIZATION CACHE: Pre-tokenize and cache unique context windows for reuse
-    let mut tokenization_cache: std::collections::HashMap<(usize, usize), Vec<String>> =
-        std::collections::HashMap::new();
-
     // PHASE 3A OPTIMIZATION: Pre-allocate results vector with estimated capacity
     // This avoids vector reallocation during result creation
     let estimated_results = merged_windows.len();
     ctx.results.reserve(estimated_results);
 
-    // Step 3: Process merged context windows in batch with tokenization caching
+    // Merged windows are disjoint. Tokenize each accepted window only once.
     for (original_lines, context_start, context_end, context_start_idx, context_end_idx) in
         merged_windows
     {
-        // Extract the context lines using 0-based indices (BATCH OPTIMIZATION: single extraction per merged window)
-        let context_code = ctx.lines[context_start_idx..=context_end_idx]
-            .to_vec()
-            .join("\n");
+        let span = (context_start, context_end);
+        ctx.covered_lines.extend(context_start..=context_end);
+        let Some(matched_term_indices) =
+            ctx.match_index
+                .accepted_terms(span, ctx.params.query_plan, ctx.debug_mode)
+        else {
+            continue;
+        };
+        let context_code = ctx.lines[context_start_idx..=context_end_idx].join("\n");
 
         // Determine node type based on the first original line (for consistency with original behavior)
         let primary_line = original_lines[0];
@@ -759,10 +798,6 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                         "DEBUG: Filtering out merged context window at lines {context_start}-{context_end} (contains test function)"
                     );
                 }
-                // Mark lines as covered to prevent further processing
-                for line in context_start..=context_end {
-                    ctx.covered_lines.insert(line);
-                }
                 continue;
             }
         }
@@ -796,12 +831,6 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                     "DEBUG: AGGRESSIVE PRE-FILTERING: Context {context_start}-{context_end} contains no query terms, skipping expensive processing"
                 );
             }
-            // PHASE 3A OPTIMIZATION: Mark lines as covered even when skipping
-            // This prevents redundant processing in subsequent operations
-            for line in context_start..=context_end {
-                ctx.covered_lines.insert(line);
-            }
-            // Skip this context entirely - no point in tokenizing or processing it further
             continue;
         }
 
@@ -817,72 +846,16 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
             }
         }
 
-        // TOKENIZATION CACHE: Check cache first to avoid redundant tokenization
-        let cache_key = (context_start_idx, context_end_idx);
-        let context_terms = if let Some(cached_terms) = tokenization_cache.get(&cache_key) {
-            if ctx.debug_mode {
-                println!("DEBUG: TOKENIZATION CACHE: Using cached tokenization for context {context_start}-{context_end}");
-            }
-            cached_terms.clone()
-        } else {
-            // BATCH OPTIMIZATION: Single tokenization per merged context window (major performance gain)
-            // PHASE 3A OPTIMIZATION: Use more efficient tokenization for uncovered lines
-            // Since these are fallback contexts, we can use a lighter tokenization approach
-            let terms = if ctx.params.query_plan.exact {
-                // In exact mode, use the full tokenization
-                ranking::preprocess_text_with_filename(
-                    &context_code,
-                    &ctx.params.path.to_string_lossy(),
-                )
-            } else {
-                // For non-exact mode, use optimized tokenization without filename processing
-                // This is faster for fallback contexts where filename isn't as relevant
-                ranking::preprocess_text(&context_code)
-            };
-            tokenization_cache.insert(cache_key, terms.clone());
-            if ctx.debug_mode {
-                println!("DEBUG: TOKENIZATION CACHE: Cached tokenization for context {context_start}-{context_end}");
-            }
-            terms
-        };
-
-        // Start measuring filtering time for uncovered lines
-        let filtering_start = Instant::now();
-
-        // Early filtering for fallback context
-        let should_include = {
-            if ctx.debug_mode {
-                println!(
-                    "DEBUG: Using filter_tokenized_block for merged fallback context {context_start}-{context_end}"
-                );
-            }
-
-            // Prefer AST/line-based evaluation using matched term lines for correctness
-            filter_code_block_with_ast(
-                (context_start, context_end),
-                ctx.params.term_matches,
-                ctx.params.query_plan,
-                ctx.debug_mode,
+        let context_terms = if ctx.params.query_plan.exact {
+            ranking::preprocess_text_with_filename(
+                &context_code,
+                &ctx.params.path.to_string_lossy(),
             )
+        } else {
+            ranking::preprocess_text(&context_code)
         };
 
-        // We don't add this to any timing since filtering is not part of result building
-        let _filtering_duration = filtering_start.elapsed();
-
-        if ctx.debug_mode {
-            println!(
-                "DEBUG: Merged context window at {context_start}-{context_end} filtered: included={should_include}"
-            );
-        }
-
-        // BATCH OPTIMIZATION: Mark all lines in merged context as covered at once
-        // PHASE 3A OPTIMIZATION: Always mark lines as covered to prevent redundant processing
-        for line in context_start..=context_end {
-            ctx.covered_lines.insert(line);
-        }
-
-        // Add to results only if it passes the filter
-        if should_include {
+        {
             // Start measuring compound word processing time
             let compound_start = Instant::now();
 
@@ -943,18 +916,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
             // Start measuring line matching time
             let line_matching_start = Instant::now();
 
-            // BATCH OPTIMIZATION: Get matched term indices for the entire merged context block
-            let mut matched_term_indices = HashSet::new();
-            let mut matched_line_numbers = HashSet::new();
-            for (&term_idx, lines) in ctx.params.term_matches {
-                for &line_num in lines {
-                    if line_num >= context_start && line_num <= context_end {
-                        matched_term_indices.insert(term_idx);
-                        // Store line number relative to result start (0-based)
-                        matched_line_numbers.insert(line_num - context_start);
-                    }
-                }
-            }
+            let matched_lines = ctx.match_index.relative_lines(span);
 
             // Add to line matching time
             let line_matching_duration = line_matching_start.elapsed();
@@ -1012,13 +974,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                 } else {
                     Some(matched_keywords)
                 },
-                matched_lines: if matched_line_numbers.is_empty() {
-                    None
-                } else {
-                    let mut lines_vec: Vec<usize> = matched_line_numbers.into_iter().collect();
-                    lines_vec.sort();
-                    Some(lines_vec)
-                },
+                matched_lines,
                 tokenized_content: Some(context_terms),
                 lsp_info: None,
                 parent_context: None,
@@ -1055,9 +1011,8 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
 
     if ctx.debug_mode {
         println!(
-            "DEBUG: SMART CONTEXT WINDOW MERGING: Completed processing {} uncovered lines with {} cache hits",
-            ctx.uncovered_lines.len(),
-            tokenization_cache.len()
+            "DEBUG: SMART CONTEXT WINDOW MERGING: Completed processing {} uncovered lines",
+            ctx.uncovered_lines.len()
         );
     }
 }
@@ -1121,10 +1076,8 @@ pub fn process_file_with_results(
 
     // Extensionless shell scripts resolve to the synthetic "sh" extension via
     // first-line shebang sniffing; everything else is byte-identical to before.
-    let extension = crate::language::factory::effective_extension(
-        params.path,
-        content.lines().next(),
-    );
+    let extension =
+        crate::language::factory::effective_extension(params.path, content.lines().next());
 
     // Get debug mode setting
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
@@ -1150,7 +1103,7 @@ pub fn process_file_with_results(
         .collect();
     let mut results = Vec::new();
     let mut covered_lines = HashSet::new();
-    // We now use params.path.to_string_lossy() directly for tokenization
+    let match_index = LineMatchIndex::new(params.term_matches);
 
     // Prepare query terms once for the entire file
     let query_terms: Vec<String> = if let Some(prep) = params.preprocessed_queries {
@@ -1268,6 +1221,9 @@ pub fn process_file_with_results(
 
         let file_id = params.path.to_string_lossy().to_string();
 
+        // Preserve the append order and duplicates of preprocess_text_with_filename.
+        let filename_terms = std::sync::OnceLock::new();
+
         // The parsed tree is cached, so re-fetching it here is a cache hit.
         // It lets us derive symbol signatures for AST-derived blocks.
         let signature_tree = if language_supported {
@@ -1328,114 +1284,75 @@ pub fn process_file_with_results(
                     (start_line, end_line, false)
                 };
 
-                let full_code = if final_start_line > 0 && final_end_line <= lines.len() {
-                    // Skip empty lines (which were originally too long)
-                    lines[final_start_line - 1..final_end_line]
-                        .to_vec()
-                        .join("\n")
-                } else {
-                    "".to_string()
-                };
-
-                // End code structure finding time for this block
-                let block_duration = block_start.elapsed();
-                {
-                    let mut duration = code_structure_duration.lock().unwrap();
-                    *duration += block_duration;
-                }
-
-                // Start measuring term matching time
-                let term_matching_start = Instant::now();
-
-                // PHASE 3B OPTIMIZATION: Use global tokenization cache
-                let cache_key = compute_content_hash(&full_code, &params.path.to_string_lossy());
-                let mut block_terms = {
-                    let mut cache = TOKENIZATION_CACHE.lock().unwrap();
-                    if let Some(cached_terms) = cache.get(&cache_key) {
-                        if debug_mode {
-                            println!("DEBUG: PHASE 3B - Using cached tokenization for block");
-                        }
-                        cached_terms.clone()
-                    } else {
-                        drop(cache); // Release lock before tokenization
-                        let terms = ranking::preprocess_text_with_filename(
-                            &full_code,
-                            &params.path.to_string_lossy(),
-                        );
-                        let mut cache = TOKENIZATION_CACHE.lock().unwrap();
-                        cache.put(cache_key, terms.clone());
-                        if debug_mode {
-                            println!("DEBUG: PHASE 3B - Cached new tokenization for block");
-                        }
-                        terms
-                    }
-                };
-
-                // The shared tokenization cache is content-based, but exact query matching is
-                // query-specific. Ensure ranking sees the same literal terms that block filtering
-                // matched, including mixed-case exact terms normalized through term_indices.
-                let full_code_lower = full_code.to_lowercase();
-                for term in params.query_plan.term_indices.keys() {
-                    if full_code_lower.contains(term) && !block_terms.iter().any(|t| t == term) {
-                        block_terms.push(term.clone());
-                    }
-                }
-
-                // End term matching time measurement
-                let term_matching_block_duration = term_matching_start.elapsed();
-                {
-                    let mut duration = term_matching_duration.lock().unwrap();
-                    *duration += term_matching_block_duration;
-                }
-
-                // Start measuring filtering time
+                // Even rejected AST blocks cover their lines. Otherwise a fallback
+                // window could reintroduce a block that failed the query.
+                shared_covered_lines
+                    .lock()
+                    .unwrap()
+                    .extend(final_start_line..=final_end_line);
+                let span = (final_start_line, final_end_line);
                 let filtering_start = Instant::now();
-                // Early filtering using AST/line-based evaluation for correctness
-                let should_include = {
-                    if debug_mode {
-                        println!(
-                            "DEBUG: Using filter_code_block_with_ast for block {final_start_line}-{final_end_line}"
-                        );
+                let accepted = match_index.accepted_terms(span, params.query_plan, debug_mode);
+                let filtering_elapsed = filtering_start.elapsed();
+                *filtering_duration.lock().unwrap() += filtering_elapsed;
+
+                if let Some(matched_term_indices) = accepted {
+                    let full_code = if final_start_line > 0 && final_end_line <= lines.len() {
+                        lines[final_start_line - 1..final_end_line].join("\n")
+                    } else {
+                        String::new()
+                    };
+                    *code_structure_duration.lock().unwrap() +=
+                        block_start.elapsed().saturating_sub(filtering_elapsed);
+
+                    // Start measuring term matching time
+                    let term_matching_start = Instant::now();
+
+                    // PHASE 3B OPTIMIZATION: Use global tokenization cache
+                    let cache_key = compute_content_hash(&full_code, &file_id);
+                    let mut block_terms = {
+                        let mut cache = TOKENIZATION_CACHE.lock().unwrap();
+                        if let Some(cached_terms) = cache.get(&cache_key) {
+                            if debug_mode {
+                                println!("DEBUG: PHASE 3B - Using cached tokenization for block");
+                            }
+                            cached_terms.clone()
+                        } else {
+                            drop(cache); // Release lock before tokenization
+                            let mut terms = ranking::preprocess_text(&full_code);
+                            terms.extend(
+                                filename_terms
+                                    .get_or_init(|| ranking::tokenize(&file_id))
+                                    .iter()
+                                    .cloned(),
+                            );
+                            let mut cache = TOKENIZATION_CACHE.lock().unwrap();
+                            cache.put(cache_key, terms.clone());
+                            if debug_mode {
+                                println!("DEBUG: PHASE 3B - Cached new tokenization for block");
+                            }
+                            terms
+                        }
+                    };
+
+                    // The shared tokenization cache is content-based, but exact query matching is
+                    // query-specific. Ensure ranking sees the same literal terms that block filtering
+                    // matched, including mixed-case exact terms normalized through term_indices.
+                    let full_code_lower = full_code.to_lowercase();
+                    for term in params.query_plan.term_indices.keys() {
+                        if full_code_lower.contains(term) && !block_terms.iter().any(|t| t == term)
+                        {
+                            block_terms.push(term.clone());
+                        }
                     }
 
-                    let result = filter_code_block_with_ast(
-                        (final_start_line, final_end_line),
-                        &params.term_matches,
-                        params.query_plan,
-                        debug_mode,
-                    );
-
-                    if debug_mode {
-                        println!(
-                            "DEBUG: Block {final_start_line}-{final_end_line} filter result: {result}"
-                        );
+                    // End term matching time measurement
+                    let term_matching_block_duration = term_matching_start.elapsed();
+                    {
+                        let mut duration = term_matching_duration.lock().unwrap();
+                        *duration += term_matching_block_duration;
                     }
 
-                    result
-                };
-
-                // End filtering time measurement
-                let filtering_block_duration = filtering_start.elapsed();
-                {
-                    let mut duration = filtering_duration.lock().unwrap();
-                    *duration += filtering_block_duration;
-                }
-
-                if debug_mode {
-                    println!(
-                        "DEBUG: Block lines {final_start_line}-{final_end_line} => should_include={should_include}"
-                    );
-                }
-
-                // Mark lines as covered
-                {
-                    let mut covered = shared_covered_lines.lock().unwrap();
-                    for line_num in final_start_line..=final_end_line {
-                        covered.insert(line_num);
-                    }
-                }
-
-                if should_include {
                     // Start measuring result building time
                     let result_building_start = Instant::now();
 
@@ -1466,7 +1383,7 @@ pub fn process_file_with_results(
                     QUERY_TERMS_CACHE.with(|cache| {
                         let mut cache_ref = cache.borrow_mut();
                         for qterm in &unique_query_terms {
-                            if block_terms.iter().any(|bt| bt == qterm) {
+                            if block_terms_set.contains(qterm) {
                                 continue;
                             }
                             // Check cache first
@@ -1477,7 +1394,9 @@ pub fn process_file_with_results(
                                 cache_ref.insert(qterm.clone(), parts.clone());
                                 parts
                             };
-                            if parts.len() > 1 && parts.iter().all(|part| block_terms_set.contains(&part)) {
+                            if parts.len() > 1
+                                && parts.iter().all(|part| block_terms_set.contains(&part))
+                            {
                                 compound_matches.insert(qterm);
                             }
                         }
@@ -1494,7 +1413,8 @@ pub fn process_file_with_results(
 
                     // Collect matched keywords
                     // PHASE 4 OPTIMIZATION: Pre-allocate with estimated size
-                    let mut matched_keywords = Vec::with_capacity(params.query_plan.term_indices.len());
+                    let mut matched_keywords =
+                        Vec::with_capacity(params.query_plan.term_indices.len());
 
                     // Add direct matches
                     matched_keywords.extend(direct_matches.iter().map(|s| (*s).clone()));
@@ -1505,18 +1425,7 @@ pub fn process_file_with_results(
                     // Start measuring line matching time
                     let line_matching_start = Instant::now();
 
-                    // Get the matched term indices and line numbers for this block
-                    let mut matched_term_indices = HashSet::new();
-                    let mut matched_line_numbers = HashSet::new();
-                    for (&term_idx, lines) in params.term_matches {
-                        for &line_num in lines {
-                            if line_num >= final_start_line && line_num <= final_end_line {
-                                matched_term_indices.insert(term_idx);
-                                // Store line number relative to result start (0-based)
-                                matched_line_numbers.insert(line_num - final_start_line);
-                            }
-                        }
-                    }
+                    let matched_lines = match_index.relative_lines(span);
 
                     let line_matching_duration_value = line_matching_start.elapsed();
                     {
@@ -1587,13 +1496,7 @@ pub fn process_file_with_results(
                         } else {
                             Some(matched_keywords)
                         },
-                        matched_lines: if matched_line_numbers.is_empty() {
-                            None
-                        } else {
-                            let mut lines_vec: Vec<usize> = matched_line_numbers.into_iter().collect();
-                            lines_vec.sort();
-                            Some(lines_vec)
-                        },
+                        matched_lines,
                         tokenized_content: Some(block_terms),
                         lsp_info: None,
                         parent_context: None,
@@ -1727,6 +1630,7 @@ pub fn process_file_with_results(
     // multiple lines together. This eliminates parser creation overhead and reduces repeated work.
     if !uncovered_lines.is_empty() {
         let mut batch_ctx = BatchProcessingContext {
+            match_index: &match_index,
             uncovered_lines: &uncovered_lines,
             covered_lines: &mut covered_lines,
             lines: &lines,
@@ -2032,6 +1936,76 @@ fn contains_standalone_keyword(line: &str, keyword: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_hits_match_full_scan_across_overlapping_and_empty_spans() {
+        let matches = HashMap::from([
+            (8, (2..=21).collect::<HashSet<_>>()),
+            (5, HashSet::from([1, 7, 14, 21, 23])),
+            (0, HashSet::from([3, 6, 7, 14])),
+            (3, HashSet::new()),
+        ]);
+        let index = LineMatchIndex::new(&matches);
+        for start in 1..=24 {
+            for end in 1..=24 {
+                let mut terms = HashSet::new();
+                let mut offsets = std::collections::BTreeSet::new();
+                for (&term, hits) in &matches {
+                    for &line in hits {
+                        if (start..=end).contains(&line) {
+                            terms.insert(term);
+                            offsets.insert(line - start);
+                        }
+                    }
+                }
+                assert_eq!(index.terms_in((start, end)), terms);
+                assert_eq!(
+                    index.relative_lines((start, end)),
+                    (!offsets.is_empty()).then(|| offsets.into_iter().collect())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_ast_blocks_stay_covered_and_do_not_merge_into_a_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("animals.rs");
+        fs::write(
+            &path,
+            "fn cat() {}\nfn dog() {}\nfn pair() { cat(); dog(); }\n",
+        )
+        .unwrap();
+        let plan = crate::search::query::create_query_plan("cat AND dog", false).unwrap();
+        let hits = HashMap::from([
+            (plan.term_indices["cat"], HashSet::from([1, 3])),
+            (plan.term_indices["dog"], HashSet::from([2, 3])),
+        ]);
+        let (results, _) = process_file_with_results(&FileProcessingParams {
+            path: &path,
+            line_numbers: &HashSet::from([1, 2, 3]),
+            allow_tests: true,
+            term_matches: &hits,
+            num_queries: 1,
+            filename_matched_queries: HashSet::new(),
+            queries_terms: &[],
+            preprocessed_queries: Some(&[vec!["cat".into(), "dog".into()]]),
+            query_plan: &plan,
+            no_merge: false,
+            lsp: false,
+        })
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].lines, (3, 3));
+        assert_eq!(results[0].matched_lines, Some(vec![0]));
+        assert_eq!(
+            results[0].tokenized_content,
+            Some(ranking::preprocess_text_with_filename(
+                &results[0].code,
+                &path.to_string_lossy()
+            ))
+        );
+    }
 
     #[test]
     fn test_contains_standalone_keyword() {

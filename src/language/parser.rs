@@ -609,16 +609,12 @@ fn process_node_sparse<'a>(
     let start_row = node.start_position().row;
     let end_row = node.end_position().row;
 
-    // OPTIMIZATION: Early filtering - skip nodes that don't intersect with any target ranges
-    let mut intersects_target = false;
-    for &(range_start, range_end) in target_ranges {
-        if start_row <= range_end && end_row >= range_start {
-            intersects_target = true;
-            break;
-        }
-    }
-
-    if !intersects_target {
+    // Buffered ranges are sorted and disjoint. Pass only intersecting ranges
+    // down the tree, even for a sparse query with thousands of distant hits.
+    let first = target_ranges.partition_point(|&(_, end)| end < start_row);
+    let tail = &target_ranges[first..];
+    let target_ranges = &tail[..tail.partition_point(|&(start, _)| start <= end_row)];
+    if target_ranges.is_empty() {
         if debug_mode {
             eprintln!(
                 "DEBUG: SPARSE - Skipping node '{}' at lines {}-{} (no intersection)",
@@ -651,18 +647,8 @@ fn process_node_sparse<'a>(
         None
     };
 
-    // Store mappings for lines within target ranges
-    for line in start_row..=end_row {
-        // Check if this line is within any target range
-        let mut line_in_target = false;
-        for &(range_start, range_end) in target_ranges {
-            if line >= range_start && line <= range_end {
-                line_in_target = true;
-                break;
-            }
-        }
-
-        if line_in_target {
+    for &(range_start, range_end) in target_ranges {
+        for line in start_row.max(range_start)..=end_row.min(range_end) {
             // Check if we should update using the original logic
             let should_update = if let Some(existing) = sparse_map.get(line) {
                 // Recreate the original should_update_line_map logic
@@ -1157,131 +1143,82 @@ fn process_sparse_line_map(
         }
     }
 
-    // Apply same deduplication logic as original
-    code_blocks.sort_by_key(|block| block.start_row);
-    let mut final_code_blocks: Vec<CodeBlock> = Vec::new();
+    Ok(deduplicate_sparse_blocks(code_blocks))
+}
 
-    // Add comments first
-    for block in code_blocks
-        .iter()
-        .filter(|b| b.node_type.contains("comment") || b.node_type == "/*" || b.node_type == "*/")
-    {
-        final_code_blocks.push(block.clone());
-    }
+fn is_comment_block(block: &CodeBlock) -> bool {
+    block.node_type.contains("comment") || matches!(block.node_type.as_str(), "/*" | "*/")
+}
 
-    // Add non-comments with deduplication
-    for block in code_blocks
-        .iter()
-        .filter(|b| !b.node_type.contains("comment") && b.node_type != "/*" && b.node_type != "*/")
-    {
-        let mut should_add = true;
-        let mut blocks_to_remove: Vec<usize> = Vec::new();
+fn is_important_block(block: &CodeBlock) -> bool {
+    matches!(
+        block.node_type.as_str(),
+        "function_declaration"
+            | "method_declaration"
+            | "function_item"
+            | "impl_item"
+            | "type_declaration"
+            | "struct_item"
+            | "compilation_unit"
+            | "global_attribute"
+    )
+}
 
-        let important_block_types = [
-            "function_declaration",
-            "method_declaration",
-            "function_item",
-            "impl_item",
-            "type_declaration",
-            "struct_item",
-            "block_comment",
-            "compilation_unit",
-            "global_attribute",
-        ];
-        let is_important = important_block_types.contains(&block.node_type.as_str());
+/// Keep comments unconditionally, before code on the same row. For code, compare
+/// only against earlier blocks that still reach the current row. A filename hit
+/// can select every line, so rescanning all accepted blocks here is quadratic.
+fn deduplicate_sparse_blocks(mut blocks: Vec<CodeBlock>) -> Vec<CodeBlock> {
+    blocks.sort_by_key(|b| (b.start_row, !is_comment_block(b)));
+    let mut keep = vec![true; blocks.len()];
+    let mut active: Vec<usize> = Vec::new();
 
-        for (idx, prev_block) in final_code_blocks.iter().enumerate() {
-            if prev_block.node_type.contains("comment")
-                || prev_block.node_type == "/*"
-                || prev_block.node_type == "*/"
-            {
-                continue;
+    for (i, block) in blocks.iter().enumerate() {
+        if is_comment_block(block) {
+            continue;
+        }
+        active.retain(|&j| blocks[j].end_row >= block.start_row);
+        for &j in &active {
+            let previous = &blocks[j];
+            // Start rows are sorted. If the new block extends beyond an
+            // earlier one, only a shared start makes this containment.
+            let nested = block.end_row <= previous.end_row;
+            if !nested && previous.start_row != block.start_row {
+                keep[i] = false;
+                break;
             }
 
-            let prev_is_important = important_block_types.contains(&prev_block.node_type.as_str());
-
-            if block.start_row <= prev_block.end_row && block.end_row >= prev_block.start_row {
-                if block.start_row >= prev_block.start_row && block.end_row <= prev_block.end_row {
-                    if is_important && !prev_is_important {
-                        // Keep both
-                    } else if !is_important && prev_is_important {
-                        should_add = false;
-                        break;
-                    } else {
-                        // Use priority-based selection
-                        let current_priority = NODE_TYPE_PRIORITY
-                            .iter()
-                            .position(|&t| t == block.node_type.as_str());
-                        let prev_priority = NODE_TYPE_PRIORITY
-                            .iter()
-                            .position(|&t| t == prev_block.node_type.as_str());
-
-                        match (current_priority, prev_priority) {
-                            (Some(cur_pri), Some(prev_pri)) => {
-                                if cur_pri > prev_pri {
-                                    blocks_to_remove.push(idx);
-                                } else {
-                                    should_add = false;
-                                    break;
-                                }
-                            }
-                            _ => {
-                                blocks_to_remove.push(idx);
-                            }
-                        }
-                    }
-                } else if prev_block.start_row >= block.start_row
-                    && prev_block.end_row <= block.end_row
-                {
-                    // Similar logic for other containment case
-                    if is_important && !prev_is_important {
-                        // Keep both
-                    } else if !is_important && prev_is_important {
-                        should_add = false;
-                        break;
-                    } else {
-                        let current_priority = NODE_TYPE_PRIORITY
-                            .iter()
-                            .position(|&t| t == block.node_type.as_str());
-                        let prev_priority = NODE_TYPE_PRIORITY
-                            .iter()
-                            .position(|&t| t == prev_block.node_type.as_str());
-
-                        match (current_priority, prev_priority) {
-                            (Some(cur_pri), Some(prev_pri)) => {
-                                if cur_pri > prev_pri {
-                                    blocks_to_remove.push(idx);
-                                } else {
-                                    should_add = false;
-                                    break;
-                                }
-                            }
-                            _ => {
-                                should_add = false;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    // Partial overlap - skip current block
-                    should_add = false;
+            match (is_important_block(block), is_important_block(previous)) {
+                (true, false) => continue, // keep both
+                (false, true) => {
+                    keep[i] = false;
                     break;
                 }
+                _ => {}
             }
+            let priority =
+                |b: &CodeBlock| NODE_TYPE_PRIORITY.iter().position(|&t| t == b.node_type);
+            // For unranked nodes the inner block wins, including equal spans.
+            let replace = match (priority(block), priority(previous)) {
+                (Some(current), Some(old)) => current > old,
+                _ => nested,
+            };
+            if !replace {
+                keep[i] = false;
+                break;
+            }
+            keep[j] = false;
         }
-
-        // Remove blocks marked for removal
-        for idx in blocks_to_remove.iter().rev() {
-            final_code_blocks.remove(*idx);
-        }
-
-        if should_add {
-            final_code_blocks.push(block.clone());
+        // Preserve earlier replacements even if a later comparison rejected i.
+        active.retain(|&j| keep[j]);
+        if keep[i] {
+            active.push(i);
         }
     }
-
-    final_code_blocks.sort_by_key(|block| block.start_row);
-    Ok(final_code_blocks)
+    blocks
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(block, keep)| keep.then_some(block))
+        .collect()
 }
 
 /// Process a cached line map to extract code blocks (LEGACY - for compatibility)
@@ -1950,6 +1887,66 @@ pub fn parse_file_for_code_blocks_with_tree(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    fn sparse_block(start_row: usize, end_row: usize, kind: &str) -> CodeBlock {
+        CodeBlock {
+            start_row,
+            end_row,
+            node_type: kind.to_owned(),
+            start_byte: 0,
+            end_byte: 0,
+            parent_node_type: None,
+            parent_start_row: None,
+            parent_end_row: None,
+            parent_context: None,
+        }
+    }
+
+    #[test]
+    fn sparse_sweep_preserves_overlap_and_comment_rules() {
+        let blocks = vec![
+            sparse_block(9, 15, "class"),
+            sparse_block(1, 3, "mapping"),
+            sparse_block(1, 20, "block_comment"),
+            sparse_block(1, 4, "outer"),
+            sparse_block(2, 3, "scalar"),
+            sparse_block(3, 5, "partial"),
+            sparse_block(4, 4, "value"),
+            sparse_block(9, 9, "/*"),
+            sparse_block(9, 15, "class_declaration"),
+            sparse_block(10, 11, "function_declaration"),
+            sparse_block(10, 11, "method_declaration"),
+            // This unranked node replaces the outer class before the
+            // method rejects it. The replacement still takes effect.
+            sparse_block(11, 11, "value"),
+            sparse_block(12, 13, "function_item"),
+            sparse_block(15, 16, "partial"),
+            sparse_block(16, 16, "*/"),
+        ];
+        let result = deduplicate_sparse_blocks(blocks);
+        let kinds: Vec<_> = result.iter().map(|b| b.node_type.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "block_comment",
+                "scalar",
+                "value",
+                "/*",
+                "method_declaration",
+                "function_item",
+                "partial",
+                "*/"
+            ]
+        );
+    }
+
+    #[test]
+    fn sparse_sweep_keeps_all_disjoint_filename_hits() {
+        let blocks = (0..35_490).map(|i| sparse_block(i, i, "scalar")).collect();
+        let result = deduplicate_sparse_blocks(blocks);
+        assert_eq!(result.len(), 35_490);
+        assert!(result.iter().enumerate().all(|(i, b)| i == b.start_row));
+    }
 
     #[test]
     fn test_parse_file_unsupported_language_returns_empty() {
