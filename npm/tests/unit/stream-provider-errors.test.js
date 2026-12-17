@@ -36,10 +36,30 @@ describe('SDK errors during stream consumption', () => {
   });
 
   test('a recovered attempt does not inherit the previous error', async () => {
+    const retries = [];
+    agent.diagnostics = { onRetry: event => retries.push(event) };
     agent.retryConfig = { maxRetries: 1, initialDelay: 1 };
     fetch.mockImplementationOnce(async () => sse([{ error: { message: 'rate limit exceeded', type: 'api_error' } }]))
       .mockImplementationOnce(async () => sse([chunk('ok', 'stop')]));
     await expect(read()).resolves.toBe('ok');
     expect(fetch).toHaveBeenCalledTimes(2);
+    expect(retries).toEqual([{ attempt: 2 }]);
+  });
+
+  test('observes each SDK step once, preserving the caller callback and excluding model text', async () => {
+    const steps = [];
+    agent.diagnostics = { onStep: s => steps.push(s) };
+    options.onStepFinish = jest.fn();
+    fetch.mockImplementation(async () => sse([{ ...chunk('ok', 'stop'), usage: {prompt_tokens: 11, completion_tokens: 2, total_tokens: 13} }]));
+    await expect(read()).resolves.toBe('ok');
+    expect(options.onStepFinish).toHaveBeenCalledTimes(1);
+    expect(steps).toEqual([{input: 11, output: 2, total: 13, cached: 0}]);
+  });
+
+  test('observer exceptions and mutation cannot change a result', () => {
+    agent.diagnostics = { onToolExchange(e) { e.input.file = 'changed'; throw Error('diagnostic failure'); } };
+    const event = {name: 'extract', input: {file: 'original'}, output: 'source'};
+    agent._observe('onToolExchange', event);
+    expect(event.input.file).toBe('original');
   });
 });

@@ -27,6 +27,15 @@ export const ENGINE_ACTIVITY_TIMEOUT_MAX: number;
  * Configuration options for creating a ProbeAgent instance
  */
 export interface ProbeAgentOptions {
+  /** Synchronous observations for this agent only. No prompt or model text is included. */
+  diagnostics?: {
+    onToolTiming?: (event: { durationMs: number; success: boolean }) => void;
+    onStep?: (event: { input?: number; output?: number; cached?: number; total?: number }) => void;
+    /** A new Probe stream attempt after the first, including provider fallback. */
+    onRetry?: (event: { attempt: number }) => void;
+    /** Sensitive. Exact arguments and output returned to the model after truncation. */
+    onToolExchange?: (event: { name: string; input: unknown; output: string; success: boolean }) => void;
+  };
   /** Optional session ID for the agent */
   sessionId?: string;
   /** Custom system prompt to replace the default system message */

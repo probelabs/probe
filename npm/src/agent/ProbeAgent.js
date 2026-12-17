@@ -522,6 +522,8 @@ export class ProbeAgent {
 
     // Initialize event emitter for tool execution updates
     this.events = new EventEmitter();
+    // Per-agent diagnostics are opt-in. Never forward raw tool payloads to general event listeners.
+    this.diagnostics = options.diagnostics;
 
     // MCP configuration
     this.enableMcp = !!options.enableMcp || process.env.ENABLE_MCP === '1';
@@ -805,6 +807,16 @@ export class ProbeAgent {
     }
   }
 
+  _observe(name, event) {
+    const observer = this.diagnostics?.[name];
+    if (!observer) return;
+    try {
+      // Callbacks cannot fail a review or mutate the tool arguments in history.
+      const value = observer(name === 'onToolExchange' ? structuredClone(event) : event);
+      if (value?.catch) value.catch(() => {});
+    } catch { /* Optional diagnostics are best effort. */ }
+  }
+
   /**
    * Record tool result for telemetry
    * @param {string} toolName - The tool name
@@ -815,6 +827,7 @@ export class ProbeAgent {
    * @private
    */
   _recordToolResultTelemetry(toolName, result, success, durationMs, iteration) {
+    this._observe('onToolTiming', { durationMs, success });
     if (!this.tracer) return;
 
     if (this._isAppTracerStyle() && typeof this.tracer.recordToolResult === 'function') {
@@ -1614,6 +1627,7 @@ export class ProbeAgent {
    * @private
    */
   async _executeWithVercelProvider(options, controller, consumeResult) {
+    let attempts = 0;
     // Initialize retry manager if not already created
     if (!this.retryManager) {
       this.retryManager = this._createRetryManager();
@@ -1623,6 +1637,23 @@ export class ProbeAgent {
     // with a partial answer or reject steps with a generic no-output error.
     // Keep the error local to one attempt, including fallback attempts.
     const runAttempt = async (streamOptions) => {
+      if (++attempts > 1) this._observe('onRetry', { attempt: attempts });
+      if (this.diagnostics?.onStep) {
+        const onStepFinish = streamOptions.onStepFinish;
+        streamOptions = {
+          ...streamOptions,
+          onStepFinish: (step) => {
+            const u = step.usage;
+            this._observe('onStep', {
+              input: u?.inputTokens ?? u?.promptTokens,
+              output: u?.outputTokens ?? u?.completionTokens,
+              cached: u?.inputTokenDetails?.cacheReadTokens ?? u?.cachedInputTokens,
+              total: u?.totalTokens
+            });
+            return onStepFinish?.(step);
+          }
+        };
+      }
       if (!consumeResult) return streamText(streamOptions);
 
       let streamError;
@@ -2302,6 +2333,7 @@ export class ProbeAgent {
               console.log(`[DEBUG] Tool ${toolName} executed successfully. Result length: ${toolResultContent.length}`);
             }
 
+            this._observe('onToolExchange', { name: toolName, input: toolParams, output: toolResultContent, success: true });
             return toolResultContent;
           } catch (error) {
             const toolDurationMs = Date.now() - toolStartTime;
@@ -2322,6 +2354,7 @@ export class ProbeAgent {
 
             // Format error for AI
             const errorMsg = formatErrorForAI(error);
+            this._observe('onToolExchange', { name: toolName, input: toolParams, output: errorMsg, success: false });
             return errorMsg;
           }
         }
