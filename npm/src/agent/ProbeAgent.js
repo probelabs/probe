@@ -336,6 +336,7 @@ export class ProbeAgent {
    * @param {boolean} [options.debug] - Enable debug mode
    * @param {boolean} [options.outline] - Enable outline-xml format for search results
    * @param {boolean} [options.searchDelegate=true] - Use a delegated code-search subagent for the search tool
+   * @param {number} [options.temperature] - Sampling temperature for agent turns, including completion and recovery (0–2, default 1).
    * @param {number} [options.maxResponseTokens] - Maximum tokens for AI responses
    * @param {number} [options.maxIterations] - Maximum tool iterations (overrides MAX_TOOL_ITERATIONS env var)
    * @param {boolean} [options.disableMermaidValidation=false] - Disable automatic mermaid diagram validation and fixing
@@ -420,6 +421,11 @@ export class ProbeAgent {
 
     // Native thinking/reasoning effort for LLM providers
     // Accepted values: 'off' (default), 'low', 'medium', 'high', or a number (budget tokens)
+    const configuredTemperature = process.env.PROBE_TEMPERATURE?.trim();
+    this.temperature = options.temperature ?? (configuredTemperature ? Number(configuredTemperature) : 1);
+    if (!Number.isFinite(this.temperature) || this.temperature < 0 || this.temperature > 2) {
+      throw new RangeError('temperature must be a finite number between 0 and 2');
+    }
     this.thinkingEffort = options.thinkingEffort || null;
 
     if (options.governedCodexProfile !== undefined) {
@@ -2112,10 +2118,11 @@ export class ProbeAgent {
    * Build providerOptions for native thinking/reasoning based on thinkingEffort setting.
    * Maps effort levels to provider-specific parameters.
    * @param {number} maxResponseTokens - Current max response tokens for budget calculation
+   * @param {string} [sdkProvider] - Provider identifier from the actual AI SDK model.
    * @returns {Object|undefined} providerOptions object or undefined if thinking is off
    * @private
    */
-  _buildThinkingProviderOptions(maxResponseTokens) {
+  _buildThinkingProviderOptions(maxResponseTokens, sdkProvider) {
     if (this.apiType === 'bedrock' && isErgoProfile(this.model)) {
       const effort = this.thinkingEffort ?? 'low';
       const maxReasoningEffort = typeof effort === 'number'
@@ -2147,6 +2154,17 @@ export class ProbeAgent {
     }
 
     if (this.apiType === 'openai') {
+      // Custom base URLs use createOpenAICompatible. Its provider name
+      // determines the options namespace, even when Probe calls it openai.
+      // Numeric effort is a provider extension, not a total output cap.
+      if (sdkProvider?.split('.')[0] === 'openai-compatible') {
+        if (typeof effort === 'number') {
+          if (!Number.isSafeInteger(effort) || effort <= 0) throw new RangeError('Invalid reasoning budget');
+          return { 'openai-compatible': { reasoning_effort: effort } };
+        }
+        if (!['low', 'medium', 'high'].includes(effort)) return undefined;
+        return { 'openai-compatible': { reasoningEffort: effort } };
+      }
       // OpenAI reasoning models use reasoningEffort: 'low' | 'medium' | 'high'
       const reasoningEffort = typeof effort === 'number'
         ? (effort <= 4000 ? 'low' : effort <= 10000 ? 'medium' : 'high')
@@ -4817,7 +4835,7 @@ Double-check your response based on the criteria above. If everything looks good
               return undefined;
             },
             maxTokens: maxResponseTokens,
-            temperature: 0.3,
+            temperature: this.temperature,
             onStepFinish: (stepResult) => {
               const { toolResults, toolCalls, text, reasoningText, finishReason, usage } = stepResult;
               currentIteration++;
@@ -4930,7 +4948,7 @@ Double-check your response based on the criteria above. If everything looks good
           }
 
           // Add native thinking/reasoning providerOptions when thinkingEffort is set
-          const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens);
+          const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens, streamOptions.model?.provider);
           if (providerOpts) {
             streamOptions.providerOptions = providerOpts;
           }
@@ -5037,7 +5055,7 @@ Double-check your response based on the criteria above. If everything looks good
               'ai.input_length': message.length,
               'max_steps': maxIterations,
               'max_tokens': maxResponseTokens,
-              'temperature': 0.3,
+              'temperature': this.temperature,
               'message_count': currentMessages.length
             }, (span, result) => {
               const text = result?.finalText || '';
@@ -5211,7 +5229,7 @@ Double-check your response based on the criteria above. If everything looks good
               tools,
               toolChoice: 'none', // Force text-only response — no tool calls during review
               maxTokens: maxResponseTokens,
-              temperature: 0.3,
+              temperature: this.temperature,
               onStepFinish: ({ toolResults, text, finishReason, usage }) => {
                 if (usage) {
                   this.tokenCounter.recordUsage(usage);
@@ -5225,7 +5243,7 @@ Double-check your response based on the criteria above. If everything looks good
               }
             };
 
-            const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens);
+            const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens, completionStreamOptions.model?.provider);
             if (providerOpts) {
               completionStreamOptions.providerOptions = providerOpts;
             }
@@ -5991,6 +6009,7 @@ Double-check your response based on the criteria above. If everything looks good
       searchDelegate: this.searchDelegate,
       maxResponseTokens: this.maxResponseTokens,
       thinkingEffort: this.thinkingEffort,
+      temperature: this.temperature,
       maxIterations: this.maxIterations,
       disableMermaidValidation: this.disableMermaidValidation,
       disableJsonValidation: this.disableJsonValidation,

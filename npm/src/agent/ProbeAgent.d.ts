@@ -27,6 +27,10 @@ export const ENGINE_ACTIVITY_TIMEOUT_MAX: number;
  * Configuration options for creating a ProbeAgent instance
  */
 export interface ProbeAgentOptions {
+  /** Sampling temperature for agent turns. Defaults to 1, including on retries. */
+  temperature?: number;
+  /** Numeric values on compatible endpoints require support for numeric reasoning_effort. */
+  thinkingEffort?: 'low' | 'medium' | 'high' | number;
   /** Synchronous observations for this agent only. No prompt or model text is included. */
   diagnostics?: {
     onToolTiming?: (event: { durationMs: number; success: boolean }) => void;
