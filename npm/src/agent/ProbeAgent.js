@@ -1648,6 +1648,8 @@ export class ProbeAgent {
               input: u?.inputTokens ?? u?.promptTokens,
               output: u?.outputTokens ?? u?.completionTokens,
               cached: u?.inputTokenDetails?.cacheReadTokens ?? u?.cachedInputTokens,
+              finish: step.finishReason,
+              reasoning: u?.outputTokenDetails?.reasoningTokens ?? u?.reasoningTokens,
               total: u?.totalTokens
             });
             return onStepFinish?.(step);

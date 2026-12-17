@@ -70,7 +70,7 @@ export interface ProbeAgentOptions {
   /** Synchronous observations for this agent only. No prompt or model text is included. */
   diagnostics?: {
     onToolTiming?: (event: { durationMs: number; success: boolean }) => void;
-    onStep?: (event: { input?: number; output?: number; cached?: number; total?: number }) => void;
+    onStep?: (event: { input?: number; output?: number; cached?: number; total?: number; reasoning?: number; finish?: string }) => void;
     /** A new Probe stream attempt after the first, including provider fallback. */
     onRetry?: (event: { attempt: number }) => void;
     /** Sensitive. Exact arguments and output returned to the model after truncation. */

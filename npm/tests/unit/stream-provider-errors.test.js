@@ -53,7 +53,9 @@ describe('SDK errors during stream consumption', () => {
     fetch.mockImplementation(async () => sse([{ ...chunk('ok', 'stop'), usage: {prompt_tokens: 11, completion_tokens: 2, total_tokens: 13} }]));
     await expect(read()).resolves.toBe('ok');
     expect(options.onStepFinish).toHaveBeenCalledTimes(1);
-    expect(steps).toEqual([{input: 11, output: 2, total: 13, cached: 0}]);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({input: 11, output: 2, total: 13, cached: 0, finish: 'stop'});
+    expect(steps[0]).not.toHaveProperty('text');
   });
 
   test('observer exceptions and mutation cannot change a result', () => {
