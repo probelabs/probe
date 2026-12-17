@@ -1638,17 +1638,30 @@ export class ProbeAgent {
     // Keep the error local to one attempt, including fallback attempts.
     const runAttempt = async (streamOptions) => {
       if (++attempts > 1) this._observe('onRetry', { attempt: attempts });
-      if (this.diagnostics?.onStep) {
+      if (this.diagnostics?.onStep || this.diagnostics?.onFirstChunk) {
+        const onChunk = streamOptions.onChunk;
+        let first = true;
         const onStepFinish = streamOptions.onStepFinish;
         streamOptions = {
           ...streamOptions,
+          onChunk: (event) => {
+            if (first) {
+              first = false;
+              this._observe('onFirstChunk', { type: event.chunk?.type });
+            }
+            return onChunk?.(event);
+          },
           onStepFinish: (step) => {
+            first = true;
             const u = step.usage;
             this._observe('onStep', {
               input: u?.inputTokens ?? u?.promptTokens,
               output: u?.outputTokens ?? u?.completionTokens,
               cached: u?.inputTokenDetails?.cacheReadTokens ?? u?.cachedInputTokens,
               finish: step.finishReason,
+              textBytes: Buffer.byteLength(step.text ?? ''),
+              reasoningBytes: Buffer.byteLength(step.reasoningText ?? ''),
+              toolCalls: step.toolCalls?.length ?? 0,
               reasoning: u?.outputTokenDetails?.reasoningTokens ?? u?.reasoningTokens,
               total: u?.totalTokens
             });
@@ -2335,7 +2348,7 @@ export class ProbeAgent {
               console.log(`[DEBUG] Tool ${toolName} executed successfully. Result length: ${toolResultContent.length}`);
             }
 
-            this._observe('onToolExchange', { name: toolName, input: toolParams, output: toolResultContent, success: true });
+            this._observe('onToolExchange', { name: toolName, input: toolParams, output: toolResultContent, success: true, durationMs: toolDurationMs });
             return toolResultContent;
           } catch (error) {
             const toolDurationMs = Date.now() - toolStartTime;
@@ -2356,7 +2369,7 @@ export class ProbeAgent {
 
             // Format error for AI
             const errorMsg = formatErrorForAI(error);
-            this._observe('onToolExchange', { name: toolName, input: toolParams, output: errorMsg, success: false });
+            this._observe('onToolExchange', { name: toolName, input: toolParams, output: errorMsg, success: false, durationMs: toolDurationMs });
             return errorMsg;
           }
         }
@@ -4915,6 +4928,7 @@ Double-check your response based on the criteria above. If everything looks good
           }
 
           const executeAIRequest = async () => {
+            this._observe('onPass', { purpose: options._schemaFormatted ? 'schema-repair' : 'answer' });
             return await this.streamTextWithRetryAndFallback(streamOptions, async (result) => {
               this.events.on('toolCall', onToolCall);
 
@@ -5176,6 +5190,7 @@ Double-check your response based on the criteria above. If everything looks good
             }
 
             try {
+              this._observe('onPass', { purpose: 'completion' });
               const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
               const cpFinalText = await cpResult.text;
               const cpUsage = await cpResult.usage;

@@ -48,12 +48,17 @@ describe('SDK errors during stream consumption', () => {
 
   test('observes each SDK step once, preserving the caller callback and excluding model text', async () => {
     const steps = [];
-    agent.diagnostics = { onStep: s => steps.push(s) };
+    const first = [];
+    agent.diagnostics = { onStep: s => steps.push(s), onFirstChunk: c => first.push(c) };
+    options.onChunk = jest.fn();
     options.onStepFinish = jest.fn();
     fetch.mockImplementation(async () => sse([{ ...chunk('ok', 'stop'), usage: {prompt_tokens: 11, completion_tokens: 2, total_tokens: 13} }]));
     await expect(read()).resolves.toBe('ok');
     expect(options.onStepFinish).toHaveBeenCalledTimes(1);
+    expect(first).toEqual([{ type: 'text-delta' }]);
+    expect(options.onChunk).toHaveBeenCalled();
     expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({textBytes: 2, reasoningBytes: 0, toolCalls: 0});
     expect(steps[0]).toMatchObject({input: 11, output: 2, total: 13, cached: 0, finish: 'stop'});
     expect(steps[0]).not.toHaveProperty('text');
   });
