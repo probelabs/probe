@@ -71,7 +71,7 @@ export interface ProbeAgentOptions {
   diagnostics?: {
     onToolTiming?: (event: { durationMs: number; success: boolean }) => void;
     onFirstChunk?: (event: { type?: string }) => void;
-    onPass?: (event: { purpose: 'answer' | 'schema-repair' | 'completion' }) => void;
+    onPass?: (event: { purpose: 'answer' | 'schema-repair' | 'completion' | 'length-retry' }) => void;
     onStep?: (event: { textBytes?: number; reasoningBytes?: number; toolCalls?: number; input?: number; output?: number; cached?: number; total?: number; reasoning?: number; finish?: string }) => void;
     /** A new Probe stream attempt after the first, including provider fallback. */
     onRetry?: (event: { attempt: number }) => void;
@@ -342,6 +342,11 @@ export declare class HookManager {
 export interface AnswerOptions {
   /** Response schema for structured output */
   schema?: string;
+  /** Retry one length-limited SDK response with the original step evidence and no tools. */
+  lengthRecovery?: {
+    instruction: string;
+    validate: (response: string, partial: string) => string | undefined;
+  };
   /** Additional context or constraints */
   context?: string;
   /** Maximum number of tool iterations */

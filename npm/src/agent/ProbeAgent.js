@@ -1626,7 +1626,7 @@ export class ProbeAgent {
    * @returns {Promise<Object>} - Stream result
    * @private
    */
-  async _executeWithVercelProvider(options, controller, consumeResult) {
+  async _executeWithVercelProvider(options, controller, consumeResult, singleAttempt = false) {
     let attempts = 0;
     // Initialize retry manager if not already created
     if (!this.retryManager) {
@@ -1691,6 +1691,9 @@ export class ProbeAgent {
       if (streamError) throw streamError;
       return value;
     };
+
+    // A caller-supplied recovery budget allows one provider request in total.
+    if (singleAttempt) return runAttempt({ ...options, abortSignal: controller.signal, maxRetries: 0 });
 
     // If no fallback manager, just use retry with current provider
     if (!this.fallbackManager) {
@@ -1889,7 +1892,7 @@ export class ProbeAgent {
    * @returns {Promise<Object>} - streamText result or consumer result
    * @private
    */
-  async streamTextWithRetryAndFallback(options, consumeResult) {
+  async streamTextWithRetryAndFallback(options, consumeResult, singleAttempt = false) {
     // Engine adapters consume maxTokens. The AI SDK uses maxOutputTokens
     // for the completion budget (distinct from Probe's tool output limit).
     // Keep SDK defaults when no explicit response budget was configured.
@@ -1972,7 +1975,7 @@ export class ProbeAgent {
       if (!result) {
         // Use Vercel AI SDK with retry/fallback
         usedVercelProvider = true;
-        result = await this._executeWithVercelProvider(options, controller, consumeResult);
+        result = await this._executeWithVercelProvider(options, controller, consumeResult, singleAttempt);
       }
 
       if (!usedVercelProvider && result && consumeResult) {
@@ -3990,6 +3993,7 @@ Follow these instructions carefully:
         }
       }
 
+      let recoveredLength = false;
       let currentIteration = 0;
       let finalResult = null; // Will be set to a descriptive failure message if max iterations reached
       const DEFAULT_MAX_ITER_MSG = 'I was unable to complete your request due to reaching the maximum number of tool iterations.';
@@ -4560,6 +4564,7 @@ or
         try {
           const messagesForAI = this.prepareMessagesWithImages(currentMessages);
 
+          let stepInput;
           const streamOptions = {
             model: this.provider ? this.provider(this.model) : this.model,
             messages: messagesForAI,
@@ -4634,7 +4639,10 @@ or
 
               return false;
             },
-            prepareStep: ({ steps, stepNumber }) => {
+            prepareStep: ({ steps, stepNumber, messages }) => {
+              // The SDK passes the full context here, before the next generation.
+              // A new answer() turn would compact away tool evidence.
+              if (options.lengthRecovery) stepInput = messages;
               // Negotiated timeout: if the observer granted an extension while the main
               // loop was blocked (e.g. during a delegate call), inform the AI
               if (negotiatedTimeoutState.extensionMessage && !gracefulTimeoutState.triggered) {
@@ -4927,9 +4935,10 @@ Double-check your response based on the criteria above. If everything looks good
             streamOptions.providerOptions = providerOpts;
           }
 
+          let recoveryRequest;
           const executeAIRequest = async () => {
-            this._observe('onPass', { purpose: options._schemaFormatted ? 'schema-repair' : 'answer' });
-            return await this.streamTextWithRetryAndFallback(streamOptions, async (result) => {
+            this._observe('onPass', { purpose: recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer' });
+            return await this.streamTextWithRetryAndFallback(recoveryRequest ?? streamOptions, async (result) => {
               this.events.on('toolCall', onToolCall);
 
               // Set up timeout timer now that streamText is running.
@@ -4999,7 +5008,7 @@ Double-check your response based on the criteria above. If everything looks good
                   this.tokenCounter.recordUsage(usage, result.experimental_providerMetadata);
                 }
 
-                return { finalText, result };
+                return { finalText, result, lastStep: steps?.at(-1) };
               } finally {
                 // Clean up graceful timeout timers
                 if (gracefulTimeoutId) clearTimeout(gracefulTimeoutId);
@@ -5014,7 +5023,7 @@ Double-check your response based on the criteria above. If everything looks good
                 // Remove in-flight tool tracker
                 this.events.removeListener('toolCall', onToolCall);
               }
-            });
+            }, !!recoveryRequest);
           };
 
           let aiResult;
@@ -5039,6 +5048,38 @@ Double-check your response based on the criteria above. If everything looks good
             });
           } else {
             aiResult = await executeAIRequest();
+          }
+
+          const policy = options.lengthRecovery;
+          if (policy && aiResult.lastStep?.finishReason === 'length') {
+            const incomplete = () => new Error('Incomplete response: output limit reached and no complete validated answer was available.');
+            if (recoveredLength || options._schemaFormatted || !stepInput?.length ||
+                this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                this.fallbackManager || aiResult.lastStep.toolCalls?.length) throw incomplete();
+            recoveredLength = true;
+            const partial = aiResult.lastStep.text ?? '';
+            // Do not execute tools again or feed an unfinished assistant turn to
+            // the SDK. Use exactly the evidence the interrupted step received.
+            const evidence = stepInput;
+            recoveryRequest = {
+              ...streamOptions,
+              messages: [...evidence, { role: 'user', content: policy.instruction }],
+              tools: undefined, toolChoice: undefined, prepareStep: undefined,
+              stopWhen: () => true, output: undefined, maxRetries: 0
+            };
+            try {
+              aiResult = await executeAIRequest();
+              const last = aiResult.lastStep;
+              if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                  last?.finishReason !== 'stop' || !last.text?.trim() || last.toolCalls?.length) throw incomplete();
+              finalResult = policy.validate(last.text, partial);
+              if (typeof finalResult !== 'string' || !finalResult.trim()) throw incomplete();
+              currentMessages = [...evidence, {role: 'assistant', content: finalResult}];
+              break;
+            } catch (error) {
+              if (this._abortController.signal.aborted) throw error;
+              throw incomplete();
+            }
           }
 
           // Try native JSON schema output first — Output.object() is set when no tools are active
@@ -5225,6 +5266,8 @@ Double-check your response based on the criteria above. If everything looks good
           break; // Success
 
         } catch (error) {
+          // No compaction restart, partial timeout summary, or schema repair after a cutoff.
+          if (recoveredLength) throw error;
           // Negotiated timeout observer aborted in-flight tools to trigger wind-down.
           // Give the AI a dedicated summary call with full conversation context so it
           // can explain what it accomplished and what remains incomplete.
@@ -5536,7 +5579,7 @@ Double-check your response based on the criteria above. If everything looks good
 
       // Schema handling - validate and fix response according to provided schema
       // Skip if already formatted or in a recursive correction call
-      if (options.schema && !options._schemaFormatted && !options._skipValidation) {
+      if (options.schema && !options._schemaFormatted && !options._skipValidation && !recoveredLength) {
         try {
           // Step 1: Validate and fix Mermaid diagrams BEFORE cleaning schema
           if (!this.disableMermaidValidation) {
