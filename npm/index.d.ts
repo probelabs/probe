@@ -69,6 +69,8 @@ export declare function previewGovernedCodexExecDispatch(prompt: string, systemP
 export interface ProbeAgentOptions {
   /** Sampling temperature for agent turns. Defaults to 1, including on retries. */
   temperature?: number;
+  /** Optional OpenAI or OpenAI-compatible chat tier. May affect pricing. */
+  serviceTier?: 'auto' | 'default' | 'priority' | 'flex';
   /** Numeric values on compatible endpoints require support for numeric reasoning_effort. */
   thinkingEffort?: 'low' | 'medium' | 'high' | number;
   /** Synchronous observations for this agent only. No prompt or model text is included. */

@@ -11,13 +11,15 @@ afterEach(async () => {
 });
 
 test.each([
-  [undefined, undefined, 1, undefined],
-  [0, "low", 0, "low"],
-  [0.3, "high", 0.3, "high"],
-  [1, 16384, 1, 16384],
+  [undefined, undefined, 1, undefined, undefined],
+  [0, "low", 0, "low", undefined],
+  [0.3, "high", 0.3, "high", undefined],
+  [1, 16384, 1, 16384, undefined],
+  [1, 16384, 1, 16384, "priority"],
+  [1, undefined, 1, undefined, "default"],
 ])(
   "compatible stream sends temperature %s and effort %s on recovery too",
-  async (temperature, thinkingEffort, temp, effort) => {
+  async (temperature, thinkingEffort, temp, effort, serviceTier) => {
     process.env = {
       PATH: original.PATH,
       HOME: original.HOME,
@@ -47,6 +49,7 @@ test.each([
       provider: "openai",
       model: "test",
       temperature,
+      serviceTier,
       thinkingEffort,
       disableMermaidValidation: true,
     });
@@ -60,6 +63,7 @@ test.each([
     expect(bodies).toHaveLength(2);
     for (const body of bodies) {
       expect(body.temperature).toBe(temp);
+      expect(body.service_tier).toBe(serviceTier);
       expect(body.reasoning_effort).toBe(effort);
       expect(body.max_tokens).toBeUndefined();
     }
@@ -95,4 +99,8 @@ test.each([
   };
   agent = new ProbeAgent({ provider: "openai", model: "test", temperature });
   expect(agent.temperature).toBe(expected);
+});
+
+test("rejects an invalid service tier", () => {
+  expect(() => new ProbeAgent({ serviceTier: "unexpected" })).toThrow(/serviceTier/);
 });

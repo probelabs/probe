@@ -369,6 +369,7 @@ export class ProbeAgent {
    * @param {number} [options.maxOutputTokens] - Maximum tokens for tool output before truncation (default: 20000, can also be set via PROBE_MAX_OUTPUT_TOKENS env var)
    * @param {number} [options.requestTimeout] - Timeout in ms for AI requests (default: 120000 or REQUEST_TIMEOUT env var). `0` disables the per-request deadline; the Codex startup handshake remains bounded.
    * @param {number} [options.maxOperationTimeout] - Maximum timeout in ms for the entire operation including all retries and fallbacks (default: 300000 or MAX_OPERATION_TIMEOUT env var). `0` disables the overall operation deadline.
+   * @param {string} [options.serviceTier] - Optional OpenAI or OpenAI-compatible chat service tier.
    * @param {string|number} [options.thinkingEffort] - Native thinking/reasoning effort level: 'low', 'medium', 'high', or a number (budget tokens). When set, passes provider-specific thinking options to the LLM via providerOptions.
    */
   constructor(options = {}) {
@@ -427,6 +428,10 @@ export class ProbeAgent {
       throw new RangeError('temperature must be a finite number between 0 and 2');
     }
     this.thinkingEffort = options.thinkingEffort || null;
+    if (options.serviceTier !== undefined && !['auto', 'default', 'priority', 'flex'].includes(options.serviceTier)) {
+      throw new RangeError('Invalid serviceTier');
+    }
+    this.serviceTier = options.serviceTier;
 
     if (options.governedCodexProfile !== undefined) {
       if (options.provider !== 'codex') throw new TypeError('governedCodexProfile requires provider codex'); const profile = validateGovernedCodexProfile(options.governedCodexProfile);
@@ -4947,8 +4952,16 @@ Double-check your response based on the criteria above. If everything looks good
             }
           }
 
-          // Add native thinking/reasoning providerOptions when thinkingEffort is set
-          const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens, streamOptions.model?.provider);
+          // The compatible adapter forwards raw extension fields. Native
+          // OpenAI maps its camelCase option to the same wire field.
+          const sdkProvider = streamOptions.model?.provider;
+          let providerOpts = this._buildThinkingProviderOptions(maxResponseTokens, sdkProvider);
+          const adapter = sdkProvider?.split('.')[0];
+          if (this.serviceTier && this.apiType === 'openai' && ['openai', 'openai-compatible'].includes(adapter)) {
+            providerOpts ??= {};
+            const field = adapter === 'openai' ? 'serviceTier' : 'service_tier';
+            providerOpts[adapter] = { ...providerOpts[adapter], [field]: this.serviceTier };
+          }
           if (providerOpts) {
             streamOptions.providerOptions = providerOpts;
           }
@@ -6009,6 +6022,7 @@ Double-check your response based on the criteria above. If everything looks good
       searchDelegate: this.searchDelegate,
       maxResponseTokens: this.maxResponseTokens,
       thinkingEffort: this.thinkingEffort,
+      serviceTier: this.serviceTier,
       temperature: this.temperature,
       maxIterations: this.maxIterations,
       disableMermaidValidation: this.disableMermaidValidation,

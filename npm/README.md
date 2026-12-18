@@ -143,6 +143,13 @@ export MODEL_NAME=claude-sonnet-4-6
 - **Configurable personas** - Engineer, architect, code-review, and more
 - **Smart timeout handling** - Three timeout modes (graceful, hard, negotiated) with two-phase graceful stop for delegates and MCP servers
 
+### Selecting a chat service tier
+
+For OpenAI and compatible chat APIs, the optional `serviceTier` constructor
+setting requests `auto`, `default`, `priority` or `flex`. Check endpoint
+support and pricing first. Omit the option to leave tier selection to the
+endpoint. The same setting applies to length recovery and cloned sessions.
+
 ### Timeout Modes
 
 ProbeAgent supports three timeout behaviors (`graceful`, `hard`, `negotiated`) for controlling what happens when `maxOperationTimeout` is reached. The `negotiated` mode uses an independent observer LLM call that works even when the main loop is blocked by delegates. Delegates inherit timeout settings from the parent and are budget-aware — their timeout is capped to the parent's remaining budget. MCP servers that expose a `graceful_stop` tool get cooperative shutdown signals.
