@@ -336,6 +336,7 @@ export class ProbeAgent {
    * @param {boolean} [options.debug] - Enable debug mode
    * @param {boolean} [options.outline] - Enable outline-xml format for search results
    * @param {boolean} [options.searchDelegate=true] - Use a delegated code-search subagent for the search tool
+   * @param {number} [options.temperature] - Sampling temperature for agent turns, including completion and recovery (0–2, default 1).
    * @param {number} [options.maxResponseTokens] - Maximum tokens for AI responses
    * @param {number} [options.maxIterations] - Maximum tool iterations (overrides MAX_TOOL_ITERATIONS env var)
    * @param {boolean} [options.disableMermaidValidation=false] - Disable automatic mermaid diagram validation and fixing
@@ -368,6 +369,7 @@ export class ProbeAgent {
    * @param {number} [options.maxOutputTokens] - Maximum tokens for tool output before truncation (default: 20000, can also be set via PROBE_MAX_OUTPUT_TOKENS env var)
    * @param {number} [options.requestTimeout] - Timeout in ms for AI requests (default: 120000 or REQUEST_TIMEOUT env var). `0` disables the per-request deadline; the Codex startup handshake remains bounded.
    * @param {number} [options.maxOperationTimeout] - Maximum timeout in ms for the entire operation including all retries and fallbacks (default: 300000 or MAX_OPERATION_TIMEOUT env var). `0` disables the overall operation deadline.
+   * @param {string} [options.serviceTier] - Optional OpenAI or OpenAI-compatible chat service tier.
    * @param {string|number} [options.thinkingEffort] - Native thinking/reasoning effort level: 'low', 'medium', 'high', or a number (budget tokens). When set, passes provider-specific thinking options to the LLM via providerOptions.
    */
   constructor(options = {}) {
@@ -420,7 +422,16 @@ export class ProbeAgent {
 
     // Native thinking/reasoning effort for LLM providers
     // Accepted values: 'off' (default), 'low', 'medium', 'high', or a number (budget tokens)
+    const configuredTemperature = process.env.PROBE_TEMPERATURE?.trim();
+    this.temperature = options.temperature ?? (configuredTemperature ? Number(configuredTemperature) : 1);
+    if (!Number.isFinite(this.temperature) || this.temperature < 0 || this.temperature > 2) {
+      throw new RangeError('temperature must be a finite number between 0 and 2');
+    }
     this.thinkingEffort = options.thinkingEffort || null;
+    if (options.serviceTier !== undefined && !['auto', 'default', 'priority', 'flex'].includes(options.serviceTier)) {
+      throw new RangeError('Invalid serviceTier');
+    }
+    this.serviceTier = options.serviceTier;
 
     if (options.governedCodexProfile !== undefined) {
       if (options.provider !== 'codex') throw new TypeError('governedCodexProfile requires provider codex'); const profile = validateGovernedCodexProfile(options.governedCodexProfile);
@@ -522,6 +533,8 @@ export class ProbeAgent {
 
     // Initialize event emitter for tool execution updates
     this.events = new EventEmitter();
+    // Per-agent diagnostics are opt-in. Never forward raw tool payloads to general event listeners.
+    this.diagnostics = options.diagnostics;
 
     // MCP configuration
     this.enableMcp = !!options.enableMcp || process.env.ENABLE_MCP === '1';
@@ -805,6 +818,16 @@ export class ProbeAgent {
     }
   }
 
+  _observe(name, event) {
+    const observer = this.diagnostics?.[name];
+    if (!observer) return;
+    try {
+      // Callbacks cannot fail a review or mutate the tool arguments in history.
+      const value = observer(name === 'onToolExchange' ? structuredClone(event) : event);
+      if (value?.catch) value.catch(() => {});
+    } catch { /* Optional diagnostics are best effort. */ }
+  }
+
   /**
    * Record tool result for telemetry
    * @param {string} toolName - The tool name
@@ -815,6 +838,7 @@ export class ProbeAgent {
    * @private
    */
   _recordToolResultTelemetry(toolName, result, success, durationMs, iteration) {
+    this._observe('onToolTiming', { durationMs, success });
     if (!this.tracer) return;
 
     if (this._isAppTracerStyle() && typeof this.tracer.recordToolResult === 'function') {
@@ -1613,7 +1637,8 @@ export class ProbeAgent {
    * @returns {Promise<Object>} - Stream result
    * @private
    */
-  async _executeWithVercelProvider(options, controller, consumeResult) {
+  async _executeWithVercelProvider(options, controller, consumeResult, singleAttempt = false) {
+    let attempts = 0;
     // Initialize retry manager if not already created
     if (!this.retryManager) {
       this.retryManager = this._createRetryManager();
@@ -1623,6 +1648,38 @@ export class ProbeAgent {
     // with a partial answer or reject steps with a generic no-output error.
     // Keep the error local to one attempt, including fallback attempts.
     const runAttempt = async (streamOptions) => {
+      if (++attempts > 1) this._observe('onRetry', { attempt: attempts });
+      if (this.diagnostics?.onStep || this.diagnostics?.onFirstChunk) {
+        const onChunk = streamOptions.onChunk;
+        let first = true;
+        const onStepFinish = streamOptions.onStepFinish;
+        streamOptions = {
+          ...streamOptions,
+          onChunk: (event) => {
+            if (first) {
+              first = false;
+              this._observe('onFirstChunk', { type: event.chunk?.type });
+            }
+            return onChunk?.(event);
+          },
+          onStepFinish: (step) => {
+            first = true;
+            const u = step.usage;
+            this._observe('onStep', {
+              input: u?.inputTokens ?? u?.promptTokens,
+              output: u?.outputTokens ?? u?.completionTokens,
+              cached: u?.inputTokenDetails?.cacheReadTokens ?? u?.cachedInputTokens,
+              finish: step.finishReason,
+              textBytes: Buffer.byteLength(step.text ?? ''),
+              reasoningBytes: Buffer.byteLength(step.reasoningText ?? ''),
+              toolCalls: step.toolCalls?.length ?? 0,
+              reasoning: u?.outputTokenDetails?.reasoningTokens ?? u?.reasoningTokens,
+              total: u?.totalTokens
+            });
+            return onStepFinish?.(step);
+          }
+        };
+      }
       if (!consumeResult) return streamText(streamOptions);
 
       let streamError;
@@ -1645,6 +1702,9 @@ export class ProbeAgent {
       if (streamError) throw streamError;
       return value;
     };
+
+    // A caller-supplied recovery budget allows one provider request in total.
+    if (singleAttempt) return runAttempt({ ...options, abortSignal: controller.signal, maxRetries: 0 });
 
     // If no fallback manager, just use retry with current provider
     if (!this.fallbackManager) {
@@ -1843,7 +1903,7 @@ export class ProbeAgent {
    * @returns {Promise<Object>} - streamText result or consumer result
    * @private
    */
-  async streamTextWithRetryAndFallback(options, consumeResult) {
+  async streamTextWithRetryAndFallback(options, consumeResult, singleAttempt = false) {
     // Engine adapters consume maxTokens. The AI SDK uses maxOutputTokens
     // for the completion budget (distinct from Probe's tool output limit).
     // Keep SDK defaults when no explicit response budget was configured.
@@ -1926,7 +1986,7 @@ export class ProbeAgent {
       if (!result) {
         // Use Vercel AI SDK with retry/fallback
         usedVercelProvider = true;
-        result = await this._executeWithVercelProvider(options, controller, consumeResult);
+        result = await this._executeWithVercelProvider(options, controller, consumeResult, singleAttempt);
       }
 
       if (!usedVercelProvider && result && consumeResult) {
@@ -2063,10 +2123,11 @@ export class ProbeAgent {
    * Build providerOptions for native thinking/reasoning based on thinkingEffort setting.
    * Maps effort levels to provider-specific parameters.
    * @param {number} maxResponseTokens - Current max response tokens for budget calculation
+   * @param {string} [sdkProvider] - Provider identifier from the actual AI SDK model.
    * @returns {Object|undefined} providerOptions object or undefined if thinking is off
    * @private
    */
-  _buildThinkingProviderOptions(maxResponseTokens) {
+  _buildThinkingProviderOptions(maxResponseTokens, sdkProvider) {
     if (this.apiType === 'bedrock' && isErgoProfile(this.model)) {
       const effort = this.thinkingEffort ?? 'low';
       const maxReasoningEffort = typeof effort === 'number'
@@ -2098,6 +2159,17 @@ export class ProbeAgent {
     }
 
     if (this.apiType === 'openai') {
+      // Custom base URLs use createOpenAICompatible. Its provider name
+      // determines the options namespace, even when Probe calls it openai.
+      // Numeric effort is a provider extension, not a total output cap.
+      if (sdkProvider?.split('.')[0] === 'openai-compatible') {
+        if (typeof effort === 'number') {
+          if (!Number.isSafeInteger(effort) || effort <= 0) throw new RangeError('Invalid reasoning budget');
+          return { 'openai-compatible': { reasoning_effort: effort } };
+        }
+        if (!['low', 'medium', 'high'].includes(effort)) return undefined;
+        return { 'openai-compatible': { reasoningEffort: effort } };
+      }
       // OpenAI reasoning models use reasoningEffort: 'low' | 'medium' | 'high'
       const reasoningEffort = typeof effort === 'number'
         ? (effort <= 4000 ? 'low' : effort <= 10000 ? 'medium' : 'high')
@@ -2302,6 +2374,7 @@ export class ProbeAgent {
               console.log(`[DEBUG] Tool ${toolName} executed successfully. Result length: ${toolResultContent.length}`);
             }
 
+            this._observe('onToolExchange', { name: toolName, input: toolParams, output: toolResultContent, success: true, durationMs: toolDurationMs });
             return toolResultContent;
           } catch (error) {
             const toolDurationMs = Date.now() - toolStartTime;
@@ -2322,6 +2395,7 @@ export class ProbeAgent {
 
             // Format error for AI
             const errorMsg = formatErrorForAI(error);
+            this._observe('onToolExchange', { name: toolName, input: toolParams, output: errorMsg, success: false, durationMs: toolDurationMs });
             return errorMsg;
           }
         }
@@ -3942,6 +4016,7 @@ Follow these instructions carefully:
         }
       }
 
+      let recoveredLength = false;
       let currentIteration = 0;
       let finalResult = null; // Will be set to a descriptive failure message if max iterations reached
       const DEFAULT_MAX_ITER_MSG = 'I was unable to complete your request due to reaching the maximum number of tool iterations.';
@@ -4512,6 +4587,7 @@ or
         try {
           const messagesForAI = this.prepareMessagesWithImages(currentMessages);
 
+          let stepInput;
           const streamOptions = {
             model: this.provider ? this.provider(this.model) : this.model,
             messages: messagesForAI,
@@ -4586,7 +4662,10 @@ or
 
               return false;
             },
-            prepareStep: ({ steps, stepNumber }) => {
+            prepareStep: ({ steps, stepNumber, messages }) => {
+              // The SDK passes the full context here, before the next generation.
+              // A new answer() turn would compact away tool evidence.
+              if (options.lengthRecovery) stepInput = messages;
               // Negotiated timeout: if the observer granted an extension while the main
               // loop was blocked (e.g. during a delegate call), inform the AI
               if (negotiatedTimeoutState.extensionMessage && !gracefulTimeoutState.triggered) {
@@ -4761,7 +4840,7 @@ Double-check your response based on the criteria above. If everything looks good
               return undefined;
             },
             maxTokens: maxResponseTokens,
-            temperature: 0.3,
+            temperature: this.temperature,
             onStepFinish: (stepResult) => {
               const { toolResults, toolCalls, text, reasoningText, finishReason, usage } = stepResult;
               currentIteration++;
@@ -4873,14 +4952,24 @@ Double-check your response based on the criteria above. If everything looks good
             }
           }
 
-          // Add native thinking/reasoning providerOptions when thinkingEffort is set
-          const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens);
+          // The compatible adapter forwards raw extension fields. Native
+          // OpenAI maps its camelCase option to the same wire field.
+          const sdkProvider = streamOptions.model?.provider;
+          let providerOpts = this._buildThinkingProviderOptions(maxResponseTokens, sdkProvider);
+          const adapter = sdkProvider?.split('.')[0];
+          if (this.serviceTier && this.apiType === 'openai' && ['openai', 'openai-compatible'].includes(adapter)) {
+            providerOpts ??= {};
+            const field = adapter === 'openai' ? 'serviceTier' : 'service_tier';
+            providerOpts[adapter] = { ...providerOpts[adapter], [field]: this.serviceTier };
+          }
           if (providerOpts) {
             streamOptions.providerOptions = providerOpts;
           }
 
+          let recoveryRequest;
           const executeAIRequest = async () => {
-            return await this.streamTextWithRetryAndFallback(streamOptions, async (result) => {
+            this._observe('onPass', { purpose: recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer' });
+            return await this.streamTextWithRetryAndFallback(recoveryRequest ?? streamOptions, async (result) => {
               this.events.on('toolCall', onToolCall);
 
               // Set up timeout timer now that streamText is running.
@@ -4950,7 +5039,7 @@ Double-check your response based on the criteria above. If everything looks good
                   this.tokenCounter.recordUsage(usage, result.experimental_providerMetadata);
                 }
 
-                return { finalText, result };
+                return { finalText, result, lastStep: steps?.at(-1) };
               } finally {
                 // Clean up graceful timeout timers
                 if (gracefulTimeoutId) clearTimeout(gracefulTimeoutId);
@@ -4965,7 +5054,7 @@ Double-check your response based on the criteria above. If everything looks good
                 // Remove in-flight tool tracker
                 this.events.removeListener('toolCall', onToolCall);
               }
-            });
+            }, !!recoveryRequest);
           };
 
           let aiResult;
@@ -4979,7 +5068,7 @@ Double-check your response based on the criteria above. If everything looks good
               'ai.input_length': message.length,
               'max_steps': maxIterations,
               'max_tokens': maxResponseTokens,
-              'temperature': 0.3,
+              'temperature': this.temperature,
               'message_count': currentMessages.length
             }, (span, result) => {
               const text = result?.finalText || '';
@@ -4990,6 +5079,38 @@ Double-check your response based on the criteria above. If everything looks good
             });
           } else {
             aiResult = await executeAIRequest();
+          }
+
+          const policy = options.lengthRecovery;
+          if (policy && aiResult.lastStep?.finishReason === 'length') {
+            const incomplete = () => new Error('Incomplete response: output limit reached and no complete validated answer was available.');
+            if (recoveredLength || options._schemaFormatted || !stepInput?.length ||
+                this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                this.fallbackManager || aiResult.lastStep.toolCalls?.length) throw incomplete();
+            recoveredLength = true;
+            const partial = aiResult.lastStep.text ?? '';
+            // Do not execute tools again or feed an unfinished assistant turn to
+            // the SDK. Use exactly the evidence the interrupted step received.
+            const evidence = stepInput;
+            recoveryRequest = {
+              ...streamOptions,
+              messages: [...evidence, { role: 'user', content: policy.instruction }],
+              tools: undefined, toolChoice: undefined, prepareStep: undefined,
+              stopWhen: () => true, output: undefined, maxRetries: 0
+            };
+            try {
+              aiResult = await executeAIRequest();
+              const last = aiResult.lastStep;
+              if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                  last?.finishReason !== 'stop' || !last.text?.trim() || last.toolCalls?.length) throw incomplete();
+              finalResult = policy.validate(last.text, partial);
+              if (typeof finalResult !== 'string' || !finalResult.trim()) throw incomplete();
+              currentMessages = [...evidence, {role: 'assistant', content: finalResult}];
+              break;
+            } catch (error) {
+              if (this._abortController.signal.aborted) throw error;
+              throw incomplete();
+            }
           }
 
           // Try native JSON schema output first — Output.object() is set when no tools are active
@@ -5121,7 +5242,7 @@ Double-check your response based on the criteria above. If everything looks good
               tools,
               toolChoice: 'none', // Force text-only response — no tool calls during review
               maxTokens: maxResponseTokens,
-              temperature: 0.3,
+              temperature: this.temperature,
               onStepFinish: ({ toolResults, text, finishReason, usage }) => {
                 if (usage) {
                   this.tokenCounter.recordUsage(usage);
@@ -5135,12 +5256,13 @@ Double-check your response based on the criteria above. If everything looks good
               }
             };
 
-            const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens);
+            const providerOpts = this._buildThinkingProviderOptions(maxResponseTokens, completionStreamOptions.model?.provider);
             if (providerOpts) {
               completionStreamOptions.providerOptions = providerOpts;
             }
 
             try {
+              this._observe('onPass', { purpose: 'completion' });
               const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
               const cpFinalText = await cpResult.text;
               const cpUsage = await cpResult.usage;
@@ -5175,6 +5297,8 @@ Double-check your response based on the criteria above. If everything looks good
           break; // Success
 
         } catch (error) {
+          // No compaction restart, partial timeout summary, or schema repair after a cutoff.
+          if (recoveredLength) throw error;
           // Negotiated timeout observer aborted in-flight tools to trigger wind-down.
           // Give the AI a dedicated summary call with full conversation context so it
           // can explain what it accomplished and what remains incomplete.
@@ -5486,7 +5610,7 @@ Double-check your response based on the criteria above. If everything looks good
 
       // Schema handling - validate and fix response according to provided schema
       // Skip if already formatted or in a recursive correction call
-      if (options.schema && !options._schemaFormatted && !options._skipValidation) {
+      if (options.schema && !options._schemaFormatted && !options._skipValidation && !recoveredLength) {
         try {
           // Step 1: Validate and fix Mermaid diagrams BEFORE cleaning schema
           if (!this.disableMermaidValidation) {
@@ -5898,6 +6022,8 @@ Double-check your response based on the criteria above. If everything looks good
       searchDelegate: this.searchDelegate,
       maxResponseTokens: this.maxResponseTokens,
       thinkingEffort: this.thinkingEffort,
+      serviceTier: this.serviceTier,
+      temperature: this.temperature,
       maxIterations: this.maxIterations,
       disableMermaidValidation: this.disableMermaidValidation,
       disableJsonValidation: this.disableJsonValidation,

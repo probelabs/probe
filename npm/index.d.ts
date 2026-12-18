@@ -67,6 +67,23 @@ export declare function previewGovernedCodexExecDispatch(prompt: string, systemP
  * Configuration options for creating a ProbeAgent instance
  */
 export interface ProbeAgentOptions {
+  /** Sampling temperature for agent turns. Defaults to 1, including on retries. */
+  temperature?: number;
+  /** Optional OpenAI or OpenAI-compatible chat tier. May affect pricing. */
+  serviceTier?: 'auto' | 'default' | 'priority' | 'flex';
+  /** Numeric values on compatible endpoints require support for numeric reasoning_effort. */
+  thinkingEffort?: 'low' | 'medium' | 'high' | number;
+  /** Synchronous observations for this agent only. No prompt or model text is included. */
+  diagnostics?: {
+    onToolTiming?: (event: { durationMs: number; success: boolean }) => void;
+    onFirstChunk?: (event: { type?: string }) => void;
+    onPass?: (event: { purpose: 'answer' | 'schema-repair' | 'completion' | 'length-retry' }) => void;
+    onStep?: (event: { textBytes?: number; reasoningBytes?: number; toolCalls?: number; input?: number; output?: number; cached?: number; total?: number; reasoning?: number; finish?: string }) => void;
+    /** A new Probe stream attempt after the first, including provider fallback. */
+    onRetry?: (event: { attempt: number }) => void;
+    /** Sensitive. Exact arguments and output returned to the model after truncation. */
+    onToolExchange?: (event: { name: string; input: unknown; output: string; success: boolean; durationMs: number }) => void;
+  };
   /** Optional session ID for the agent */
   sessionId?: string;
   /** Custom system prompt to replace the default system message */
@@ -331,6 +348,11 @@ export declare class HookManager {
 export interface AnswerOptions {
   /** Response schema for structured output */
   schema?: string;
+  /** Retry one length-limited SDK response with the original step evidence and no tools. */
+  lengthRecovery?: {
+    instruction: string;
+    validate: (response: string, partial: string) => string | undefined;
+  };
   /** Additional context or constraints */
   context?: string;
   /** Maximum number of tool iterations */

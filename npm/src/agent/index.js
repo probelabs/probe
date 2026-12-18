@@ -251,6 +251,10 @@ function parseArgs() {
       config.disableDefaultBashAllow = true;
     } else if (arg === '--no-default-bash-deny') {
       config.disableDefaultBashDeny = true;
+    } else if (arg === '--temperature') {
+      const value = args[++i]?.trim();
+      if (!value) throw new Error('--temperature requires a number between 0 and 2');
+      config.temperature = Number(value);
     } else if (arg === '--thinking-effort' && i + 1 < args.length) {
       const val = args[++i];
       const num = parseInt(val, 10);
@@ -319,6 +323,7 @@ Options:
   --trace-remote <endpoint>        Enable tracing to remote OTLP endpoint
   --trace-console                  Enable tracing to console output
   --no-mermaid-validation          Disable automatic mermaid diagram validation and fixing
+  --temperature <number>           Sampling temperature (0–2, default 1)
   --thinking-effort <level>        Native LLM thinking/reasoning effort: off, low, medium, high, or budget tokens (number)
   --help, -h                      Show this help message
 
@@ -340,6 +345,7 @@ Environment Variables:
   GOOGLE_API_KEY                  Google Gemini API key
   FORCE_PROVIDER                  Force specific provider (anthropic, openai, google)
   MODEL_NAME                      Override model name
+  PROBE_TEMPERATURE               Sampling temperature unless --temperature is set
   MAX_RESPONSE_TOKENS             Maximum tokens for AI response
   ALLOW_EDIT                      Enable code modification (set to '1')
   HASH_LINES                      Annotate output with line hashes (set to '1'; default: on with ALLOW_EDIT)
@@ -881,6 +887,7 @@ async function main() {
       enableBash: config.enableBash,
       bashConfig: bashConfig,
       enableTasks: config.enableTasks,
+      temperature: config.temperature,
       thinkingEffort: config.thinkingEffort,
       searchDelegateProvider: config.searchDelegateProvider,
       searchDelegateModel: config.searchDelegateModel,
