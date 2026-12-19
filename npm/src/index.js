@@ -158,3 +158,4 @@ export {
 	taskSystemPrompt,
 	createTaskTool
 };
+export { gitSnapshot } from './git-snapshot.js';

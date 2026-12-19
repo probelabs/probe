@@ -146,6 +146,8 @@ export interface ProbeAgentOptions {
   disableSkills?: boolean;
   /** Skill directories to scan relative to repo root */
   skillDirs?: string[];
+  /** SDK-only snapshots for readDocument. Names do not resolve to paths or URLs. */
+  documents?: Map<string, string | (() => Promise<string>)>;
   /** Trusted lock and optional host-selected skill. Replaces repository discovery. */
   skillBundle?: {
     root: string;
@@ -494,6 +496,27 @@ export interface CloneOptions {
  */
 export declare class ProbeAgent {
   static readonly skillBundleVersion: 1;
+  static installPlugin(options: {
+    name: string;
+    source: string;
+    cache: string;
+    ref?: string;
+    path?: string;
+    inventory?: string;
+    refreshInterval?: string;
+    cacheStrategy?: 'background' | 'fresh' | 'cache-only';
+    requiredSkills?: string[];
+    sha256?: string;
+    githubToken?: (owner: string, repo: string) => Promise<string | undefined>;
+  }): Promise<{ root: string; sha256: string }>;
+  static readAutomaticSkill(options: {
+    root: string;
+    sha256: string;
+    allow: string[];
+    name: string;
+    plugin?: string;
+    resources?: string[];
+  }): Promise<string>;
   static resolveSkillCatalog(options: NonNullable<ProbeAgentOptions['skillBundle']>): Promise<string[]>;
   /** Unique session identifier */
   readonly sessionId: string;
@@ -1262,3 +1285,16 @@ export declare function initializeTelemetryFromOptions(options: any): TelemetryC
 
 // Default export for ES modules
 export { ProbeAgent as default };
+
+/** Follow a Git branch without changing existing checkouts. */
+export declare function gitSnapshot(options: {
+  cache: string;
+  source: string;
+  ref: string;
+  refreshInterval?: string;
+  cacheStrategy?: 'background' | 'fresh' | 'cache-only';
+  depth?: number;
+  timeout?: number;
+  environment?: (dir: string) => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+  onError?: () => void;
+}): Promise<{dir: string; commit: string; checkedAt: number}>;

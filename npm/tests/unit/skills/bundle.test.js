@@ -1,5 +1,6 @@
+import { pathToFileURL } from 'node:url';
 import { beforeEach, afterEach, describe, expect, test } from '@jest/globals';
-import { mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
+import { readdir, mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProbeAgent } from '../../../src/agent/ProbeAgent.js';
@@ -235,4 +236,113 @@ test('Claude skill MCP exposes only granted readers with per-run authentication'
   } finally {
     await server.stop();
   }
+});
+
+describe('assistant skill reader', () => {
+  const read = (patch = {}) =>
+    ProbeAgent.readAutomaticSkill({
+      root,
+      sha256: options.sha256,
+      allow: ['inspect'],
+      name: 'inspect',
+      plugin: 'sample',
+      ...patch
+    });
+
+  test('returns only the requested instructions and pinned resources', async () => {
+    const body = await read();
+    expect(body).toContain('rules for inspect');
+    expect(body).not.toMatch(/guide for|rules for prepare|disable-model-invocation/);
+    expect(await read({ resources: ['references/guide.md'] })).toContain('guide for inspect');
+    expect(await read({ plugin: undefined })).toEqual(body);
+  });
+
+  test('fails closed on explicit skills, wrong plugin, missing grants and modified files', async () => {
+    await expect(read({ name: 'publish', allow: ['publish'] })).rejects.toThrow(/automatic/);
+    await expect(read({ plugin: 'other' })).rejects.toThrow(/plugin/);
+    await expect(read({ allow: [] })).rejects.toThrow(/grant/);
+    await expect(read({ resources: ['../outside'] })).rejects.toThrow(/Resource/);
+    await expect(read({ sha256: '0'.repeat(64) })).rejects.toThrow(/digest/);
+    await writeFile(join(root, 'sample/skills/inspect/SKILL.md'), 'changed');
+    await expect(read()).rejects.toThrow(/digest/);
+  });
+});
+
+describe('plugin sources', () => {
+  const source = () => ({ name: 'sample', source: join(root, 'sample'), cache: join(root, 'cache') });
+  test('directory and file URLs use the same verified snapshot and leave the source untouched', async () => {
+    await writeFile(join(source().source, 'skills/inspect/run.sh'), 'never copy this script');
+    const local = await ProbeAgent.installPlugin(source());
+    expect(await readdir(join(local.root, 'sample/skills/inspect'))).not.toContain('run.sh');
+    expect(local.sha256).toBe(options.sha256);
+    const fileURL = pathToFileURL(source().source).href;
+    expect(await ProbeAgent.installPlugin({ ...source(), source: fileURL })).toEqual(local);
+    expect(await readdir(source().source)).toEqual(['skills']);
+    await writeFile(file, 'edited locally');
+    expect((await ProbeAgent.installPlugin(source())).sha256).not.toEqual(local.sha256);
+    await expect(ProbeAgent.installPlugin({ ...source(), sha256: local.sha256 })).rejects.toThrow(/pin/);
+  });
+  test('rejects updates missing the configured skill and never floats a pin', async () => {
+    const before = await ProbeAgent.installPlugin(source());
+    await expect(ProbeAgent.installPlugin({
+      ...source(), requiredSkills: ['missing']
+    })).rejects.toThrow(/Missing configured skill/);
+    expect(await ProbeAgent.installPlugin(source())).toEqual(before);
+    await expect(ProbeAgent.installPlugin({
+      ...source(), source: 'https://github.com/example/plugins.git', ref: 'dist',
+      sha256: before.sha256, refreshInterval: '5m'
+    })).rejects.toThrow(/unpinned/);
+  });
+  test('Git cache verifies the pin offline and rejects modified files', async () => {
+    const local = await ProbeAgent.installPlugin(source());
+    const git = {
+      ...source(),
+      source: 'https://github.com/example/plugins.git',
+      ref: 'dist',
+      sha256: local.sha256,
+      githubToken: async () => {
+        throw new Error('offline');
+      }
+    };
+    expect(await ProbeAgent.installPlugin(git)).toEqual(local);
+    expect(await ProbeAgent.installPlugin({ ...git, source: 'git@example.org:org/plugins.git' })).toEqual(
+      local
+    );
+    await writeFile(join(local.root, 'sample/skills/inspect/references/guide.md'), 'tampered');
+    await expect(ProbeAgent.installPlugin(git)).rejects.toThrow(/cache/);
+  });
+  test('bad digests and symlinks never leave a partial cache entry', async () => {
+    await expect(ProbeAgent.installPlugin({ ...source(), sha256: 'a'.repeat(64) })).rejects.toThrow(/pin/);
+    await symlink(file, join(source().source, 'skills/inspect/references/link'));
+    await expect(ProbeAgent.installPlugin(source())).rejects.toThrow(/link/);
+    expect(await readdir(source().cache)).toEqual([]);
+  });
+  test.each([
+    { path: '../x' },
+    { source: 'https://user:pass@example.org/a/b' },
+    { source: 'ext::command' },
+    { source: 'https://example.org/team/repo.git', ref: 'main' },
+    { inventory: '/abs' },
+    { name: '..' }
+  ])('rejects unsafe source %o', async (override) => {
+    await expect(ProbeAgent.installPlugin({ ...source(), ...override })).rejects.toThrow();
+  });
+});
+
+describe('read-only document tool', () => {
+  test('only reads registered documents and respects tool policy', async () => {
+    const documents = new Map([['example/test', async () => 'hello']]);
+    expect(agent({ documents })._buildNativeTools({}).readDocument).toBeUndefined();
+    const a = agent({ documents, allowedTools: ['readDocument'] });
+    documents.set('injected', 'secret');
+    const tools = a._buildNativeTools({});
+    expect(Object.keys(tools)).toEqual(['readDocument']);
+    const read = async (p) => JSON.stringify(await tools.readDocument.execute(p));
+    expect(await read({ filter: 'TEST' })).toContain('example/test');
+    expect(await read({ name: 'example/test', offset: 1 })).toContain('ello');
+    for (const name of ['injected', '../file', '/etc/passwd', 'https://example.org']) {
+      expect(await read({ name })).toContain('Unknown document');
+    }
+    expect(a._buildNativeTools({ _disableTools: true })).toEqual({});
+  });
 });

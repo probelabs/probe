@@ -1069,6 +1069,36 @@ Review and pin this digest outside the checkout. Install the directory
 read-only. Rebuild into a fresh directory on upgrade. Do not compile or
 select a digest from the code you are reviewing.
 
+A trusted SDK host can call
+`ProbeAgent.installPlugin({name, source, cache, ref, path, inventory, sha256})`.
+Use a local directory containing `skills/` or an HTTPS or SSH Git URL.
+For Git, set `ref` to a commit SHA or pair a branch or tag with a reviewed
+`sha256`. Use `path` for a directory inside a distribution and optionally
+`inventory` for a source-relative capability inventory. The returned
+`{root, sha256}` identifies a verified cache snapshot. No files are written
+into the source. A host may supply an async `githubToken(owner, repo)`
+callback for GitHub HTTPS downloads. A local cache hit needs no credentials.
+
+To follow a trusted Git branch, pass its name as `ref` and set
+`refreshInterval: '5m'` instead of pinning a digest. Pass `requiredSkills`
+to reject revisions that drop a configured skill. The default
+`cacheStrategy: 'background'` waits for the initial build. The first access
+after expiry returns the previous bundle while a single refresh checks
+the remote. Idle sources do no work. Only successful builds replace the
+published snapshot. Use `'fresh'` to wait for a remote check on every
+access or `'cache-only'` to fail on a cache miss without contacting Git.
+The shared `gitSnapshot` export provides the same policy for bare Git
+repositories. An explicit strategy without an interval defaults to five
+minutes. Intervals accept positive whole seconds, minutes or hours.
+
+An SDK host can call `ProbeAgent.readAutomaticSkill({root, sha256, allow, name, plugin})`
+to read one automatic skill. This never grants a tool or activates a manual
+skill. Optional `resources` must be exact names from the lock. To let a
+reviewer inspect a finite set of snapshots, pass a `documents` Map with
+text values or async loaders and set `allowedTools: ['readDocument']`.
+This native tool lists names and pages text. The model cannot construct
+a filesystem path or URL for a loader. Keep loaders bound to immutable data.
+
 ```sh
 probe agent --skill-bundle /opt/plugins --skill-digest "$SKILL_DIGEST" \
   --skill engineering:coverage --allowed-tools listSkills,useSkill \
