@@ -327,15 +327,24 @@ export class ProbeAgent {
    * Read instructions for an assistant's automatically selected skill. This is
    * data, never configuration. Keep explicit entries on the activation path.
    */
-  static async readAutomaticSkill({ root, sha256, allow, name, plugin, resources = [] }) {
+  static async readAutomaticSkill(options) {
+    const body = await ProbeAgent.readSkillInstructions({ ...options, activate: undefined });
+    if (body === null) throw new Error('Unavailable automatic skill: ' + options.name);
+    return body;
+  }
+
+  // Only a host handling an explicit user command may supply activate.
+  static async readSkillInstructions({ root, sha256, allow, name, plugin, resources = [], activate }) {
     if (!Array.isArray(allow) || !allow.includes(name) || !Array.isArray(resources)) {
-      throw new Error('Automatic skill requires a host grant');
+      throw new Error('Skill requires a host grant');
     }
-    const registry = new BundleRegistry({ root, sha256, allow: [name], skills: [name] });
-    const [skill] = await registry.loadSkills();
-    if (plugin !== undefined && (!plugin || skill.plugin !== plugin)) {
+    const registry = new BundleRegistry({ root, sha256, allow: [name] });
+    await registry.loadSkills();
+    const skill = registry.getSkill(name);
+    if (!skill || (plugin !== undefined && (!plugin || skill.plugin !== plugin))) {
       throw new Error('Skill does not belong to requested plugin');
     }
+    if (skill.explicit && activate !== name) return null;
     const body = await registry.loadSkillInstructions(name, { hints: false });
     const sections = [body];
     for (const resource of new Set(resources)) {
@@ -441,10 +450,6 @@ export class ProbeAgent {
     this.disableJsonValidation = !!options.disableJsonValidation;
     // A host-selected bundle replaces repository skill discovery.
     // SDK only. Names are opaque keys, never filesystem paths or URLs.
-    if (options.documents !== undefined) {
-      if (!(options.documents instanceof Map)) throw new TypeError('Expected a document map');
-      this.documents = new Map(options.documents);
-    }
     this.skillBundle = options.skillBundle && structuredClone(options.skillBundle);
     if (this.skillBundle && (options.disableSkills || options.governedCodexProfile ||
         options.provider === 'codex')) {
@@ -2467,31 +2472,6 @@ export class ProbeAgent {
     // When _disableTools is set, provide no tools — the model responds with text directly
     if (options._disableTools) {
       return nativeTools;
-    }
-
-    if (this.documents && isToolAllowed('readDocument')) {
-      nativeTools.readDocument = wrapTool(
-        'readDocument',
-        { type: 'object', additionalProperties: false, properties: {
-          name: { type: 'string' }, filter: { type: 'string' },
-          offset: { type: 'integer', minimum: 0 }
-        } },
-        'Omit name to list available document names by optional substring filter. Provide an exact name to read. Offset is a zero-based character offset. Each response contains up to 16000 characters.',
-        async ({ name, filter = '', offset = 0 }) => {
-          if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid offset');
-          let text;
-          if (name === undefined) {
-            const needle = filter.toLowerCase();
-            text = [...this.documents.keys()].filter(k => k.toLowerCase().includes(needle)).join('\n');
-          } else {
-            if (!this.documents.has(name)) throw new Error('Unknown document');
-            const doc = this.documents.get(name);
-            text = typeof doc === 'function' ? await doc() : doc;
-          }
-          if (typeof text !== 'string') throw new Error('Invalid document');
-          return { total: text.length, text: text.slice(offset, offset + 16000) };
-        }
-      );
     }
 
     // Add all enabled tools from toolImplementations

@@ -1093,11 +1093,11 @@ minutes. Intervals accept positive whole seconds, minutes or hours.
 
 An SDK host can call `ProbeAgent.readAutomaticSkill({root, sha256, allow, name, plugin})`
 to read one automatic skill. This never grants a tool or activates a manual
-skill. Optional `resources` must be exact names from the lock. To let a
-reviewer inspect a finite set of snapshots, pass a `documents` Map with
-text values or async loaders and set `allowedTools: ['readDocument']`.
-This native tool lists names and pages text. The model cannot construct
-a filesystem path or URL for a loader. Keep loaders bound to immutable data.
+skill. Optional `resources` must be exact names from the lock.
+For an explicit user command, pass the requested name as `activate` to
+`ProbeAgent.readSkillInstructions` with the same grant. An explicit-only
+skill returns `null` without an exact match. Never derive `activate` from
+a model response or tool output.
 
 ```sh
 probe agent --skill-bundle /opt/plugins --skill-digest "$SKILL_DIGEST" \
