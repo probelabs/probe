@@ -4,7 +4,6 @@ import YAML from 'yaml';
 
 const SKILL_NAME_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_SKILL_NAME_LENGTH = 64;
-const MAX_DESCRIPTION_CHARS = 400;
 
 function isValidSkillName(name) {
   if (!name || typeof name !== 'string') return false;
@@ -56,13 +55,6 @@ function extractFrontmatter(content) {
   return { hasFrontmatter: true, frontmatterText, body };
 }
 
-function truncateDescription(text) {
-  if (!text) return '';
-  const trimmed = text.trim();
-  if (trimmed.length <= MAX_DESCRIPTION_CHARS) return trimmed;
-  return `${trimmed.slice(0, MAX_DESCRIPTION_CHARS - 3)}...`;
-}
-
 function normalizeFrontmatter(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
   return data;
@@ -73,7 +65,9 @@ function deriveSkillName(rawName, directoryName, { debug, skillFilePath }) {
   if (isValidSkillName(candidate)) return candidate;
 
   if (rawName && debug) {
-    console.warn(`[skills] Invalid skill name '${rawName}' in ${skillFilePath}; falling back to directory name`);
+    console.warn(
+      `[skills] Invalid skill name '${rawName}' in ${skillFilePath}; falling back to directory name`
+    );
   }
 
   if (isValidSkillName(directoryName)) {
@@ -81,7 +75,9 @@ function deriveSkillName(rawName, directoryName, { debug, skillFilePath }) {
   }
 
   if (debug) {
-    console.warn(`[skills] Invalid directory name '${directoryName}' for skill at ${skillFilePath}; skipping`);
+    console.warn(
+      `[skills] Invalid directory name '${directoryName}' for skill at ${skillFilePath}; skipping`
+    );
   }
 
   return null;
@@ -92,7 +88,7 @@ function deriveDescription(rawDescription, body) {
   if (!description) {
     description = getFirstParagraph(body);
   }
-  return truncateDescription(description);
+  return description.trim();
 }
 
 export function stripFrontmatter(content) {
@@ -104,10 +100,10 @@ function createError(code, message) {
   return { code, message };
 }
 
-export async function parseSkillFile(skillFilePath, directoryName) {
+export async function parseSkillFile(skillFilePath, directoryName, source) {
   let content;
   try {
-    content = await readFile(skillFilePath, 'utf8');
+    content = source ?? (await readFile(skillFilePath, 'utf8'));
   } catch (error) {
     return {
       skill: null,
@@ -137,6 +133,10 @@ export async function parseSkillFile(skillFilePath, directoryName) {
 
   data = normalizeFrontmatter(data);
 
+  const flag = data['disable-model-invocation'];
+  if (flag !== undefined && !['true', 'false'].includes(flag)) {
+    return { skill: null, error: createError('invalid_invocation', 'Expected true or false') };
+  }
   const rawName = typeof data.name === 'string' ? data.name.trim() : '';
   const name = deriveSkillName(rawName, directoryName, { debug: false, skillFilePath });
   if (!name) {
@@ -153,6 +153,7 @@ export async function parseSkillFile(skillFilePath, directoryName) {
     skill: {
       name,
       description,
+      explicit: flag === 'true' || data.invocation === 'explicit',
       skillFilePath,
       directoryName,
       sourceDir: dirname(skillFilePath)

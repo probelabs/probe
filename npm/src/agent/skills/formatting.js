@@ -14,7 +14,7 @@ export function formatAvailableSkillsXml(skills) {
   for (const skill of skills) {
     lines.push('  <skill>');
     lines.push(`    <name>${escapeXml(skill.name)}</name>`);
-    lines.push(`    <description>${escapeXml(skill.description || '')}</description>`);
+    lines.push(`    <description>${escapeXml((skill.description || '').slice(0, 400))}</description>`);
     lines.push('  </skill>');
   }
   lines.push('</available_skills>');

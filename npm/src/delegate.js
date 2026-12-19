@@ -391,6 +391,7 @@ export async function delegate({
 	promptType = undefined,
 	customPrompt = null,
 	completionPrompt = null,
+	skillBundle,
 	allowedTools = null,
 	disableTools = false,
 	searchDelegate = undefined,
@@ -502,6 +503,7 @@ export async function delegate({
 			bashConfig, // Inherit from parent
 			allowEdit,  // Inherit from parent
 			architectureFileName,
+			skillBundle,
 			allowedTools,
 			disableTools,
 			searchDelegate,

@@ -1,3 +1,4 @@
+use super::common::truncate_to_char_boundary;
 use super::language_trait::LanguageImpl;
 use tree_sitter::{Language as TSLanguage, Node};
 
@@ -88,20 +89,6 @@ impl MarkdownLanguage {
         }
         None
     }
-}
-
-/// Returns the longest prefix of `text` that fits in `max_bytes` and ends on a
-/// UTF-8 char boundary; slicing at a raw byte offset panics when a multi-byte
-/// character straddles it.
-fn truncate_to_char_boundary(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 impl LanguageImpl for MarkdownLanguage {

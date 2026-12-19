@@ -125,6 +125,16 @@ export interface ProbeAgentOptions {
   disableSkills?: boolean;
   /** Skill directories to scan relative to repo root */
   skillDirs?: string[];
+  /** Trusted lock and optional host-selected skill. Replaces repository discovery. */
+  skillBundle?: {
+    root: string;
+    sha256: string;
+    allow?: string[];
+    skills?: string[];
+    plugins?: Array<string | { name: string; skills: string[] }>;
+    activate?: string;
+    resources?: string[];
+  };
   /** Custom prompt to run after completion for validation/review (runs before mermaid/JSON validation) */
   completionPrompt?: string;
   /** Enable task management system for tracking multi-step progress */
@@ -393,6 +403,8 @@ export interface CloneOptions {
  * ProbeAgent class - AI-powered code exploration and interaction
  */
 export declare class ProbeAgent {
+  static readonly skillBundleVersion: 1;
+  static resolveSkillCatalog(options: NonNullable<ProbeAgentOptions['skillBundle']>): Promise<string[]>;
   /** Unique session identifier */
   readonly sessionId: string;
   

@@ -48,11 +48,14 @@ export const delegateSchema = z.object({
 });
 
 export const listSkillsSchema = z.object({
+	offset: z.number().int().nonnegative().optional().describe('Offset for the next page of skills'),
 	filter: z.string().optional().describe('Optional substring filter to match skill names or descriptions.')
 });
 
 export const useSkillSchema = z.object({
-	name: z.string().describe('Skill name to load and activate.')
+	name: z.string().describe('Skill name to load and activate.'),
+	resource: z.string().optional().describe('Read a listed references/ or assets/ file of an active skill'),
+	offset: z.number().int().nonnegative().optional().describe('Character offset for the next page of a resource')
 });
 
 export const listFilesSchema = z.object({

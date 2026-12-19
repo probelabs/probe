@@ -1,3 +1,4 @@
+use super::common::truncate_to_char_boundary;
 use super::language_trait::LanguageImpl;
 use tree_sitter::{Language as TSLanguage, Node};
 
@@ -200,7 +201,10 @@ impl LanguageImpl for YamlLanguage {
                     if lines.len() == 1 {
                         // Single line key-value pair
                         if full_text.len() > 80 {
-                            Some(format!("{}...", &full_text[..77].trim()))
+                            Some(format!(
+                                "{}...",
+                                truncate_to_char_boundary(&full_text, 77).trim()
+                            ))
                         } else {
                             Some(full_text.trim().to_string())
                         }
@@ -229,7 +233,7 @@ impl LanguageImpl for YamlLanguage {
                 let item_text = self.get_node_text(node, source);
                 let cleaned = item_text.trim().trim_start_matches('-').trim();
                 if cleaned.len() > 60 {
-                    Some(format!("- {}...", &cleaned[..57]))
+                    Some(format!("- {}...", truncate_to_char_boundary(cleaned, 57)))
                 } else if !cleaned.is_empty() {
                     Some(format!("- {}", cleaned))
                 } else {
@@ -245,7 +249,10 @@ impl LanguageImpl for YamlLanguage {
                     .unwrap_or("")
                     .trim();
                 if first_line.len() > 50 {
-                    Some(format!("| {}...", &first_line[..47]))
+                    Some(format!(
+                        "| {}...",
+                        truncate_to_char_boundary(first_line, 47)
+                    ))
                 } else if !first_line.is_empty() {
                     Some(format!("| {}", first_line))
                 } else {
@@ -261,7 +268,10 @@ impl LanguageImpl for YamlLanguage {
                     .unwrap_or("")
                     .trim();
                 if first_line.len() > 50 {
-                    Some(format!("> {}...", &first_line[..47]))
+                    Some(format!(
+                        "> {}...",
+                        truncate_to_char_boundary(first_line, 47)
+                    ))
                 } else if !first_line.is_empty() {
                     Some(format!("> {}", first_line))
                 } else {
@@ -272,7 +282,10 @@ impl LanguageImpl for YamlLanguage {
                 // Comment
                 let comment_text = self.get_node_text(node, source);
                 if comment_text.len() > 60 {
-                    Some(format!("{}...", &comment_text[..57].trim()))
+                    Some(format!(
+                        "{}...",
+                        truncate_to_char_boundary(&comment_text, 57).trim()
+                    ))
                 } else {
                     Some(comment_text.trim().to_string())
                 }
@@ -494,6 +507,27 @@ jest_config:
                 assert!(sig.starts_with(">"));
                 assert!(sig.contains("This is a long"));
             }
+        }
+    }
+
+    #[test]
+    fn yaml_signatures_preserve_utf8_at_preview_limits() {
+        let lang = YamlLanguage::new();
+        // Place the three-byte warning sign across each cut. The sequence
+        // marker is stripped before truncating, unlike a key or comment.
+        for (kind, prefix, padding_len) in [
+            ("block_sequence_item", "- ", 55),
+            ("block_mapping_pair", "name: ", 69),
+            ("comment", "# ", 53),
+        ] {
+            let padding = "a".repeat(padding_len);
+            let source = format!("{prefix}{padding}⚠ warning message\n");
+            let tree = parse_yaml(&source);
+            let node = get_first_node_of_kind(tree.root_node(), kind).unwrap();
+            assert_eq!(
+                lang.get_symbol_signature(&node, source.as_bytes()),
+                Some(format!("{prefix}{padding}..."))
+            );
         }
     }
 
