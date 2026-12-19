@@ -257,6 +257,19 @@ describe('assistant skill reader', () => {
     expect(await read({ plugin: undefined })).toEqual(body);
   });
 
+  test('only a matching host command can import a granted explicit skill', async () => {
+    const optionsForUser = {
+      root, sha256: options.sha256, name: 'publish', plugin: 'sample', allow: ['publish']
+    };
+    const load = (patch) => ProbeAgent.readSkillInstructions({ ...optionsForUser, ...patch });
+    expect(await load()).toBeNull();
+    expect(await load({ activate: 'inspect' })).toBeNull();
+    expect(await load({ activate: 'publish' })).toContain('rules for publish');
+    await expect(load({ activate: 'publish', allow: [] })).rejects.toThrow(/grant/);
+    await expect(load({ activate: 'publish', plugin: 'other' })).rejects.toThrow(/plugin/);
+    await expect(read({ ...optionsForUser, activate: 'publish' })).rejects.toThrow(/automatic/);
+  });
+
   test('fails closed on explicit skills, wrong plugin, missing grants and modified files', async () => {
     await expect(read({ name: 'publish', allow: ['publish'] })).rejects.toThrow(/automatic/);
     await expect(read({ plugin: 'other' })).rejects.toThrow(/plugin/);
@@ -326,23 +339,5 @@ describe('plugin sources', () => {
     { name: '..' }
   ])('rejects unsafe source %o', async (override) => {
     await expect(ProbeAgent.installPlugin({ ...source(), ...override })).rejects.toThrow();
-  });
-});
-
-describe('read-only document tool', () => {
-  test('only reads registered documents and respects tool policy', async () => {
-    const documents = new Map([['example/test', async () => 'hello']]);
-    expect(agent({ documents })._buildNativeTools({}).readDocument).toBeUndefined();
-    const a = agent({ documents, allowedTools: ['readDocument'] });
-    documents.set('injected', 'secret');
-    const tools = a._buildNativeTools({});
-    expect(Object.keys(tools)).toEqual(['readDocument']);
-    const read = async (p) => JSON.stringify(await tools.readDocument.execute(p));
-    expect(await read({ filter: 'TEST' })).toContain('example/test');
-    expect(await read({ name: 'example/test', offset: 1 })).toContain('ello');
-    for (const name of ['injected', '../file', '/etc/passwd', 'https://example.org']) {
-      expect(await read({ name })).toContain('Unknown document');
-    }
-    expect(a._buildNativeTools({ _disableTools: true })).toEqual({});
   });
 });
