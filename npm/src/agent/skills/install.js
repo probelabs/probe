@@ -14,6 +14,7 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { gitSnapshot } from '../../git-snapshot.js';
 import { buildSkillBundle } from './bundle.js';
 
 const run = promisify(execFile);
@@ -37,7 +38,7 @@ function remote(source) {
   return url;
 }
 
-async function checkout(cwd, url, ref, githubToken) {
+async function environment(cwd, url, githubToken) {
   const env = {
     PATH: process.env.PATH,
     HOME: cwd,
@@ -47,8 +48,6 @@ async function checkout(cwd, url, ref, githubToken) {
     GIT_SSH_COMMAND: 'ssh -oBatchMode=yes -oStrictHostKeyChecking=yes',
     ...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {})
   };
-  const git = (args, extra) => run('git', args, { cwd, env: { ...env, ...extra }, timeout: 90000 });
-  await git(['init', '--quiet']);
   const match = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)$/.exec(url.href);
   const token =
     match && githubToken ? await githubToken(match[1], match[2].replace(/\.git$/, '')) : undefined;
@@ -60,10 +59,23 @@ async function checkout(cwd, url, ref, githubToken) {
           'Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64')
       }
     : {};
-  await git(
-    ['-c', 'http.followRedirects=false', 'fetch', '--quiet', '--depth=1', '--no-tags', url.href, ref],
-    auth
-  );
+  return { ...env, ...auth };
+}
+
+async function checkout(cwd, url, ref, githubToken) {
+  const env = await environment(cwd, url, githubToken);
+  const git = (args) => run('git', args, { cwd, env, timeout: 90000 });
+  await git(['init', '--quiet']);
+  await git([
+    '-c',
+    'http.followRedirects=false',
+    'fetch',
+    '--quiet',
+    '--depth=1',
+    '--no-tags',
+    url.href,
+    ref
+  ]);
   await git(['checkout', '--quiet', '--detach', 'FETCH_HEAD']);
 }
 
@@ -96,7 +108,19 @@ async function stage(base, path, name, output) {
   }
 }
 
-export async function installPlugin({ name, source, ref, path, inventory, sha256, cache, githubToken }) {
+export async function installPlugin({
+  name,
+  source,
+  ref,
+  path,
+  inventory,
+  sha256,
+  cache,
+  githubToken,
+  refreshInterval,
+  cacheStrategy,
+  requiredSkills = []
+}) {
   if (
     typeof name !== 'string' ||
     !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) ||
@@ -111,10 +135,13 @@ export async function installPlugin({ name, source, ref, path, inventory, sha256
     throw new Error('Invalid plugin source or digest');
   if (source.startsWith('file:')) source = fileURLToPath(source);
   const url = remote(source);
-  if (url && (typeof ref !== 'string' || !safe(ref) || (!sha256 && !/^[a-f0-9]{40}$/.test(ref))))
+  const tracking = refreshInterval !== undefined || cacheStrategy !== undefined;
+  if (tracking && (!url || sha256)) throw new Error('Only unpinned Git branches support refresh');
+  if (url && (typeof ref !== 'string' || !safe(ref) || (!tracking && !sha256 && !/^[a-f0-9]{40}$/.test(ref))))
     throw new Error('Pin a Git commit or supply a ref and reviewed digest');
   if (!url && ref !== undefined) throw new Error('A local directory does not take a Git ref');
   const cached = async (digest) => {
+    if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error('Invalid snapshot digest');
     const root = join(cache, digest);
     const existing = await stat(root);
     if (!existing) return;
@@ -135,38 +162,70 @@ export async function installPlugin({ name, source, ref, path, inventory, sha256
     if (hit) return hit;
   }
   await mkdir(cache, { recursive: true, mode: 0o700 });
-  const work = await mkdtemp(join(cache, '.install-'));
-  try {
-    const base = url ? join(work, 'repo') : resolve(source);
-    if (url) {
-      await mkdir(base);
-      await checkout(base, url, ref, githubToken);
+  if (!tracking) return build();
+
+  const snapshot = await gitSnapshot({
+    cache: join(cache, 'git'),
+    source: url.href,
+    ref,
+    refreshInterval,
+    cacheStrategy,
+    scope: [name, path, inventory, requiredSkills],
+    environment: (dir) => environment(dir, url, githubToken),
+    async prepare(candidate) {
+      return (await build(candidate)).sha256;
     }
-    const output = join(work, 'bundle');
-    await stage(base, path, name, output);
-    let capabilities = [];
-    if (inventory) {
-      const file = join(base, inventory);
-      if (!(await lstat(file)).isFile() || (await realpath(file)) !== join(await realpath(base), inventory))
-        throw new Error('Expected an inventory file');
-      capabilities = JSON.parse(await readFile(file, 'utf8')).capabilities;
-      if (!Array.isArray(capabilities) || !capabilities.length)
-        throw new Error('Missing capability inventory');
-    }
-    const built = await buildSkillBundle(output, { plugins: true, capabilities });
-    if (sha256 && built.sha256 !== sha256) throw new Error('Installed skills differ from the deployment pin');
-    await writeFile(join(output, 'skills.lock.json'), built.index, { flag: 'wx' });
-    const root = join(cache, built.sha256);
+  });
+  const hit = await cached(snapshot.digest);
+  if (!hit) throw new Error('Missing cached plugin');
+  return hit;
+
+  async function build(snapshot) {
+    const work = await mkdtemp(join(cache, '.install-'));
     try {
-      await rename(output, root);
-    } catch (error) {
-      if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
-      const hit = await cached(built.sha256);
-      if (!hit) throw error;
-      return hit;
+      const base = url ? join(work, 'repo') : resolve(source);
+      if (url) {
+        await mkdir(base);
+        if (snapshot) {
+          await snapshot.git(['--work-tree=' + base, 'checkout', snapshot.commit, '--', '.'], {
+            GIT_INDEX_FILE: join(work, 'index')
+          });
+        } else await checkout(base, url, ref, githubToken);
+      }
+      const output = join(work, 'bundle');
+      await stage(base, path, name, output);
+      let capabilities = [];
+      if (inventory) {
+        const file = join(base, inventory);
+        if (!(await lstat(file)).isFile() || (await realpath(file)) !== join(await realpath(base), inventory))
+          throw new Error('Expected an inventory file');
+        capabilities = JSON.parse(await readFile(file, 'utf8')).capabilities;
+        if (!Array.isArray(capabilities) || !capabilities.length)
+          throw new Error('Missing capability inventory');
+      }
+      const built = await buildSkillBundle(output, { plugins: true, capabilities });
+      if (requiredSkills.length) {
+        const skills = JSON.parse(built.index).skills;
+        for (const id of requiredSkills) {
+          if (!skills.some((skill) => skill.plugin === name && skill.name === id))
+            throw new Error('Missing configured skill ' + id);
+        }
+      }
+      if (sha256 && built.sha256 !== sha256)
+        throw new Error('Installed skills differ from the deployment pin');
+      await writeFile(join(output, 'skills.lock.json'), built.index, { flag: 'wx' });
+      const root = join(cache, built.sha256);
+      try {
+        await rename(output, root);
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
+        const hit = await cached(built.sha256);
+        if (!hit) throw error;
+        return hit;
+      }
+      return { root, sha256: built.sha256 };
+    } finally {
+      await rm(work, { recursive: true, force: true });
     }
-    return { root, sha256: built.sha256 };
-  } finally {
-    await rm(work, { recursive: true, force: true });
   }
 }

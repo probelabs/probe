@@ -413,6 +413,9 @@ export declare class ProbeAgent {
     ref?: string;
     path?: string;
     inventory?: string;
+    refreshInterval?: string;
+    cacheStrategy?: 'background' | 'fresh' | 'cache-only';
+    requiredSkills?: string[];
     sha256?: string;
     githubToken?: (owner: string, repo: string) => Promise<string | undefined>;
   }): Promise<{ root: string; sha256: string }>;

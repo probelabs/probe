@@ -1077,7 +1077,19 @@ For Git, set `ref` to a commit SHA or pair a branch or tag with a reviewed
 `inventory` for a source-relative capability inventory. The returned
 `{root, sha256}` identifies a verified cache snapshot. No files are written
 into the source. A host may supply an async `githubToken(owner, repo)`
-callback for GitHub HTTPS downloads. The callback is skipped on cache hits.
+callback for GitHub HTTPS downloads. A local cache hit needs no credentials.
+
+To follow a trusted Git branch, pass its name as `ref` and set
+`refreshInterval: '5m'` instead of pinning a digest. Pass `requiredSkills`
+to reject revisions that drop a configured skill. The default
+`cacheStrategy: 'background'` waits for the initial build. The first access
+after expiry returns the previous bundle while a single refresh checks
+the remote. Idle sources do no work. Only successful builds replace the
+published snapshot. Use `'fresh'` to wait for a remote check on every
+access or `'cache-only'` to fail on a cache miss without contacting Git.
+The shared `gitSnapshot` export provides the same policy for bare Git
+repositories. An explicit strategy without an interval defaults to five
+minutes. Intervals accept positive whole seconds, minutes or hours.
 
 An SDK host can call `ProbeAgent.readAutomaticSkill({root, sha256, allow, name, plugin})`
 to read one automatic skill. This never grants a tool or activates a manual

@@ -282,6 +282,17 @@ describe('plugin sources', () => {
     expect((await ProbeAgent.installPlugin(source())).sha256).not.toEqual(local.sha256);
     await expect(ProbeAgent.installPlugin({ ...source(), sha256: local.sha256 })).rejects.toThrow(/pin/);
   });
+  test('rejects updates missing the configured skill and never floats a pin', async () => {
+    const before = await ProbeAgent.installPlugin(source());
+    await expect(ProbeAgent.installPlugin({
+      ...source(), requiredSkills: ['missing']
+    })).rejects.toThrow(/Missing configured skill/);
+    expect(await ProbeAgent.installPlugin(source())).toEqual(before);
+    await expect(ProbeAgent.installPlugin({
+      ...source(), source: 'https://github.com/example/plugins.git', ref: 'dist',
+      sha256: before.sha256, refreshInterval: '5m'
+    })).rejects.toThrow(/unpinned/);
+  });
   test('Git cache verifies the pin offline and rejects modified files', async () => {
     const local = await ProbeAgent.installPlugin(source());
     const git = {

@@ -503,6 +503,9 @@ export declare class ProbeAgent {
     ref?: string;
     path?: string;
     inventory?: string;
+    refreshInterval?: string;
+    cacheStrategy?: 'background' | 'fresh' | 'cache-only';
+    requiredSkills?: string[];
     sha256?: string;
     githubToken?: (owner: string, repo: string) => Promise<string | undefined>;
   }): Promise<{ root: string; sha256: string }>;
@@ -1282,3 +1285,16 @@ export declare function initializeTelemetryFromOptions(options: any): TelemetryC
 
 // Default export for ES modules
 export { ProbeAgent as default };
+
+/** Follow a Git branch without changing existing checkouts. */
+export declare function gitSnapshot(options: {
+  cache: string;
+  source: string;
+  ref: string;
+  refreshInterval?: string;
+  cacheStrategy?: 'background' | 'fresh' | 'cache-only';
+  depth?: number;
+  timeout?: number;
+  environment?: (dir: string) => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+  onError?: () => void;
+}): Promise<{dir: string; commit: string; checkedAt: number}>;
