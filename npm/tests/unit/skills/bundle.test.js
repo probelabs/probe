@@ -1,6 +1,6 @@
-import { installSkillBundle } from '../../../src/agent/skills/install.js';
+import { pathToFileURL } from 'node:url';
 import { beforeEach, afterEach, describe, expect, test } from '@jest/globals';
-import { cp, readdir, mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
+import { readdir, mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProbeAgent } from '../../../src/agent/ProbeAgent.js';
@@ -268,37 +268,54 @@ describe('assistant skill reader', () => {
   });
 });
 
-describe('operator installation', () => {
-  const source = { repository: 'example/plugins', revision: 'a'.repeat(40), path: 'dist/plugins' };
-  async function checkout(work) {
-    await cp(join(root, 'sample'), join(work, source.path, 'sample'), { recursive: true });
-  }
-  test('published atomically, reusable offline and checked after installation', async () => {
-    const policy = { root: join(root, 'cached'), sha256: options.sha256, source };
-    const offline = () => {
-      throw new Error('offline');
+describe('plugin sources', () => {
+  const source = () => ({ name: 'sample', source: join(root, 'sample'), cache: join(root, 'cache') });
+  test('directory and file URLs use the same verified snapshot and leave the source untouched', async () => {
+    await writeFile(join(source().source, 'skills/inspect/run.sh'), 'never copy this script');
+    const local = await ProbeAgent.installPlugin(source());
+    expect(await readdir(join(local.root, 'sample/skills/inspect'))).not.toContain('run.sh');
+    expect(local.sha256).toBe(options.sha256);
+    const fileURL = pathToFileURL(source().source).href;
+    expect(await ProbeAgent.installPlugin({ ...source(), source: fileURL })).toEqual(local);
+    expect(await readdir(source().source)).toEqual(['skills']);
+    await writeFile(file, 'edited locally');
+    expect((await ProbeAgent.installPlugin(source())).sha256).not.toEqual(local.sha256);
+    await expect(ProbeAgent.installPlugin({ ...source(), sha256: local.sha256 })).rejects.toThrow(/pin/);
+  });
+  test('Git cache verifies the pin offline and rejects modified files', async () => {
+    const local = await ProbeAgent.installPlugin(source());
+    const git = {
+      ...source(),
+      source: 'https://github.com/example/plugins.git',
+      ref: 'dist',
+      sha256: local.sha256,
+      githubToken: async () => {
+        throw new Error('offline');
+      }
     };
-    await installSkillBundle(policy, checkout);
-    await installSkillBundle(policy, offline);
-    expect(await ProbeAgent.readAutomaticSkill({ ...policy, allow: ['inspect'], name: 'inspect' })).toBe(
-      'rules for inspect'
+    expect(await ProbeAgent.installPlugin(git)).toEqual(local);
+    expect(await ProbeAgent.installPlugin({ ...git, source: 'git@example.org:org/plugins.git' })).toEqual(
+      local
     );
-    await writeFile(join(policy.root, 'sample/skills/inspect/SKILL.md'), 'tampered');
-    await expect(installSkillBundle(policy, offline)).rejects.toThrow();
+    await writeFile(join(local.root, 'sample/skills/inspect/references/guide.md'), 'tampered');
+    await expect(ProbeAgent.installPlugin(git)).rejects.toThrow(/cache/);
   });
-  test('rejects an unexpected digest without leaving a partial installation', async () => {
-    const policy = { root: join(root, 'cached'), sha256: 'a'.repeat(64), source };
-    await expect(installSkillBundle(policy, checkout)).rejects.toThrow(/pin/);
-    expect(await readdir(root)).toEqual(['sample', 'skills.lock.json']);
+  test('bad digests and symlinks never leave a partial cache entry', async () => {
+    await expect(ProbeAgent.installPlugin({ ...source(), sha256: 'a'.repeat(64) })).rejects.toThrow(/pin/);
+    await symlink(file, join(source().source, 'skills/inspect/references/link'));
+    await expect(ProbeAgent.installPlugin(source())).rejects.toThrow(/link/);
+    expect(await readdir(source().cache)).toEqual([]);
   });
-  test.each([{ path: '../x' }, { repository: 'file:///tmp' }, { revision: 'main' }, { inventory: '/abs' }])(
-    'rejects unsafe inputs before fetching %o',
-    async (override) => {
-      await expect(
-        installSkillBundle({ ...options, source: { ...source, ...override } }, checkout)
-      ).rejects.toThrow(/pinned repository/);
-    }
-  );
+  test.each([
+    { path: '../x' },
+    { source: 'https://user:pass@example.org/a/b' },
+    { source: 'ext::command' },
+    { source: 'https://example.org/team/repo.git', ref: 'main' },
+    { inventory: '/abs' },
+    { name: '..' }
+  ])('rejects unsafe source %o', async (override) => {
+    await expect(ProbeAgent.installPlugin({ ...source(), ...override })).rejects.toThrow();
+  });
 });
 
 describe('read-only document tool', () => {

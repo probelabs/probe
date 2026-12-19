@@ -406,6 +406,16 @@ export interface CloneOptions {
  */
 export declare class ProbeAgent {
   static readonly skillBundleVersion: 1;
+  static installPlugin(options: {
+    name: string;
+    source: string;
+    cache: string;
+    ref?: string;
+    path?: string;
+    inventory?: string;
+    sha256?: string;
+    githubToken?: (owner: string, repo: string) => Promise<string | undefined>;
+  }): Promise<{ root: string; sha256: string }>;
   static readAutomaticSkill(options: {
     root: string;
     sha256: string;

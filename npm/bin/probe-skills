@@ -2,7 +2,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { installSkillBundle } from '../src/agent/skills/install.js';
 import { buildSkillBundle } from '../src/agent/skills/bundle.js';
 
 const { values, positionals } = parseArgs({
@@ -12,16 +11,8 @@ const { values, positionals } = parseArgs({
     inventory: { type: 'string' }
   }
 });
-if (positionals.length === 2 && positionals[0] === 'install') {
-  const policy = JSON.parse(await readFile(positionals[1], 'utf8'));
-  await installSkillBundle(policy);
-  console.log(policy.sha256);
-  process.exit(0);
-}
 if (positionals.length !== 2 || positionals[0] !== 'build') {
-  throw new Error(
-    'Usage: probe-skills build <root> [--plugins] [--inventory inventory.json] or probe-skills install <policy.json>'
-  );
+  throw new Error('Usage: probe-skills build <root> [--plugins] [--inventory inventory.json]');
 }
 const root = positionals[1];
 const capabilities = values.inventory

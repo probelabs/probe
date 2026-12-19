@@ -88,6 +88,7 @@ import {
   MCPXmlBridge,
   loadMCPConfigurationFromPath
 } from './mcp/index.js';
+import { installPlugin } from './skills/install.js';
 import { BundleRegistry } from './skills/bundle.js';
 import { SkillRegistry } from './skills/registry.js';
 import { formatAvailableSkillsXml as formatAvailableSkills } from './skills/formatting.js';
@@ -320,6 +321,7 @@ export function sanitizeToolInputSchema(schema) {
  */
 export class ProbeAgent {
   static skillBundleVersion = 1;
+  static installPlugin = installPlugin;
 
   /**
    * Read instructions for an assistant's automatically selected skill. This is

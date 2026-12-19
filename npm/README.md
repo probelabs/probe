@@ -1069,15 +1069,15 @@ Review and pin this digest outside the checkout. Install the directory
 read-only. Rebuild into a fresh directory on upgrade. Do not compile or
 select a digest from the code you are reviewing.
 
-For an operator-managed GitHub distribution, run
-`probe-skills install /etc/agent/policy.json`. The policy includes
-`root` (an absolute cache directory dedicated to this digest), `sha256`
-(the reviewed lock digest), and a `source` object with `repository`
-(owner/repo), `revision` (full commit SHA), `path` (directory of plugins)
-and optionally `inventory` (repository-relative file). Private fetches use
-`GH_TOKEN` or `GITHUB_TOKEN` for that one Git command. New installs are
-verified before publication. Existing installs are checked offline.
-Use a new root when changing pins. Keep the policy outside editable projects.
+A trusted SDK host can call
+`ProbeAgent.installPlugin({name, source, cache, ref, path, inventory, sha256})`.
+Use a local directory containing `skills/` or an HTTPS or SSH Git URL.
+For Git, set `ref` to a commit SHA or pair a branch or tag with a reviewed
+`sha256`. Use `path` for a directory inside a distribution and optionally
+`inventory` for a source-relative capability inventory. The returned
+`{root, sha256}` identifies a verified cache snapshot. No files are written
+into the source. A host may supply an async `githubToken(owner, repo)`
+callback for GitHub HTTPS downloads. The callback is skipped on cache hits.
 
 An SDK host can call `ProbeAgent.readAutomaticSkill({root, sha256, allow, name, plugin})`
 to read one automatic skill. This never grants a tool or activates a manual
