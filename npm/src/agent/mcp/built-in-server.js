@@ -10,7 +10,7 @@ import { Server as MCPServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { asSchema } from 'ai';
-import { searchSchema, extractSchema, listFilesSchema } from '../../tools/common.js';
+import { searchSchema, extractSchema, listFilesSchema, listSkillsSchema, useSkillSchema } from '../../tools/common.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -26,6 +26,11 @@ const TOOL_DESCRIPTORS = Object.freeze({
   search: descriptor('Search for code patterns using semantic search', searchSchema),
   extract: descriptor('Extract code from files or symbols', extractSchema),
   listFiles: descriptor('List files in a directory', listFilesSchema)
+});
+
+const SKILL_READERS = Object.freeze({
+  listSkills: descriptor('List authorized skill names and descriptions. Filter by substring or page via offset.', listSkillsSchema),
+  useSkill: descriptor('Load skill instructions by name, then read an associated reference by name and resource.', useSkillSchema)
 });
 
 const ARGUMENT_DOMAIN = Buffer.from('reqproof.probe.tool-arguments/v1', 'utf8');
@@ -73,8 +78,8 @@ function argumentDigest(value) {
   return `sha256:${createHash('sha256').update(length(ARGUMENT_DOMAIN)).update(ARGUMENT_DOMAIN).update(length(payload)).update(payload).digest('hex')}`;
 }
 
-async function validateToolArguments(name, args) {
-  const contract = TOOL_DESCRIPTORS[name];
+async function validateToolArguments(name, args, descriptors = TOOL_DESCRIPTORS) {
+  const contract = descriptors[name];
   if (!contract) return { value: args };
   try { if (!args || Array.isArray(args) || typeof args !== 'object') throw new TypeError(); ownData(args, false); }
   catch { throw new TypeError('TOOL_ARGUMENT_CONTAINER_INVALID'); }
@@ -162,6 +167,8 @@ export class BuiltInMCPServer extends EventEmitter {
   constructor(agent, options = {}) {
     super();
     this.agent = agent;
+    this.skillToken = options.skillToken;
+    if (this.skillToken && !agent?.skillBundle) throw new Error('Missing pinned skill bundle');
     this.port = options.port || 0; // 0 = ephemeral port
     this.host = options.host || '127.0.0.1';
     this.httpServer = null;
@@ -226,6 +233,13 @@ export class BuiltInMCPServer extends EventEmitter {
    */
   handleRequest(req, res) {
     const { method, url } = req;
+    if (this.skillToken) {
+      if (url !== '/mcp' || req.headers.origin || req.headers.authorization !== 'Bearer ' + this.skillToken) {
+        res.writeHead(403).end();
+        return;
+      }
+      return this.handleStreamableHTTP(req, res);
+    }
 
     if (this.debug) {
       console.log(`[MCP] Request: ${method} ${url}`);
@@ -673,6 +687,14 @@ export class BuiltInMCPServer extends EventEmitter {
   async handleListTools() {
     const tools = [];
 
+    if (this.skillToken) {
+      for (const [name, { description, inputSchema }] of Object.entries(SKILL_READERS)) {
+        if (this.agent.allowedTools.isEnabled(name) && this.agent.toolImplementations[name])
+          tools.push({ name, description, inputSchema });
+      }
+      return { tools };
+    }
+
     // Get tools from agent
     if (this.agent && this.agent.allowedTools) {
       const toolDefs = { ...TOOL_DESCRIPTORS,
@@ -721,6 +743,7 @@ export class BuiltInMCPServer extends EventEmitter {
     const { name, arguments: rawArgs } = params;
 
     // Extract tool name from MCP format
+    if (this.skillToken && !Object.hasOwn(SKILL_READERS, name)) throw new Error('Not a skill reader');
     const toolName = name.replace('mcp__probe__', '');
 
     // Check if tool is enabled
@@ -748,7 +771,7 @@ export class BuiltInMCPServer extends EventEmitter {
       const id = randomUUID();
       const startTime = Date.now();
       let validated;
-      try { validated = await validateToolArguments(toolName, rawArgs); } catch (error) {
+      try { validated = await validateToolArguments(toolName, rawArgs, this.skillToken ? SKILL_READERS : TOOL_DESCRIPTORS); } catch (error) {
         const rejectedEvent = { id, name: toolName, sessionId: this.agent.sessionId, startTime, argumentsDigest: null };
         try { emitToolCall(this.agent, { ...rejectedEvent, status: 'in_progress' }); } catch { /* Rejection remains authoritative. */ }
         const endTime = Date.now();

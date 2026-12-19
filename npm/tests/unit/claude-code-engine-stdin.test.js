@@ -60,6 +60,12 @@ process.stdin.on('end', () => {
   process.stdout.write(JSON.stringify({
     type: 'result',
     result: 'fake-ok bytes=' + input.length,
+    ...(argv.includes('--model') ? {
+      subtype: 'success',
+      is_error: false,
+      stop_reason: input.toString() === 'truncate' ? 'max_tokens' : 'end_turn',
+      modelUsage: { [input.toString() === 'mismatch' ? 'wrong' : argv[argv.indexOf('--model')+1]]: {} }
+    } : {}),
     session_id: 'fake-session-1'
   }) + '\\n');
 });
@@ -138,6 +144,29 @@ describe('enhanced Claude Code engine: prompt on stdin', () => {
   const fakeAgent = () => ({
     toolImplementations: {},
     allowedTools: { isEnabled: () => true }
+  });
+
+  test('skill checks constrain CLI permissions, pin model, check completion and delete temporary files', async () => {
+    useFakeClaude();
+    const agent = {
+      ...fakeAgent(), skillBundle: {}, clientApiModel: 'claude-opus-5-5',
+      toolImplementations: { useSkill: {} },
+      allowedTools: {mode: 'whitelist', allowed: ['useSkill'], isEnabled: name => name === 'useSkill'}
+    };
+    const engine = await createEnhancedClaudeCLIEngine({ agent, systemPrompt: 'Test skill' });
+    const [chunk] = await collect(engine, 'review');
+    expect(chunk.content).toContain('fake-ok');
+    const { argv, systemPromptFile } = JSON.parse(await readFile(argsFile));
+    expect(argv).toEqual(expect.arrayContaining(['--strict-mcp-config','--disable-slash-commands','--no-session-persistence']));
+    for (const [flag, value] of [['--model',agent.clientApiModel],['--tools',''],['--permission-mode','dontAsk'],
+      ['--allowedTools','mcp__probe__useSkill']]) expect(argv[argv.indexOf(flag)+1]).toBe(value);
+    expect(argv).not.toContain('--fallback-model');
+    expect(existsSync(systemPromptFile.path)).toBe(false);
+    expect(existsSync(argv[argv.indexOf('--mcp-config')+1])).toBe(false);
+    await expect(collect(engine, 'mismatch')).rejects.toThrow('pinned model');
+    await expect(collect(engine, 'truncate')).rejects.toThrow('Incomplete');
+    await expect(createEnhancedClaudeCLIEngine({ agent: { ...agent, allowedTools: { mode: 'all' } } })).rejects.toThrow();
+    await expect(createEnhancedClaudeCLIEngine({ agent: { ...agent, clientApiModel: undefined } })).rejects.toThrow();
   });
 
   test('a 2 MB prompt arrives intact on stdin with the same flags as before', async () => {

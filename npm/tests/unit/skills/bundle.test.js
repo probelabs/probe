@@ -213,3 +213,26 @@ describe('skill and plugin selection', () => {
       await expect(ProbeAgent.resolveSkillCatalog({ ...options, ...selection })).rejects.toThrow();
   });
 });
+
+test('Claude skill MCP exposes only granted readers with per-run authentication', async () => {
+  const { BuiltInMCPServer } = await import('../../../src/agent/mcp/built-in-server.js');
+  const a = agent({ allowedTools: ['useSkill', 'search'] });
+  const server = new BuiltInMCPServer(a, { skillToken: 'test-session' });
+  const { port } = await server.start();
+  try {
+    const url = 'http://127.0.0.1:' + port;
+    expect((await fetch(url + '/mcp')).status).toBe(403);
+    expect((await fetch(url + '/rpc', { headers: { authorization: 'Bearer test-session' } })).status).toBe(
+      403
+    );
+    expect((await server.handleListTools()).tools.map((t) => t.name)).toEqual(['useSkill']);
+    await expect(server.handleCallTool({ name: 'search', arguments: {} })).rejects.toThrow();
+    await expect(server.handleCallTool({ name: 'listSkills', arguments: {} })).rejects.toThrow();
+    const ok = await server.handleCallTool({ name: 'useSkill', arguments: { name: 'inspect' } });
+    expect(ok.content[0].text).toContain('rules for inspect');
+    const denied = await server.handleCallTool({ name: 'useSkill', arguments: { name: 'publish' } });
+    expect(denied.isError).toBe(true);
+  } finally {
+    await server.stop();
+  }
+});

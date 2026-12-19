@@ -25,6 +25,8 @@ const CLAUDE_NOT_FOUND_MESSAGE = 'Claude Code not found. Please install it first
 export async function createEnhancedClaudeCLIEngine(options = {}) {
   const { agent, systemPrompt, customPrompt, debug, sessionId, allowedTools, timeout = 120000 } = options;
 
+  if (agent?.skillBundle) return createSkillEngine(agent, systemPrompt, timeout);
+
   // Create or reuse session
   const session = new Session(
     sessionId || randomBytes(8).toString('hex'),
@@ -766,7 +768,7 @@ async function writeSystemPromptFile(systemPrompt, sessionId) {
  * @param {string} prompt - prompt text delivered on stdin
  * @param {{debug?: boolean, launch?: object, env?: object, spawnImpl?: Function}} [options]
  */
-export function spawnClaude(args, prompt, { debug = false, launch, env, spawnImpl = spawn } = {}) {
+export function spawnClaude(args, prompt, { debug = false, launch, env, cwd, spawnImpl = spawn } = {}) {
   for (const arg of args) {
     if (typeof arg !== 'string') {
       throw new TypeError(`Invalid argument type: expected string, got ${typeof arg}`);
@@ -778,6 +780,7 @@ export function spawnClaude(args, prompt, { debug = false, launch, env, spawnImp
 
   const proc = spawnImpl(file, argv, {
     ...options,
+    ...(cwd ? { cwd } : {}),
     env: env || { ...process.env, FORCE_COLOR: '0' },
     stdio: ['pipe', 'pipe', 'pipe']
   });
@@ -844,4 +847,117 @@ function combinePrompts(systemPrompt, customPrompt, agent) {
 
   // Return systemPrompt as-is if no customPrompt
   return systemPrompt || '';
+}
+// The CLI normally manages its own tools and sessions. A pinned skill check
+// starts fresh with only the two Probe readers, narrowed by the host grant.
+export function createSkillEngine(agent, systemPrompt, timeout) {
+  const model = agent.clientApiModel;
+  if (!/^claude-[a-z0-9-]+$/.test(model || '') || !/[0-9]/.test(model))
+    throw new Error('Pin a Claude model ID for skill checks');
+  if (
+    agent.allowedTools.mode === 'all' ||
+    agent.allowedTools.allowed?.some((t) => !['listSkills', 'useSkill'].includes(t))
+  )
+    throw new Error('Claude Code skill checks support only listSkills and useSkill');
+  return {
+    async *query(prompt, opts = {}) {
+      agent.abortSignal?.throwIfAborted();
+      const skillToken = randomBytes(32).toString('hex');
+      const server = new BuiltInMCPServer(agent, { skillToken });
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'probe-skill-'));
+      try {
+        const { port } = await server.start();
+        const { tools } = await server.handleListTools();
+        const mcp = path.join(dir, 'mcp.json');
+        const system = path.join(dir, 'system.txt');
+        await fs.writeFile(system, systemPrompt, { mode: 0o600 });
+        await fs.writeFile(
+          mcp,
+          JSON.stringify({
+            mcpServers: {
+              probe: {
+                type: 'http',
+                url: 'http://127.0.0.1:' + port + '/mcp',
+                headers: { Authorization: 'Bearer ' + skillToken }
+              }
+            }
+          }),
+          { mode: 0o600 }
+        );
+        const args = [
+          '-p',
+          '--model',
+          model,
+          '--output-format',
+          'json',
+          '--no-session-persistence',
+          '--setting-sources',
+          '',
+          '--settings',
+          '{"disableAllHooks":true}',
+          '--disable-slash-commands',
+          '--tools',
+          '',
+          '--permission-mode',
+          'dontAsk',
+          '--system-prompt-file',
+          system,
+          '--strict-mcp-config',
+          '--mcp-config',
+          mcp
+        ];
+        if (tools.length) args.push('--allowedTools', tools.map((t) => 'mcp__probe__' + t.name).join(','));
+        const input = opts.schema ? prompt + '\nRequired response schema:\n' + opts.schema : prompt;
+        if (input.length > CLAUDE_MAX_STDIN_CHARS) throw new Error('Claude Code input too long');
+        const signal = agent.abortSignal;
+        signal?.throwIfAborted();
+        const launched = spawnClaude(args, input, { cwd: dir });
+        const { proc } = launched;
+        let stdout = '';
+        proc.stdout.on('data', (chunk) => {
+          stdout += chunk;
+        });
+        proc.stderr.resume();
+        const stop = () => proc.kill('SIGKILL');
+        const timer = setTimeout(stop, timeout);
+        signal?.addEventListener('abort', stop, { once: true });
+        try {
+          const code = await new Promise((resolve, reject) => {
+            proc.once('error', reject);
+            proc.once('close', resolve);
+          });
+          signal?.throwIfAborted();
+          if (launched.stdinError) throw new Error('Claude Code did not receive the full prompt');
+          if (code !== 0) throw new Error('Claude Code skill check failed or timed out (exit ' + code + ')');
+          const result = JSON.parse(stdout);
+          const models = Object.keys(result.modelUsage || {});
+          if (
+            models.length !== 1 ||
+            models[0] !== model ||
+            (result.modelUsage[model]?.canonicalModel && result.modelUsage[model].canonicalModel !== model)
+          )
+            throw new Error('Claude Code did not confirm the pinned model');
+          if (
+            result.is_error ||
+            result.subtype !== 'success' ||
+            !result.result?.trim() ||
+            result.stop_reason !== 'end_turn'
+          )
+            throw new Error('Incomplete Claude Code skill check');
+          if (agent.debug)
+            console.log('[Probe] Claude Code verified model:', models[0], 'turns:', result.num_turns);
+          yield { type: 'text', content: result.result };
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', stop);
+        }
+      } finally {
+        try {
+          await server.stop();
+        } finally {
+          await fs.rm(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  };
 }

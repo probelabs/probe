@@ -1088,8 +1088,16 @@ const agent = new ProbeAgent({
 });
 ```
 
-Use a native Probe provider. CLI-managed agent engines have their own
-permission systems and are unsupported for this mode. An explicit bundle
+For full tool support use a native Probe provider. For read-only skill
+discovery, a signed-in Claude Code CLI can be detected when no provider
+or API credentials are configured. Set a full Claude model ID in
+`MODEL_NAME` and restrict the tool list to `listSkills,useSkill` or a
+subset. This mode starts a fresh CLI session, disables built-in tools and
+slash commands and exposes the approved readers over authenticated local
+MCP. It rejects other tools, unconfirmed models and incomplete turns.
+Use a trusted runner with a trusted executable search path.
+
+An explicit bundle
 replaces repository discovery. It does not run plugin scripts, hooks or
 installers, switch models, enable external tools, or grant file permissions.
 Use a fresh session per authorization boundary. Never interpolate a model's
