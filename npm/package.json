@@ -33,7 +33,8 @@
     }
   },
   "bin": {
-    "probe": "bin/probe"
+    "probe": "bin/probe",
+    "probe-skills": "bin/probe-skills"
   },
   "files": [
     "src/**/*",
@@ -41,6 +42,7 @@
     "*.d.ts",
     "src/**/*.d.ts",
     "bin/probe",
+    "bin/probe-skills",
     "bin/probe-binary",
     "bin/probe.exe",
     "bin/.gitkeep",

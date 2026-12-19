@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { buildSkillBundle } from '../src/agent/skills/bundle.js';
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    plugins: { type: 'boolean' },
+    inventory: { type: 'string' }
+  }
+});
+if (positionals.length !== 2 || positionals[0] !== 'build') {
+  throw new Error('Usage: probe-skills build <root> [--plugins] [--inventory inventory.json]');
+}
+const root = positionals[1];
+const capabilities = values.inventory
+  ? JSON.parse(await readFile(values.inventory, 'utf8')).capabilities
+  : [];
+if (!Array.isArray(capabilities) || (values.inventory && !capabilities.length))
+  throw new Error('Missing capability inventory');
+const { index, sha256 } = await buildSkillBundle(root, { plugins: values.plugins, capabilities });
+await writeFile(join(root, 'skills.lock.json'), index, { flag: 'wx' });
+console.log(sha256);

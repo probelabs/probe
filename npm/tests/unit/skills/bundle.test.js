@@ -1,0 +1,150 @@
+import { beforeEach, afterEach, describe, expect, test } from '@jest/globals';
+import { mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ProbeAgent } from '../../../src/agent/ProbeAgent.js';
+import { compactMessages } from '../../../src/agent/contextCompactor.js';
+import { buildSkillBundle, BundleRegistry } from '../../../src/agent/skills/bundle.js';
+
+let root, options, file;
+const agent = (extra = {}) =>
+  new ProbeAgent({
+    path: root,
+    allowedTools: ['listSkills', 'useSkill'],
+    skillBundle: options,
+    ...extra
+  });
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), 'probe-skills-'));
+  for (const name of ['prepare', 'inspect', 'publish']) {
+    const dir = join(root, 'sample', 'skills', name);
+    await mkdir(join(dir, 'references'), { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        'name: ' + name,
+        'description: ' + 'A'.repeat(520),
+        'disable-model-invocation: ' + (name !== 'inspect'),
+        '---',
+        'rules for ' + name
+      ].join('\n')
+    );
+    await writeFile(join(dir, 'references', 'guide.md'), 'guide for ' + name);
+  }
+  file = join(root, 'sample/skills/prepare/references/guide.md');
+  const { index, sha256 } = await buildSkillBundle(root, { plugins: true });
+  await writeFile(join(root, 'skills.lock.json'), index);
+  options = { root, sha256, activate: 'sample:prepare' };
+});
+afterEach(() => rm(root, { recursive: true, force: true }));
+
+describe('pinned plugin skills', () => {
+  test('only the entry skill enters the system prefix and survives compaction', async () => {
+    const a = agent();
+    const system = await a.getSystemMessage();
+    expect(system).toContain('rules for prepare');
+    expect(system).not.toContain('rules for inspect');
+    expect(system).not.toContain('rules for publish');
+    expect(system).not.toContain('guide for prepare');
+    expect(await a.clone().getSystemMessage()).toContain('rules for prepare');
+    const history = [{ role: 'system', content: system }];
+    for (let i = 0; i < 5; i++)
+      history.push({ role: 'user', content: 'question' }, { role: 'assistant', content: 'answer' });
+    expect(compactMessages(history)[0].content).toBe(system);
+    const withGuide = agent({ skillBundle: { ...options, resources: ['references/guide.md'] } });
+    expect(await withGuide.getSystemMessage()).toContain('guide for prepare');
+  });
+  test('model sees automatic skills only and can read resources on demand', async () => {
+    const a = agent();
+    const { useSkill, listSkills } = a.toolImplementations;
+    const { skills } = await listSkills.execute({});
+    expect(skills.map((s) => s.name)).toEqual(['inspect']);
+    expect(a._getSkillsRegistry().getSkill('prepare').description.length).toBe(520);
+    await expect(useSkill.execute({ name: 'publish' })).rejects.toThrow();
+    await expect(useSkill.execute({ name: 'inspect', resource: 'references/guide.md' })).rejects.toThrow();
+    expect((await useSkill.execute({ name: 'sample:inspect' })).instructions).toContain('rules for inspect');
+    expect((await useSkill.execute({ name: 'prepare', resource: 'references/guide.md' })).content).toBe(
+      'guide for prepare'
+    );
+    await expect(useSkill.execute({ name: 'prepare', resource: '../SKILL.md' })).rejects.toThrow();
+    expect((await useSkill.execute({ name: 'prepare' })).instructions).toBeUndefined();
+  });
+  test('subagents can select an automatic role, never an explicit one or a denied skill', async () => {
+    const registry = new BundleRegistry(options);
+    expect((await registry.forDelegate('sample:inspect', options)).activate).toBe('inspect');
+    await expect(registry.forDelegate('prepare', options)).rejects.toThrow();
+    const limited = new BundleRegistry({ ...options, allow: ['prepare'] });
+    await expect(limited.forDelegate('inspect', options)).rejects.toThrow();
+  });
+  test('deny overrides tools and untrusted workspace discovery', async () => {
+    const a = agent({ allowedTools: [] });
+    expect(a.toolImplementations.useSkill).toBeUndefined();
+    expect(a.toolImplementations.listSkills).toBeUndefined();
+    await expect(
+      agent({ skillBundle: { ...options, allow: ['inspect'] } }).getSystemMessage()
+    ).rejects.toThrow('not permitted');
+    expect(() => agent({ disableSkills: true })).toThrow();
+  });
+  test('check the index and individual files and reject replaced directories', async () => {
+    const registry = new BundleRegistry(options);
+    await registry.loadSkills();
+    await writeFile(file, 'altered');
+    await expect(registry.read(registry.getSkill('prepare'), 'references/guide.md')).rejects.toThrow(
+      'digest'
+    );
+    await rm(join(file, '..'), { recursive: true });
+    await symlink(root, join(file, '..'));
+    await expect(registry.read(registry.getSkill('prepare'), 'references/guide.md')).rejects.toThrow(
+      'directory'
+    );
+    await writeFile(join(root, 'skills.lock.json'), '{}');
+    await expect(agent().getSystemMessage()).rejects.toThrow('digest');
+  });
+});
+
+test('legacy directory discovery also respects explicit-only frontmatter', async () => {
+  const a = new ProbeAgent({ path: root, allowSkills: true, skillDirs: ['sample/skills'] });
+  const system = await a.getSystemMessage();
+  expect(system).toContain('<name>inspect</name>');
+  expect(system).not.toContain('<name>prepare</name>');
+  await expect(a.toolImplementations.useSkill.execute({ name: 'prepare' })).rejects.toThrow();
+});
+
+test('inventory compiled into the lock can narrow, never widen, invocation policy', async () => {
+  const capabilities = ['prepare', 'inspect', 'publish'].map((id) => ({
+    plugin: 'sample',
+    id,
+    invocation: id === 'inspect' ? 'explicit' : 'automatic'
+  }));
+  const { index } = await buildSkillBundle(root, { plugins: true, capabilities });
+  expect(JSON.parse(index).skills.every((s) => s.explicit)).toBe(true);
+  await expect(
+    buildSkillBundle(root, { plugins: true, capabilities: capabilities.slice(1) })
+  ).rejects.toThrow();
+  capabilities[0].dependencies = ['unknown'];
+  await expect(buildSkillBundle(root, { plugins: true, capabilities })).rejects.toThrow();
+});
+
+test('catalogue discovery is lazy, and mutated skill content fails activation', async () => {
+  const a = agent({ skillBundle: { ...options, activate: undefined } });
+  await writeFile(join(root, 'sample/skills/inspect/SKILL.md'), 'replaced');
+  const prefix = await a.getSystemMessage();
+  expect(prefix).toContain('inspect');
+  expect(prefix).not.toContain('rules for inspect');
+  await expect(a.toolImplementations.useSkill.execute({ name: 'inspect' })).rejects.toThrow('digest');
+});
+
+test('bound permissions cannot be expanded through tool aliases or ambient MCP discovery', () => {
+  const saved = process.env.ENABLE_MCP;
+  process.env.ENABLE_MCP = '1';
+  try {
+    const a = agent({ allowedTools: ['search'] });
+    expect(a._isMcpToolAllowed('search')).toBe(false);
+    expect(a.enableMcp).toBe(false);
+    expect(a.searchDelegate).toBe(false);
+  } finally {
+    if (saved === undefined) delete process.env.ENABLE_MCP;
+    else process.env.ENABLE_MCP = saved;
+  }
+});

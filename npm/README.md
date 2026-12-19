@@ -1054,3 +1054,59 @@ probe mcp --timeout 60
 ## Related Projects
 
 - [probe](https://github.com/probelabs/probe) - The core probe code search tool
+
+### Pinned skill bundles
+
+Use `probe-skills build /opt/review` in a trusted build directory containing
+`skills/<name>/SKILL.md`. For a collection of plugin directories use
+`probe-skills build /opt/plugins --plugins --inventory /opt/inventory.json`.
+The optional inventory is a JSON object with a `capabilities` array. Each
+entry declares `id`, `plugin`, `invocation` (explicit or automatic) and
+optional `dependencies` (skill IDs). Names must be unique in one installation.
+
+The compiler creates `skills.lock.json` once and prints its SHA-256 digest.
+Review and pin this digest outside the checkout. Install the directory
+read-only. Rebuild into a fresh directory on upgrade. Do not compile or
+select a digest from the code you are reviewing.
+
+```sh
+probe agent --skill-bundle /opt/plugins --skill-digest "$SKILL_DIGEST" \
+  --skill engineering:coverage --allowed-tools listSkills,useSkill \
+  'Which evidence is missing?'
+```
+
+```js
+const agent = new ProbeAgent({
+  provider: 'openai', model: process.env.MODEL_NAME,
+  allowedTools: ['listSkills', 'useSkill', 'delegate'], enableDelegate: true,
+  skillBundle: {
+    root: '/opt/plugins', sha256: process.env.SKILL_DIGEST,
+    allow: ['coverage', 'test-plan'],
+    activate: 'coverage',
+    resources: ['references/ci.md']
+  }
+});
+```
+
+Use a native Probe provider. CLI-managed agent engines have their own
+permission systems and are unsupported for this mode. An explicit bundle
+replaces repository discovery. It does not run plugin scripts, hooks or
+installers, switch models, enable external tools, or grant file permissions.
+Use a fresh session per authorization boundary. Never interpolate a model's
+tool arguments or ticket text into the bundle options.
+
+* Omit `activate` for an automatic catalogue. Omit `allow` only to grant
+  access to the entire installed catalogue. An empty list denies all skills.
+  The model receives names only. `listSkills` filters the full descriptions
+  and returns short previews, in pages of 20.
+* `disable-model-invocation: true` and `invocation: explicit` hide a skill
+  from discovery and model selection. Only the host can activate it.
+* `activate` puts a single approved contract in the system prefix, preserved
+  across history compaction. `resources` pins any mandatory companion files.
+  Other text under references/ or assets/ loads on demand with
+  `useSkill({name, resource, offset})` after activation. Follow nextOffset
+  until null. Automatic skill bodies can be requested again after eviction.
+* `delegate({task, skill})` selects an allowed automatic role in a fresh
+  child agent with the parent's tool ceiling. The parent's explicit skill
+  and pinned resources are not passed down. Ordinary tool and workspace
+  restrictions still apply. Install outside any agent-writable workspace.

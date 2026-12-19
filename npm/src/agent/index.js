@@ -229,6 +229,12 @@ function parseArgs() {
     } else if (arg === '--disable-tools') {
       // Convenience flag to disable all tools (raw AI mode)
       config.disableTools = true;
+    } else if (arg === '--skill-bundle' && i + 1 < args.length) {
+      config.bundleRoot = args[++i];
+    } else if (arg === '--skill-digest' && i + 1 < args.length) {
+      config.bundleDigest = args[++i];
+    } else if (arg === '--skill' && i + 1 < args.length) {
+      config.boundSkill = args[++i];
     } else if (arg === '--allow-skills') {
       config.allowSkills = true;
     } else if (arg === '--skills-dir' && i + 1 < args.length) {
@@ -310,6 +316,9 @@ Options:
                                    Supports exclusion: '*,!bash' (all except bash)
   --disable-tools                  Disable all tools (raw AI mode, no code analysis)
                                    Convenience flag equivalent to --allowed-tools none
+  --skill-bundle <root>            Use a trusted bundle instead of repository discovery
+  --skill-digest <sha256>          Required digest printed by probe-skills build
+  --skill <name>                   Explicit skill to activate from the pinned bundle
   --allow-skills                   Enable skill discovery and activation (disabled by default)
   --skills-dir <dirs>              Comma-separated list of repo-relative skill directories to scan
   --allow-tasks                    Enable task management for tracking multi-step progress
@@ -881,6 +890,9 @@ async function main() {
       disableMermaidValidation: config.noMermaidValidation,
       allowedTools: config.allowedTools,
       disableTools: config.disableTools,
+      skillBundle: config.bundleRoot || config.bundleDigest || config.boundSkill
+        ? { root: config.bundleRoot, sha256: config.bundleDigest, activate: config.boundSkill }
+        : undefined,
       allowSkills: config.allowSkills,
       skillDirs: config.skillDirs,
       enableExecutePlan: config.enableExecutePlan,

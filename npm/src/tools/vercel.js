@@ -1163,7 +1163,7 @@ export const delegateTool = (options = {}) => {
 		name: 'delegate',
 		description: delegateDescription,
 		inputSchema: delegateSchema,
-		execute: async ({ task, currentIteration, maxIterations, parentSessionId, path, provider, model, tracer, searchDelegate, parentAbortSignal }) => {
+		execute: async ({ task, currentIteration, maxIterations, parentSessionId, path, provider, model, tracer, searchDelegate, parentAbortSignal, allowedTools, skillBundle }) => {
 			// Validate required parameters - throw errors for consistency
 			if (!task || typeof task !== 'string') {
 				throw new Error('Task parameter is required and must be a non-empty string');
@@ -1267,6 +1267,8 @@ export const delegateTool = (options = {}) => {
 				maxIterations: maxIterations || 30,
 				parentSessionId,
 				path: effectivePath,
+				allowedTools,
+				skillBundle,
 				allowedFolders,
 				provider,
 				model,

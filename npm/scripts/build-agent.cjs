@@ -48,8 +48,8 @@ async function buildAgent() {
       banner: {
         js: [
           '#!/usr/bin/env node',
-          'import { createRequire } from "node:module";',
-          'const require = createRequire(import.meta.url);'
+          'import { createRequire as createProbeRequire } from "node:module";',
+          'const require = createProbeRequire(import.meta.url);'
         ].join('\n')
       },
       minify: false, // Keep readable for debugging
