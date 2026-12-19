@@ -195,11 +195,12 @@ export class BundleRegistry {
     return bytes.toString('utf8');
   }
 
-  async loadSkillInstructions(name) {
+  async loadSkillInstructions(name, { hints = true } = {}) {
     const skill = this.getSkill(name);
     if (!skill) throw new Error('Unknown skill');
     const body = stripFrontmatter(await this.read(skill));
     if (!body) throw new Error('Empty skill instructions');
+    if (!hints) return body;
     const files = skill.resources.map((r) => r.name);
     const deps = skill.dependencies.filter((n) => this.getSkill(n) && !this.getSkill(n).explicit);
     return [

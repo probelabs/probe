@@ -125,6 +125,8 @@ export interface ProbeAgentOptions {
   disableSkills?: boolean;
   /** Skill directories to scan relative to repo root */
   skillDirs?: string[];
+  /** SDK-only snapshots for readDocument. Names do not resolve to paths or URLs. */
+  documents?: Map<string, string | (() => Promise<string>)>;
   /** Trusted lock and optional host-selected skill. Replaces repository discovery. */
   skillBundle?: {
     root: string;
@@ -404,6 +406,14 @@ export interface CloneOptions {
  */
 export declare class ProbeAgent {
   static readonly skillBundleVersion: 1;
+  static readAutomaticSkill(options: {
+    root: string;
+    sha256: string;
+    allow: string[];
+    name: string;
+    plugin?: string;
+    resources?: string[];
+  }): Promise<string>;
   static resolveSkillCatalog(options: NonNullable<ProbeAgentOptions['skillBundle']>): Promise<string[]>;
   /** Unique session identifier */
   readonly sessionId: string;

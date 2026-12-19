@@ -1,5 +1,6 @@
+import { installSkillBundle } from '../../../src/agent/skills/install.js';
 import { beforeEach, afterEach, describe, expect, test } from '@jest/globals';
-import { mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
+import { cp, readdir, mkdtemp, mkdir, rm, writeFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProbeAgent } from '../../../src/agent/ProbeAgent.js';
@@ -235,4 +236,85 @@ test('Claude skill MCP exposes only granted readers with per-run authentication'
   } finally {
     await server.stop();
   }
+});
+
+describe('assistant skill reader', () => {
+  const read = (patch = {}) =>
+    ProbeAgent.readAutomaticSkill({
+      root,
+      sha256: options.sha256,
+      allow: ['inspect'],
+      name: 'inspect',
+      plugin: 'sample',
+      ...patch
+    });
+
+  test('returns only the requested instructions and pinned resources', async () => {
+    const body = await read();
+    expect(body).toContain('rules for inspect');
+    expect(body).not.toMatch(/guide for|rules for prepare|disable-model-invocation/);
+    expect(await read({ resources: ['references/guide.md'] })).toContain('guide for inspect');
+    expect(await read({ plugin: undefined })).toEqual(body);
+  });
+
+  test('fails closed on explicit skills, wrong plugin, missing grants and modified files', async () => {
+    await expect(read({ name: 'publish', allow: ['publish'] })).rejects.toThrow(/automatic/);
+    await expect(read({ plugin: 'other' })).rejects.toThrow(/plugin/);
+    await expect(read({ allow: [] })).rejects.toThrow(/grant/);
+    await expect(read({ resources: ['../outside'] })).rejects.toThrow(/Resource/);
+    await expect(read({ sha256: '0'.repeat(64) })).rejects.toThrow(/digest/);
+    await writeFile(join(root, 'sample/skills/inspect/SKILL.md'), 'changed');
+    await expect(read()).rejects.toThrow(/digest/);
+  });
+});
+
+describe('operator installation', () => {
+  const source = { repository: 'example/plugins', revision: 'a'.repeat(40), path: 'dist/plugins' };
+  async function checkout(work) {
+    await cp(join(root, 'sample'), join(work, source.path, 'sample'), { recursive: true });
+  }
+  test('published atomically, reusable offline and checked after installation', async () => {
+    const policy = { root: join(root, 'cached'), sha256: options.sha256, source };
+    const offline = () => {
+      throw new Error('offline');
+    };
+    await installSkillBundle(policy, checkout);
+    await installSkillBundle(policy, offline);
+    expect(await ProbeAgent.readAutomaticSkill({ ...policy, allow: ['inspect'], name: 'inspect' })).toBe(
+      'rules for inspect'
+    );
+    await writeFile(join(policy.root, 'sample/skills/inspect/SKILL.md'), 'tampered');
+    await expect(installSkillBundle(policy, offline)).rejects.toThrow();
+  });
+  test('rejects an unexpected digest without leaving a partial installation', async () => {
+    const policy = { root: join(root, 'cached'), sha256: 'a'.repeat(64), source };
+    await expect(installSkillBundle(policy, checkout)).rejects.toThrow(/pin/);
+    expect(await readdir(root)).toEqual(['sample', 'skills.lock.json']);
+  });
+  test.each([{ path: '../x' }, { repository: 'file:///tmp' }, { revision: 'main' }, { inventory: '/abs' }])(
+    'rejects unsafe inputs before fetching %o',
+    async (override) => {
+      await expect(
+        installSkillBundle({ ...options, source: { ...source, ...override } }, checkout)
+      ).rejects.toThrow(/pinned repository/);
+    }
+  );
+});
+
+describe('read-only document tool', () => {
+  test('only reads registered documents and respects tool policy', async () => {
+    const documents = new Map([['example/test', async () => 'hello']]);
+    expect(agent({ documents })._buildNativeTools({}).readDocument).toBeUndefined();
+    const a = agent({ documents, allowedTools: ['readDocument'] });
+    documents.set('injected', 'secret');
+    const tools = a._buildNativeTools({});
+    expect(Object.keys(tools)).toEqual(['readDocument']);
+    const read = async (p) => JSON.stringify(await tools.readDocument.execute(p));
+    expect(await read({ filter: 'TEST' })).toContain('example/test');
+    expect(await read({ name: 'example/test', offset: 1 })).toContain('ello');
+    for (const name of ['injected', '../file', '/etc/passwd', 'https://example.org']) {
+      expect(await read({ name })).toContain('Unknown document');
+    }
+    expect(a._buildNativeTools({ _disableTools: true })).toEqual({});
+  });
 });

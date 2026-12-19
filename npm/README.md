@@ -1069,6 +1069,24 @@ Review and pin this digest outside the checkout. Install the directory
 read-only. Rebuild into a fresh directory on upgrade. Do not compile or
 select a digest from the code you are reviewing.
 
+For an operator-managed GitHub distribution, run
+`probe-skills install /etc/agent/policy.json`. The policy includes
+`root` (an absolute cache directory dedicated to this digest), `sha256`
+(the reviewed lock digest), and a `source` object with `repository`
+(owner/repo), `revision` (full commit SHA), `path` (directory of plugins)
+and optionally `inventory` (repository-relative file). Private fetches use
+`GH_TOKEN` or `GITHUB_TOKEN` for that one Git command. New installs are
+verified before publication. Existing installs are checked offline.
+Use a new root when changing pins. Keep the policy outside editable projects.
+
+An SDK host can call `ProbeAgent.readAutomaticSkill({root, sha256, allow, name, plugin})`
+to read one automatic skill. This never grants a tool or activates a manual
+skill. Optional `resources` must be exact names from the lock. To let a
+reviewer inspect a finite set of snapshots, pass a `documents` Map with
+text values or async loaders and set `allowedTools: ['readDocument']`.
+This native tool lists names and pages text. The model cannot construct
+a filesystem path or URL for a loader. Keep loaders bound to immutable data.
+
 ```sh
 probe agent --skill-bundle /opt/plugins --skill-digest "$SKILL_DIGEST" \
   --skill engineering:coverage --allowed-tools listSkills,useSkill \
