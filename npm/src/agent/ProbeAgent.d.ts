@@ -75,6 +75,10 @@ export interface ProbeAgentOptions {
     /** Enable debug logging for permission checks */
     debug?: boolean;
   };
+  /** Working directory. An explicit allowed root also anchors native tool paths. */
+  cwd?: string;
+  /** Directories the agent can access, including linked project roots. */
+  allowedFolders?: string[];
   /** Search directory path */
   path?: string;
   /** Use a delegated code-search subagent for the search tool (default: true) */

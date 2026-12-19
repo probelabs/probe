@@ -236,6 +236,34 @@ describe('Workspace Root Utilities', () => {
 			expect(agent.cwd).toBe(resolvePath(path.join(tempBase, 'ws')));
 		});
 
+		test('a linked project keeps native searches rooted in its explicitly allowed workspace', async () => {
+			const { ProbeAgent } = await import('../../src/agent/ProbeAgent.js');
+			const base = fs.mkdtempSync(path.join(tempBase, 'linked-checkout-'));
+			try {
+				const cwd = fs.mkdtempSync(path.join(base, 'workspace-'));
+				const checkout = fs.mkdtempSync(path.join(base, 'checkout-'));
+				const link = path.join(cwd, 'repo');
+				fs.symlinkSync(checkout, link, 'junction');
+				const agent = new ProbeAgent({ allowedFolders: [cwd, link], cwd });
+				let observed;
+				agent.toolImplementations = { search: { execute: async params => {
+					observed = params.workingDirectory;
+					return 'ok';
+				} } };
+				const tools = agent._buildNativeTools({});
+				await tools.search.execute({ query: 'handler' });
+				expect(observed).toBe(resolvePath(cwd));
+				expect(agent.workspaceRoot).toBe(resolvePath(cwd));
+				expect(agent.allowedFolders).toEqual([cwd, link]);
+				await tools.search.execute({ query: 'handler', workingDirectory: 'repo' });
+				expect(observed).toBe(resolvePath(checkout));
+				await tools.search.execute({ query: 'handler', workingDirectory: '..' });
+				expect(observed).toBe(resolvePath(cwd));
+			} finally {
+				fs.rmSync(base, { recursive: true, force: true });
+			}
+		});
+
 		test('should preserve workspaceRoot when explicit cwd is provided', async () => {
 			const { ProbeAgent } = await import('../../src/agent/ProbeAgent.js');
 
