@@ -531,11 +531,13 @@ export class ProbeAgent {
       this.allowedFolders = [process.cwd()];
     }
 
-    // Compute workspace root as common prefix of all allowed folders
-    // This provides a single "root" for relative path resolution and default cwd
-    // IMPORTANT: workspaceRoot is NOT a security boundary - all security checks
-    // must be performed against this.allowedFolders, not workspaceRoot
-    this.workspaceRoot = getCommonPrefix(this.allowedFolders);
+    // Resolving linked checkouts can put their common parent above the job
+    // workspace. Use the host's explicit cwd when it names an allowed root.
+    // Keep allowedFolders unchanged for every permission check.
+    const explicitRoot = options.cwd && safeRealpath(options.cwd);
+    this.workspaceRoot = explicitRoot && this.allowedFolders.some(folder => safeRealpath(folder) === explicitRoot)
+      ? explicitRoot
+      : getCommonPrefix(this.allowedFolders);
 
     // Working directory for resolving relative paths
     // If not explicitly provided, use workspace root for consistency
