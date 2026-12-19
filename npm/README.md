@@ -1110,3 +1110,30 @@ tool arguments or ticket text into the bundle options.
   child agent with the parent's tool ceiling. The parent's explicit skill
   and pinned resources are not passed down. Ordinary tool and workspace
   restrictions still apply. Install outside any agent-writable workspace.
+
+#### Choose plugins, individual skills, or both
+
+A plain installation has `skills/<name>/SKILL.md` under the bundle root.
+In `--plugins` mode, place plugins at `<plugin>/skills/<name>/SKILL.md`.
+An optional top-level `skills/` directory holds standalone skills in that
+same installation. Use unique skill names across the installation.
+
+```js
+const skillBundle = {
+  root, sha256,
+  plugins: ['quality', { name: 'engineering', skills: ['test-plan', 'reuse'] }],
+  skills: ['local-style']
+};
+const names = await ProbeAgent.resolveSkillCatalog(skillBundle);
+```
+
+Use either array independently or combine them. A plugin name selects
+every authorized automatic skill in it. An object selects only the listed
+members. Top-level `skills` selects individual IDs regardless of packaging.
+Selections form a union within the host's `allow` list. Empty selectors,
+unknown IDs, wrong plugin membership and named explicit-only skills fail.
+An explicit `activate` remains separate from that automatic catalogue.
+
+The CLI accepts `--plugin quality --plugin engineering:test-plan,reuse
+--skills local-style` alongside the bundle path and digest. To restrict
+the agent to discovery tools, set `--allowed-tools listSkills,useSkill`.

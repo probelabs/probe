@@ -45,7 +45,7 @@ export async function buildSkillBundle(root, { plugins = false, capabilities = [
     ? (await readdir(root, { withFileTypes: true }))
         .filter((e) => e.isDirectory())
         .sort(byName)
-        .map((e) => e.name)
+        .map((e) => (e.name === 'skills' ? '' : e.name))
     : [''];
   const meta = new Map(capabilities.map((c) => [c.id, c]));
   if (meta.size !== capabilities.length) throw new Error('Duplicate capability');
@@ -97,8 +97,46 @@ export async function buildSkillBundle(root, { plugins = false, capabilities = [
   return { index, sha256: digest(index) };
 }
 
+// Selection narrows the host grant. A whole plugin expands only to authorized
+// automatic skills. Named selections fail on typos, missing grants or wrong owners.
+function selectAutomatic(skills, { plugins, skills: names }) {
+  const selected = new Set();
+  const list = (value) => {
+    if (!Array.isArray(value) || value.length === 0)
+      throw new Error('Expected a nonempty skill or plugin list');
+    return value;
+  };
+  const add = (name, plugin) => {
+    const entry = skills.get(name);
+    if (!entry || entry.explicit || (plugin && entry.plugin !== plugin)) {
+      throw new Error('Unavailable automatic skill: ' + name);
+    }
+    selected.add(name);
+  };
+  if (names !== undefined) for (const name of list(names)) add(name);
+  if (plugins !== undefined) {
+    const seen = new Set();
+    for (const item of list(plugins)) {
+      const name = typeof item === 'string' ? item : item?.name;
+      if (typeof name !== 'string' || !id.test(name) || seen.has(name))
+        throw new Error('Invalid or duplicate plugin selection');
+      seen.add(name);
+      if (typeof item === 'string') {
+        const entries = [...skills.values()].filter((s) => s.plugin === name && !s.explicit);
+        if (!entries.length) throw new Error('Unavailable plugin: ' + name);
+        for (const entry of entries) selected.add(entry.name);
+      } else {
+        if (Object.keys(item).some((k) => k !== 'name' && k !== 'skills'))
+          throw new Error('Unknown plugin option');
+        for (const skill of list(item.skills)) add(skill, name);
+      }
+    }
+  }
+  return selected;
+}
+
 export class BundleRegistry {
-  constructor({ root, sha256, allow, activate, resources = [] }) {
+  constructor({ root, sha256, allow, activate, resources = [], skills, plugins }) {
     if (
       !root ||
       !/^[a-f0-9]{64}$/.test(sha256) ||
@@ -107,7 +145,7 @@ export class BundleRegistry {
       (resources.length && !activate)
     )
       throw new Error('Invalid skill bundle settings');
-    Object.assign(this, { root, sha256, allow, activate, resources });
+    Object.assign(this, { root, sha256, allow, activate, resources, skills, plugins });
   }
 
   async loadSkills() {
@@ -130,6 +168,11 @@ export class BundleRegistry {
     if (allowed && allowed.size !== this.byName.size) throw new Error('Unknown allowed skill');
     if (this.activate && !this.getSkill(this.activate))
       throw new Error('Skill not permitted: ' + this.activate);
+    if (this.skills !== undefined || this.plugins !== undefined) {
+      const selected = selectAutomatic(this.byName, this);
+      if (this.activate) selected.add(this.getSkill(this.activate).name);
+      for (const name of this.byName.keys()) if (!selected.has(name)) this.byName.delete(name);
+    }
     return this.getSkills();
   }
 
@@ -172,7 +215,9 @@ export class BundleRegistry {
     await this.loadSkills();
     const skill = name && this.getSkill(name);
     if (name && (!skill || skill.explicit)) throw new Error('Skill not available for delegation');
-    return { ...options, activate: skill?.name, resources: [] };
+    // Carry the resolved subset into children, never the unfiltered host grant.
+    const { plugins, skills, ...base } = options;
+    return { ...base, allow: this.getSkills().map((s) => s.name), activate: skill?.name, resources: [] };
   }
 
   async systemContext() {

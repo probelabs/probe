@@ -148,3 +148,68 @@ test('bound permissions cannot be expanded through tool aliases or ambient MCP d
     else process.env.ENABLE_MCP = saved;
   }
 });
+
+describe('skill and plugin selection', () => {
+  async function addSkill(dir, name) {
+    const folder = join(root, dir, 'skills', name);
+    await mkdir(folder, { recursive: true });
+    await writeFile(
+      join(folder, 'SKILL.md'),
+      '---\nname: ' + name + '\ndescription: Sample\n---\nbody ' + name
+    );
+  }
+  test('whole plugins honor grants and explicit-only flags', async () => {
+    await addSkill('sample', 'other');
+    const { index, sha256 } = await buildSkillBundle(root, { plugins: true });
+    await writeFile(join(root, 'skills.lock.json'), index);
+    const all = { root, sha256, plugins: ['sample'] };
+    expect(await ProbeAgent.resolveSkillCatalog(all)).toEqual(['inspect', 'other']);
+    expect(await ProbeAgent.resolveSkillCatalog({ ...all, allow: ['inspect', 'publish'] })).toEqual([
+      'inspect'
+    ]);
+    const subset = { ...all, plugins: [{ name: 'sample', skills: ['inspect'] }] };
+    const registry = new BundleRegistry(subset);
+    await expect(registry.forDelegate('other', subset)).rejects.toThrow();
+    const role = await registry.forDelegate('inspect', subset);
+    expect(await ProbeAgent.resolveSkillCatalog(role)).toEqual(['inspect']);
+    expect(role.plugins).toBeUndefined();
+    await expect(ProbeAgent.resolveSkillCatalog({ ...subset, allow: ['other'] })).rejects.toThrow();
+  });
+
+  test('plain skill directories work independently and alongside plugins', async () => {
+    await addSkill('', 'solo');
+    await addSkill('', 'second');
+    for (const plugins of [false, true]) {
+      const { index, sha256 } = await buildSkillBundle(root, { plugins });
+      await writeFile(join(root, 'skills.lock.json'), index);
+      const bundle = { root, sha256, skills: ['solo'] };
+      if (plugins) bundle.plugins = [{ name: 'sample', skills: ['inspect'] }];
+      expect(await ProbeAgent.resolveSkillCatalog(bundle)).toEqual(plugins ? ['inspect', 'solo'] : ['solo']);
+      const { useSkill } = agent({ skillBundle: bundle }).toolImplementations;
+      expect((await useSkill.execute({ name: 'solo' })).instructions).toContain('body solo');
+      await expect(useSkill.execute({ name: 'second' })).rejects.toThrow();
+      await expect(
+        ProbeAgent.resolveSkillCatalog({
+          root,
+          sha256,
+          plugins: [{ name: 'sample', skills: ['solo'] }]
+        })
+      ).rejects.toThrow();
+    }
+  });
+
+  test('rejects unknown names, empty lists, duplicate plugins and explicit discovery', async () => {
+    for (const selection of [
+      { skills: [] },
+      { skills: ['prepare'] },
+      { skills: ['missing'] },
+      { plugins: [] },
+      { plugins: ['missing'] },
+      { plugins: ['sample', 'sample'] },
+      { plugins: [{ name: 'sample', skills: [] }] },
+      { plugins: [{ name: 'sample' }] },
+      { plugins: [{ name: 'sample', skills: ['publish'] }] }
+    ])
+      await expect(ProbeAgent.resolveSkillCatalog({ ...options, ...selection })).rejects.toThrow();
+  });
+});

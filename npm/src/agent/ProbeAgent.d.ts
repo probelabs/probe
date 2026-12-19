@@ -130,6 +130,8 @@ export interface ProbeAgentOptions {
     root: string;
     sha256: string;
     allow?: string[];
+    skills?: string[];
+    plugins?: Array<string | { name: string; skills: string[] }>;
     activate?: string;
     resources?: string[];
   };
@@ -402,6 +404,7 @@ export interface CloneOptions {
  */
 export declare class ProbeAgent {
   static readonly skillBundleVersion: 1;
+  static resolveSkillCatalog(options: NonNullable<ProbeAgentOptions['skillBundle']>): Promise<string[]>;
   /** Unique session identifier */
   readonly sessionId: string;
   

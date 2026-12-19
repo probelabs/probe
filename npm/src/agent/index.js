@@ -235,6 +235,16 @@ function parseArgs() {
       config.bundleDigest = args[++i];
     } else if (arg === '--skill' && i + 1 < args.length) {
       config.boundSkill = args[++i];
+    } else if (arg === '--skills' || arg === '--plugin') {
+      const value = args[++i];
+      if (!value || value.startsWith('-')) throw new Error('Missing value for ' + arg);
+      if (arg === '--skills') {
+        (config.selectedSkills ??= []).push(...value.split(','));
+      } else {
+        const [name, selection, ...extra] = value.split(':');
+        if (extra.length) throw new Error('Invalid plugin selection');
+        (config.selectedPlugins ??= []).push(selection === undefined ? name : { name, skills: selection.split(',') });
+      }
     } else if (arg === '--allow-skills') {
       config.allowSkills = true;
     } else if (arg === '--skills-dir' && i + 1 < args.length) {
@@ -319,6 +329,8 @@ Options:
   --skill-bundle <root>            Use a trusted bundle instead of repository discovery
   --skill-digest <sha256>          Required digest printed by probe-skills build
   --skill <name>                   Explicit skill to activate from the pinned bundle
+  --skills <names>                 Discover named bundle skills (comma-separated)
+  --plugin <name[:a,b]>            Discover a plugin or selected skills (repeatable)
   --allow-skills                   Enable skill discovery and activation (disabled by default)
   --skills-dir <dirs>              Comma-separated list of repo-relative skill directories to scan
   --allow-tasks                    Enable task management for tracking multi-step progress
@@ -890,8 +902,9 @@ async function main() {
       disableMermaidValidation: config.noMermaidValidation,
       allowedTools: config.allowedTools,
       disableTools: config.disableTools,
-      skillBundle: config.bundleRoot || config.bundleDigest || config.boundSkill
-        ? { root: config.bundleRoot, sha256: config.bundleDigest, activate: config.boundSkill }
+      skillBundle: config.bundleRoot || config.bundleDigest || config.boundSkill || config.selectedSkills || config.selectedPlugins
+        ? { root: config.bundleRoot, sha256: config.bundleDigest, activate: config.boundSkill,
+            skills: config.selectedSkills, plugins: config.selectedPlugins }
         : undefined,
       allowSkills: config.allowSkills,
       skillDirs: config.skillDirs,

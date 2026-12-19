@@ -320,6 +320,13 @@ export function sanitizeToolInputSchema(schema) {
  */
 export class ProbeAgent {
   static skillBundleVersion = 1;
+
+  /** Resolve the exact automatic catalogue before the host evaluates capabilities. */
+  static async resolveSkillCatalog(options) {
+    const registry = new BundleRegistry(options);
+    return (await registry.loadSkills()).map((skill) => skill.name);
+  }
+
   /**
    * Create a new ProbeAgent instance
    * @param {Object} options - Configuration options
