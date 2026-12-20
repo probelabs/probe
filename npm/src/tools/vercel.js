@@ -140,7 +140,7 @@ const CODE_SEARCH_SCHEMA = {
  * Asks the same model to classify a new query against previous ones.
  * Returns: { action: 'allow'|'block'|'rewrite', rewritten?: string, reason: string }
  */
-async function checkDelegateDedup(newQuery, previousQueries, model, debug) {
+async function checkDelegateDedup(newQuery, previousQueries, model, { debug, concurrencyLimiter, parentAbortSignal }) {
 	if (previousQueries.length === 0) {
 		return { action: 'allow', reason: 'no previous queries' };
 	}
@@ -163,9 +163,17 @@ async function checkDelegateDedup(newQuery, previousQueries, model, debug) {
 		})
 		.join('\n');
 
+	let acquired = false;
 	try {
+		// This auxiliary call does not go through ProbeAgent's model wrapper.
+		if (concurrencyLimiter) {
+			await concurrencyLimiter.acquire(null);
+			acquired = true;
+		}
+		parentAbortSignal?.throwIfAborted();
 		const result = await generateText({
 			model,
+			abortSignal: parentAbortSignal ?? undefined,
 			maxTokens: 150,
 			temperature: 0,
 			prompt: `You decide if a code search query is redundant given previous queries in the same session.
@@ -222,6 +230,8 @@ Examples:
 		const errorMessage = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 		if (debug) console.error('[DEDUP-LLM] Error:', errorMessage);
 		return { action: 'allow', reason: 'dedup check failed', error: errorMessage };
+	} finally {
+		if (acquired) concurrencyLimiter.release(null);
 	}
 }
 
@@ -749,7 +759,7 @@ export const searchTool = (options = {}) => {
 
 					const dedup = options.tracer?.withSpan
 						? await options.tracer.withSpan('search.delegate.dedup', async () => {
-							return await checkDelegateDedup(searchQuery, samePathDelegations, cachedDedupModel, debug);
+							return await checkDelegateDedup(searchQuery, samePathDelegations, cachedDedupModel, options);
 						}, dedupSpanAttrs, (span, result) => {
 							span.setAttributes({
 								'dedup.action': result.action,
@@ -758,7 +768,7 @@ export const searchTool = (options = {}) => {
 								'dedup.error': result.error || '',
 							});
 						})
-						: await checkDelegateDedup(searchQuery, samePathDelegations, cachedDedupModel, debug);
+						: await checkDelegateDedup(searchQuery, samePathDelegations, cachedDedupModel, options);
 
 					if (debug) {
 						console.error(`[DEDUP-LLM] Query: "${searchQuery}" → ${dedup.action}: ${dedup.reason}${dedup.rewritten ? ` → "${dedup.rewritten}"` : ''}`);
@@ -795,6 +805,7 @@ export const searchTool = (options = {}) => {
 				});
 
 				const runDelegation = () => delegate({
+					concurrencyLimiter: options.concurrencyLimiter,
 					task: delegateTask,
 					debug,
 					parentSessionId: sessionId,
@@ -1260,6 +1271,7 @@ export const delegateTool = (options = {}) => {
 			}
 
 			const result = await delegate({
+				concurrencyLimiter: options.concurrencyLimiter,
 				task,
 				timeout: effectiveTimeout,
 				debug,
@@ -1345,6 +1357,7 @@ export const analyzeAllTool = (options = {}) => {
 				const effectiveWorkspaceRoot = workspaceRoot || options.cwd || (options.allowedFolders && options.allowedFolders[0]);
 
 				const result = await analyzeAll({
+					concurrencyLimiter: options.concurrencyLimiter,
 					question,
 					path: searchPath,
 					sessionId,

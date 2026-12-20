@@ -1845,6 +1845,8 @@ export class ProbeAgent {
               console.log(`[DEBUG] Acquired AI slot for LLM call (${stats.globalActive}/${stats.maxConcurrent}, queue: ${stats.queueSize})`);
             }
             try {
+              // The parent may have cancelled this call while it waited for a slot.
+              args[0]?.abortSignal?.throwIfAborted();
               const result = await target.doStream(...args);
 
               // Wrap the ReadableStream to release the slot when it completes,
@@ -1910,6 +1912,8 @@ export class ProbeAgent {
               console.log(`[DEBUG] Acquired AI slot for LLM generate (${stats.globalActive}/${stats.maxConcurrent})`);
             }
             try {
+              // The parent may have cancelled this call while it waited for a slot.
+              args[0]?.abortSignal?.throwIfAborted();
               const result = await target.doGenerate(...args);
               return result;
             } finally {
@@ -6085,6 +6089,7 @@ Double-check your response based on the criteria above. If everything looks good
     // If mode is 'all' with no exclusions, leave as null (default)
 
     const clonedAgent = new ProbeAgent({
+      concurrencyLimiter: this.concurrencyLimiter,
       // Copy current agent's config
       customPrompt: this.customPrompt,
       promptType: this.promptType,
