@@ -22,11 +22,10 @@ describe('shared concurrency across child agents', () => {
       if (this.promptType === 'code-searcher') {
         return JSON.stringify({ confidence: 'low', reason: 'No match', groups: [] });
       }
-      this.initializeTools();
       return this.toolImplementations.search.execute({ query: 'fixture', path: '.' });
     });
-    const { delegateTool } = tools('delegate', { enableDelegate: true });
-    await delegateTool.execute({ task: 'Locate fixture', searchDelegate: true });
+    const parent = new ProbeAgent({ concurrencyLimiter: limiter, enableDelegate: true, searchDelegate: true });
+    await parent.toolImplementations.delegate.execute({ task: 'Locate fixture', searchDelegate: true });
     expect(seen).toHaveLength(2);
     for (const childLimiter of seen) expect(childLimiter).toBe(limiter);
   });
