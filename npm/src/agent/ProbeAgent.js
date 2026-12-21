@@ -224,6 +224,21 @@ const MAX_IMAGE_FILE_SIZE = 20 * 1024 * 1024;
 // Maximum document file size (32MB) — Claude's limit is 32MB, OpenAI 50MB, Gemini 50MB
 const MAX_DOCUMENT_FILE_SIZE = 32 * 1024 * 1024;
 
+// Some providers emit a pseudo-call as text even with toolChoice: none.
+// A review may correct prose, but it cannot perform a missing action.
+function isReviewToolCall(text) {
+  if (typeof text !== 'string') return false;
+  if (/^\s*<tool_call(?:\s|>)/i.test(text)) return true;
+  if (!text.trimStart().startsWith('{')) return false;
+  try {
+    const parsed = JSON.parse(text);
+    return [parsed.text, parsed.message].some(value =>
+      typeof value === 'string' && /^\s*<tool_call(?:\s|>)/i.test(value));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Truncate a string for debug logging, showing first and last portion.
  */
@@ -4913,7 +4928,7 @@ ${resultToReview}
 </result>
 
 IMPORTANT: First review ALL completed work in the conversation above before taking any action.
-Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. Only call a tool if you find a genuinely MISSING action — NEVER redo work that was already completed successfully. Respond with the COMPLETE corrected answer.`;
+Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
 
                   return {
                     userMessage: completionPromptMessage,
@@ -5282,7 +5297,9 @@ Double-check your response based on the criteria above. If everything looks good
 
           // Update currentMessages from the result for history storage
           // The SDK manages the full message history internally
-          const resultMessages = await aiResult.result.response?.messages;
+          // response is a Promise in the streaming SDK. Resolve it before
+          // reading messages so the reviewer sees the original tool results.
+          const resultMessages = await (await aiResult.result.response)?.messages;
           if (resultMessages) {
             // Append the AI-generated messages to our message list
             for (const msg of resultMessages) {
@@ -5317,8 +5334,9 @@ ${finalResult}
 </result>
 
 IMPORTANT: First review ALL completed work in the conversation above before taking any action.
-Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. Only call a tool if you find a genuinely MISSING action — NEVER redo work that was already completed successfully. Respond with the COMPLETE corrected answer.`;
+Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
 
+            const beforeReview = currentMessages.length;
             currentMessages.push({ role: 'user', content: completionPromptMessage });
 
             const completionStreamOptions = {
@@ -5355,23 +5373,19 @@ Double-check your response based on the criteria above. If everything looks good
                 this.tokenCounter.recordUsage(cpUsage, cpResult.experimental_providerMetadata);
               }
 
-              // Append follow-up messages to conversation history
-              const cpMessages = await cpResult.response?.messages;
-              if (cpMessages) {
-                for (const msg of cpMessages) {
-                  currentMessages.push(msg);
-                }
-              }
-
-              // Use updated result if non-empty, otherwise keep original
-              if (cpFinalText && cpFinalText.trim().length > 0) {
+              // Only commit an accepted review to the conversation.
+              if (cpFinalText?.trim() && !isReviewToolCall(cpFinalText)) {
+                const cpMessages = await (await cpResult.response)?.messages;
+                if (cpMessages) currentMessages.push(...cpMessages);
                 finalResult = cpFinalText;
-              }
-
-              if (this.debug) {
-                console.log(`[DEBUG] Completion prompt follow-up produced ${cpFinalText?.length || 0} chars (using ${cpFinalText && cpFinalText.trim().length > 0 ? 'updated' : 'original'} result)`);
+              } else {
+                currentMessages.length = beforeReview;
+                this.tracer?.recordEvent?.('completion_prompt.rejected', {
+                  'completion_prompt.reason': cpFinalText?.trim() ? 'tool_call' : 'empty'
+                });
               }
             } catch (cpError) {
+              currentMessages.length = beforeReview;
               if (this.debug) {
                 console.log(`[DEBUG] Completion prompt follow-up failed: ${cpError.message}, keeping original result`);
               }
@@ -5379,6 +5393,12 @@ Double-check your response based on the criteria above. If everything looks good
             }
           }
 
+          if (completionPromptInjected && isReviewToolCall(finalResult)) {
+            if (!preCompletionResult || isReviewToolCall(preCompletionResult)) {
+              throw new Error('Incomplete response: no usable answer after review');
+            }
+            finalResult = preCompletionResult;
+          }
           break; // Success
 
         } catch (error) {

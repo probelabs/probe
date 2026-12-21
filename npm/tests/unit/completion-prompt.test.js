@@ -155,7 +155,7 @@ ${finalResult}
 </result>
 
 IMPORTANT: First review ALL completed work in the conversation above before taking any action.
-Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. Only call a tool if you find a genuinely MISSING action — NEVER redo work that was already completed successfully. Respond with the COMPLETE corrected answer.`;
+Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
 
     expect(formattedMessage).toContain(completionPrompt);
     expect(formattedMessage).toContain(finalResult);
@@ -386,7 +386,7 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
     return {
       text: Promise.resolve(text),
       usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-      response: { messages: Promise.resolve(messages) },
+      response: Promise.resolve({ messages }),
       experimental_providerMetadata: undefined,
       steps: Promise.resolve([]),
     };
@@ -427,9 +427,10 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
 
     // Capture only the FIRST call's options (main loop), not the completion follow-up
     let firstCallOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       if (!firstCallOptions) firstCallOptions = opts;
-      return createMockStreamResult('Result text', []);
+      const result = createMockStreamResult('Result text', []);
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('Do the task');
@@ -453,10 +454,11 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
     // Capture first call's options before the post-streamText fallback overwrites state
     let firstCallOptions = null;
     let callCount = 0;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       callCount++;
       if (callCount === 1) firstCallOptions = opts;
-      return createMockStreamResult('Result text', []);
+      const result = createMockStreamResult('Result text', []);
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('Do the task');
@@ -480,9 +482,10 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
     const agent = createMockedAgent({ completionPrompt: 'Verify accuracy' });
 
     const allCapturedOptions = [];
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       allCapturedOptions.push(opts);
-      return createMockStreamResult('Result', []);
+      const result = createMockStreamResult('Result', []);
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('Do the task');
@@ -508,9 +511,10 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
     const agent = createMockedAgent();
 
     let capturedOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       capturedOptions = opts;
-      return createMockStreamResult('Result', []);
+      const result = createMockStreamResult('Result', []);
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('Do the task', [], { _completionPromptProcessed: true });
@@ -531,9 +535,10 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
     const agent = createMockedAgent({ completionPrompt: '' }); // Empty = null
 
     let capturedOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       capturedOptions = opts;
-      return createMockStreamResult('Done', []);
+      const result = createMockStreamResult('Done', []);
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('Do the task');
@@ -558,9 +563,10 @@ describe('completionPrompt via stopWhen/prepareStep integration', () => {
     const agent = createMockedAgent();
 
     let streamCallCount = 0;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       streamCallCount++;
-      return createMockStreamResult('Result', []);
+      const result = createMockStreamResult('Result', []);
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('Do the task');
