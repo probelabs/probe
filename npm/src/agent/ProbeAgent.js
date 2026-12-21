@@ -27,7 +27,7 @@ const REQUEST_TIMEOUT_DEFAULT = 120000;
 const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
-import { recoveryReason, recoveryOptions } from './responseRecovery.js';
+import { guardToolBatch, recoveryReason, recoveryOptions } from './responseRecovery.js';
 import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
 import { streamText, generateText, tool, stepCountIs, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
@@ -5084,6 +5084,7 @@ Double-check your response based on the criteria above. If everything looks good
           }
 
           if (recovery) {
+            if (recovery.readOnlyTools?.length) streamOptions.model = guardToolBatch(streamOptions.model);
             streamOptions.experimental_onToolCallStart = () => { toolStarts++; };
             // A valid sibling can still be waiting for validation when a batch fails.
             streamOptions.onChunk = ({ chunk }) => {

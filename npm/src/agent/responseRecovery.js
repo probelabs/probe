@@ -1,4 +1,44 @@
+import { wrapLanguageModel } from 'ai';
 import { isDeepStrictEqual } from 'node:util';
+
+// The SDK can execute a named tool before the provider flushes the last
+// tool's name. Delay the tool portion of this step until a clean stream end.
+// A failed transform never flushes, so no sibling can race the correction.
+export function guardToolBatch(model) {
+  if (model?.specificationVersion !== 'v3') return model;
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      specificationVersion: 'v3',
+      async wrapStream({ doStream, params }) {
+        const result = await doStream();
+        const pending = [];
+        let finished = false;
+        const stream = result.stream.pipeThrough(new TransformStream({
+          transform(part, controller) {
+            if (part.type === 'error') throw part.error;
+            if (!pending.length && !part.type.startsWith('tool-')) {
+              controller.enqueue(part);
+              return;
+            }
+            if (part.type === 'finish') {
+              const reason = part.finishReason.unified;
+              finished = reason === 'tool-calls' || reason === 'stop';
+            }
+            pending.push(part);
+          },
+          flush(controller) {
+            if (!pending.length) return;
+            params.abortSignal?.throwIfAborted();
+            if (!finished) throw new Error('Incomplete response: tool stream did not finish safely.');
+            for (const part of pending) controller.enqueue(part);
+          },
+        }));
+        return { ...result, stream };
+      },
+    },
+  });
+}
 
 // Only a caller with a concrete output contract can opt in. A terminal stream
 // error is not an invitation to replay the tool loop from its beginning.
