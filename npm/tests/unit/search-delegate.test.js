@@ -80,7 +80,9 @@ describe('searchDelegate behavior', () => {
       })
     };
 
+    const limiter = { acquire: jest.fn(), release: jest.fn() };
     const tool = searchTool({
+      concurrencyLimiter: limiter,
       searchDelegate: true,
       cwd: '/workspace',
       allowedFolders: ['/workspace'],
@@ -92,6 +94,8 @@ describe('searchDelegate behavior', () => {
     await tool.execute({ query: 'graphql complexity', path: '.' });
     await tool.execute({ query: 'graphql complexity depth', path: '.' });
 
+    expect(limiter.acquire).toHaveBeenCalledTimes(1);
+    expect(limiter.release).toHaveBeenCalledTimes(1);
     const dedupSpan = spans.find(s => s.name === 'search.delegate.dedup');
     expect(dedupSpan).toBeDefined();
     expect(dedupSpan.attrs).toEqual(

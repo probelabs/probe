@@ -572,6 +572,9 @@ export class ProbeAgent {
       console.log(`[DEBUG] Working directory (cwd): ${this.cwd}`);
     }
 
+    // Tool factories capture the shared limiter when creating child agents.
+    this.concurrencyLimiter = options.concurrencyLimiter || null;
+
     // Initialize tools
     this.initializeTools();
 
@@ -603,10 +606,6 @@ export class ProbeAgent {
     // Per-instance delegation manager for concurrent delegation limits
     // Each ProbeAgent instance has its own limits, not shared globally
     this.delegationManager = new DelegationManager();
-
-    // Optional global concurrency limiter shared across all ProbeAgent instances.
-    // When set, every AI API call acquires a slot before calling the provider.
-    this.concurrencyLimiter = options.concurrencyLimiter || null;
 
     // Request timeout configuration (default 2 minutes for ordinary providers).
     // Codex keeps its standalone 10-minute default unless this is explicitly configured.
@@ -1845,6 +1844,8 @@ export class ProbeAgent {
               console.log(`[DEBUG] Acquired AI slot for LLM call (${stats.globalActive}/${stats.maxConcurrent}, queue: ${stats.queueSize})`);
             }
             try {
+              // The parent may have cancelled this call while it waited for a slot.
+              args[0]?.abortSignal?.throwIfAborted();
               const result = await target.doStream(...args);
 
               // Wrap the ReadableStream to release the slot when it completes,
@@ -1910,6 +1911,8 @@ export class ProbeAgent {
               console.log(`[DEBUG] Acquired AI slot for LLM generate (${stats.globalActive}/${stats.maxConcurrent})`);
             }
             try {
+              // The parent may have cancelled this call while it waited for a slot.
+              args[0]?.abortSignal?.throwIfAborted();
               const result = await target.doGenerate(...args);
               return result;
             } finally {
@@ -6085,6 +6088,7 @@ Double-check your response based on the criteria above. If everything looks good
     // If mode is 'all' with no exclusions, leave as null (default)
 
     const clonedAgent = new ProbeAgent({
+      concurrencyLimiter: this.concurrencyLimiter,
       // Copy current agent's config
       customPrompt: this.customPrompt,
       promptType: this.promptType,

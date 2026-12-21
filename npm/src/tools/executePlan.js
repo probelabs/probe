@@ -278,6 +278,7 @@ function buildLLMCall(configOptions) {
     const task = `${instruction}\n\n---\n\n${dataStr || '(empty)'}`;
 
     return delegate({
+      concurrencyLimiter: configOptions.concurrencyLimiter,
       task,
       disableTools: true,
       maxIterations: 1,

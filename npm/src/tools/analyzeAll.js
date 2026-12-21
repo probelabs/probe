@@ -180,6 +180,7 @@ Instructions:
 
 	try {
 		const result = await delegate({
+			concurrencyLimiter: options.concurrencyLimiter,
 			task,
 			debug: options.debug,
 			parentSessionId: options.sessionId,
@@ -313,6 +314,7 @@ Organize all findings into clear categories with items listed under each.${compl
 
 	try {
 		const result = await delegate({
+			concurrencyLimiter: options.concurrencyLimiter,
 			task: aggregationTask,
 			debug: options.debug,
 			parentSessionId: options.sessionId,
@@ -390,6 +392,7 @@ CRITICAL: Do NOT guess keywords. Actually run searches and see what returns resu
 	try {
 		// Planning phase - full agent with exploration capabilities
 		const result = await delegate({
+			concurrencyLimiter: options.concurrencyLimiter,
 			task: planningTask,
 			debug: options.debug,
 			parentSessionId: options.sessionId,
@@ -462,6 +465,7 @@ When done, provide your final answer directly.`;
 
 	try {
 		const result = await delegate({
+			concurrencyLimiter: options.concurrencyLimiter,
 			task: synthesisTask,
 			debug: options.debug,
 			parentSessionId: options.sessionId,
@@ -532,6 +536,7 @@ export async function analyzeAll(options) {
 	const effectiveWorkspaceRoot = workspaceRoot || cwd || allowedFolders?.[0] || path;
 
 	const delegateOptions = {
+		concurrencyLimiter: options.concurrencyLimiter,
 		debug,
 		sessionId,
 		path: effectiveWorkspaceRoot,
