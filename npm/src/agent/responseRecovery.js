@@ -16,7 +16,7 @@ export function recoveryReason(error, result, policy) {
   }
 }
 
-export function recoveryOptions(options, policy, messages, reason) {
+export function recoveryOptions(options, policy, messages, reason, firstRead = false) {
   const calls = messages.flatMap((m) =>
     m.role === 'assistant' && Array.isArray(m.content) ? m.content.filter((c) => c.type === 'tool-call') : [],
   );
@@ -35,12 +35,13 @@ export function recoveryOptions(options, policy, messages, reason) {
             throw new Error('Recovery allows one new read only.');
           }
           used = true;
-          return tool.execute(input, context);
+          return tool.execute(input, { ...context, recoveryRead: true });
         },
       };
     }
   }
   const names = Object.keys(reads);
+  if (firstRead && !names.length) return;
   const why = {
     'stream-error': 'The last model response ended in an error.',
     'missing-name': 'The previous tool request was malformed or lacked a function name.',
@@ -50,7 +51,9 @@ export function recoveryOptions(options, policy, messages, reason) {
   const feedback = [
     why[reason],
     'Keep completed results. Do not repeat actions or claim unconfirmed outcomes.',
-    names.length
+    firstRead
+      ? 'No tool results are available. Make exactly one relevant read using ' + names.join(', ') + ' before answering.'
+      : names.length
       ? 'If essential, request one missing read using only ' +
         names.join(', ') +
         '. Otherwise answer directly.'
@@ -72,6 +75,14 @@ export function recoveryOptions(options, policy, messages, reason) {
       maxRetries: 0,
     },
     accepted(steps) {
+      if (firstRead) {
+        const results = steps[0]?.toolResults;
+        if (!used || results?.length !== 1) return false;
+        // Probe tools can return formatted failures as ordinary SDK tool results.
+        const output = results[0].output;
+        if (output == null || output.isError === true ||
+            (typeof output === 'string' && (!output.trim() || /^\s*<error\b/i.test(output)))) return false;
+      }
       return (
         !rejected &&
         steps.every(

@@ -4692,6 +4692,8 @@ or
           const messagesForAI = this.prepareMessagesWithImages(currentMessages);
 
           let stepInput;
+          let firstStep = false;
+          let sawToolInput = false;
           let toolStarts = 0;
           let checkpointStarts = 0;
           const streamOptions = {
@@ -4773,6 +4775,7 @@ or
               // A new answer() turn would compact away tool evidence.
               if (options.lengthRecovery || recovery) stepInput = messages;
               checkpointStarts = toolStarts;
+              firstStep = stepNumber === 0;
               // Negotiated timeout: if the observer granted an extension while the main
               // loop was blocked (e.g. during a delegate call), inform the AI
               if (negotiatedTimeoutState.extensionMessage && !gracefulTimeoutState.triggered) {
@@ -5080,7 +5083,13 @@ Double-check your response based on the criteria above. If everything looks good
             streamOptions.providerOptions = providerOpts;
           }
 
-          if (recovery) streamOptions.experimental_onToolCallStart = () => { toolStarts++; };
+          if (recovery) {
+            streamOptions.experimental_onToolCallStart = () => { toolStarts++; };
+            // A valid sibling can still be waiting for validation when a batch fails.
+            streamOptions.onChunk = ({ chunk }) => {
+              if (chunk.type === 'tool-input-start' || chunk.type === 'tool-call') sawToolInput = true;
+            };
+          }
           let recoveryRequest;
           const executeStream = async () => {
             this._observe('onPass', { purpose: recoveredResponse ? 'response-recovery' : recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer' });
@@ -5185,15 +5194,19 @@ Double-check your response based on the criteria above. If everything looks good
             const incomplete = () => new Error('Incomplete response: unable to recover a verified final answer.');
             recoveredResponse = true;
             // A partial parallel batch may have performed a write without a receipt.
-            // Do not continue from stale history, after cancellation, or without evidence.
-            if (recoveredLength || toolStarts !== checkpointStarts || !stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool') ||
+            // The only exception to requiring a receipt is an undispatched first read.
+            const firstRead = reason === 'missing-name' && firstStep && !sawToolInput &&
+              currentIteration === 0 && toolStarts === 0;
+            const hasEvidence = stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool');
+            if (recoveredLength || toolStarts !== checkpointStarts || (!hasEvidence && !firstRead) ||
                 this._abortController.signal.aborted || gracefulTimeoutState.triggered || currentIteration >= maxIterations) {
               throw failure ?? incomplete();
             }
             const policy = currentIteration + 2 <= maxIterations ? recovery : { ...recovery, readOnlyTools: [] };
-            const plan = recoveryOptions(streamOptions, policy, stepInput, reason);
+            const plan = recoveryOptions(streamOptions, policy, stepInput, reason, firstRead);
+            if (!plan) throw failure ?? incomplete();
             recoveryRequest = plan.options;
-            this.tracer?.addEvent?.('response.recovery', { reason });
+            this.tracer?.addEvent?.('response.recovery', { reason, firstRead });
             const corrected = await executeStream();
             const last = corrected.lastStep;
             if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||

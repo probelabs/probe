@@ -1,4 +1,5 @@
 import { afterEach, expect, jest, test } from '@jest/globals';
+import { MCPClientManager } from '../../src/agent/mcp/client.js';
 import { ProbeAgent } from '../../src/agent/ProbeAgent.js';
 
 afterEach(() => jest.restoreAllMocks());
@@ -158,4 +159,51 @@ test('a malformed call after parallel reads preserves all results', async () => 
   expect(await run()).toBe(valid);
   expect(seen).toEqual(['A.js', 'B.js']);
   expect(requests[2].messages.filter((m) => m.role === 'tool')).toHaveLength(2);
+});
+
+test('first malformed request requires one authorized read before an answer', async () => {
+  const { run, requests, seen, agent } = fixture([bad, first, valid], ['symbols', 'unknown']);
+  expect(await run()).toBe(valid);
+  expect(requests).toHaveLength(3);
+  expect(requests[1].tools.map(t => t.function.name)).toEqual(['symbols']);
+  expect(requests[1].messages.at(-1).content).toContain('No tool results');
+  expect(requests[2].tools).toBeUndefined();
+  expect(requests[2].messages.find(m => m.role === 'tool').content).toBe('checked A.js');
+  expect(JSON.stringify(agent.history)).toContain('checked A.js');
+  expect(seen).toEqual(['A.js']);
+});
+
+test.each([
+  ['unsupported tool', ['unknown'], valid, 1],
+  ['answer without a receipt', ['symbols'], valid, 2],
+  ['second missing name', ['symbols'], bad, 2],
+  ['unlisted tool', ['symbols'], call('other', 'B.js'), 3],
+])('first step fails closed on %s', async (_label, reads, retry, limit) => {
+  const { run, requests, seen } = fixture([bad, retry, valid], reads);
+  await expect(run()).rejects.toThrow();
+  expect(requests.length).toBeLessThanOrEqual(limit);
+  expect(seen).toEqual([]);
+});
+
+test('a failed first read cannot support an answer', async () => {
+  const { run, requests, agent } = fixture([bad, first, valid], ['symbols']);
+  agent.toolImplementations.symbols.execute = async () => { throw Error('unavailable'); };
+  await expect(run()).rejects.toThrow();
+  expect(requests.length).toBeLessThanOrEqual(3);
+});
+
+test('partial first parallel batch cannot be retried', async () => {
+  const { run, requests, seen } = fixture([[first, bad], call('symbols', 'B.js'), valid], ['symbols']);
+  await expect(run()).rejects.toThrow();
+  expect(requests).toHaveLength(1);
+  expect(seen).not.toContain('B.js');
+});
+
+test('MCP error text is not a successful read during correction', async () => {
+  const client = new MCPClientManager();
+  client.tools.set('lookup', { inputSchema: { type: 'object', properties: {} } });
+  client.callTool = async () => ({ isError: true, content: [{ type: 'text', text: 'unavailable' }] });
+  const lookup = client.getVercelTools().lookup;
+  expect(await lookup.execute({})).toBe('unavailable');
+  await expect(lookup.execute({}, { recoveryRead: true })).rejects.toThrow('MCP recovery read failed');
 });
