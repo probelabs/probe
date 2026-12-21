@@ -27,6 +27,7 @@ const REQUEST_TIMEOUT_DEFAULT = 120000;
 const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
+import { recoveryReason, recoveryOptions } from './responseRecovery.js';
 import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
 import { streamText, generateText, tool, stepCountIs, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
@@ -4114,6 +4115,9 @@ Follow these instructions carefully:
       }
 
       let recoveredLength = false;
+      let recoveredResponse = false;
+      const recovery = !options._schemaFormatted && !options._disableTools && !this.fallbackManager
+        ? options.responseRecovery : undefined;
       let currentIteration = 0;
       let finalResult = null; // Will be set to a descriptive failure message if max iterations reached
       const DEFAULT_MAX_ITER_MSG = 'I was unable to complete your request due to reaching the maximum number of tool iterations.';
@@ -4688,6 +4692,8 @@ or
           const messagesForAI = this.prepareMessagesWithImages(currentMessages);
 
           let stepInput;
+          let toolStarts = 0;
+          let checkpointStarts = 0;
           const streamOptions = {
             model: this.provider ? this.provider(this.model) : this.model,
             messages: messagesForAI,
@@ -4765,7 +4771,8 @@ or
             prepareStep: ({ steps, stepNumber, messages }) => {
               // The SDK passes the full context here, before the next generation.
               // A new answer() turn would compact away tool evidence.
-              if (options.lengthRecovery) stepInput = messages;
+              if (options.lengthRecovery || recovery) stepInput = messages;
+              checkpointStarts = toolStarts;
               // Negotiated timeout: if the observer granted an extension while the main
               // loop was blocked (e.g. during a delegate call), inform the AI
               if (negotiatedTimeoutState.extensionMessage && !gracefulTimeoutState.triggered) {
@@ -4986,6 +4993,13 @@ Double-check your response based on the criteria above. If everything looks good
                 }
                 // Tool call names and args for this step
                 if (toolCalls && toolCalls.length > 0) {
+                  // Compare actual SDK inputs without exporting potentially sensitive values.
+                  const previous = _toolCallLog.filter(c => c.name !== '_assistant_text').at(-2);
+                  if (toolCalls.length === 1 && previous) {
+                    const call = toolCalls[0];
+                    stepEvent['ai.same_tool_input'] = previous.name === call.toolName &&
+                      JSON.stringify(previous.args) === JSON.stringify(call.args ?? call.input ?? {});
+                  }
                   stepEvent['ai.tool_calls'] = toolCalls.map(tc => ({
                     name: tc.toolName,
                     args: JSON.stringify(tc.args || {}).substring(0, 2000)
@@ -5066,9 +5080,10 @@ Double-check your response based on the criteria above. If everything looks good
             streamOptions.providerOptions = providerOpts;
           }
 
+          if (recovery) streamOptions.experimental_onToolCallStart = () => { toolStarts++; };
           let recoveryRequest;
-          const executeAIRequest = async () => {
-            this._observe('onPass', { purpose: recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer' });
+          const executeStream = async () => {
+            this._observe('onPass', { purpose: recoveredResponse ? 'response-recovery' : recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer' });
             return await this.streamTextWithRetryAndFallback(recoveryRequest ?? streamOptions, async (result) => {
               this.events.on('toolCall', onToolCall);
 
@@ -5155,6 +5170,38 @@ Double-check your response based on the criteria above. If everything looks good
                 this.events.removeListener('toolCall', onToolCall);
               }
             }, !!recoveryRequest);
+          };
+
+          const executeAIRequest = async () => {
+            if (!recovery || recoveryRequest) return executeStream();
+            let result, failure;
+            try {
+              result = await executeStream();
+            } catch (error) {
+              failure = error;
+            }
+            const reason = recoveryReason(failure, result, recovery);
+            if (!reason) return result;
+            const incomplete = () => new Error('Incomplete response: unable to recover a verified final answer.');
+            recoveredResponse = true;
+            // A partial parallel batch may have performed a write without a receipt.
+            // Do not continue from stale history, after cancellation, or without evidence.
+            if (recoveredLength || toolStarts !== checkpointStarts || !stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool') ||
+                this._abortController.signal.aborted || gracefulTimeoutState.triggered || currentIteration >= maxIterations) {
+              throw failure ?? incomplete();
+            }
+            const policy = currentIteration + 2 <= maxIterations ? recovery : { ...recovery, readOnlyTools: [] };
+            const plan = recoveryOptions(streamOptions, policy, stepInput, reason);
+            recoveryRequest = plan.options;
+            this.tracer?.addEvent?.('response.recovery', { reason });
+            const corrected = await executeStream();
+            const last = corrected.lastStep;
+            if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                last?.finishReason !== 'stop' || last.toolCalls?.length || isReviewToolCall(corrected.finalText) ||
+                !plan.accepted(await corrected.result.steps) || !recovery.validate(corrected.finalText)) throw incomplete();
+            // Keep the exact preceding tool results, including the optional missing read.
+            currentMessages = [...stepInput];
+            return corrected;
           };
 
           let aiResult;
@@ -5312,7 +5359,7 @@ Double-check your response based on the criteria above. If everything looks good
           // If the model answered without tool calls (or its final step had none),
           // stopWhen never gets a chance to force continuation. In that case, run
           // a second streamText pass with the completion prompt injected.
-          if (this.completionPrompt && !options._completionPromptProcessed && !completionPromptInjected && !abortSummaryTaken && finalResult) {
+          if (!recoveredResponse && this.completionPrompt && !options._completionPromptProcessed && !completionPromptInjected && !abortSummaryTaken && finalResult) {
             completionPromptInjected = true;
             preCompletionResult = finalResult;
 
@@ -5374,7 +5421,7 @@ Double-check your response based on the criteria above. If everything looks good
               }
 
               // Only commit an accepted review to the conversation.
-              if (cpFinalText?.trim() && !isReviewToolCall(cpFinalText)) {
+              if (cpFinalText?.trim() && !isReviewToolCall(cpFinalText) && (!recovery || recovery.validate(cpFinalText))) {
                 const cpMessages = await (await cpResult.response)?.messages;
                 if (cpMessages) currentMessages.push(...cpMessages);
                 finalResult = cpFinalText;
@@ -5403,7 +5450,7 @@ Double-check your response based on the criteria above. If everything looks good
 
         } catch (error) {
           // No compaction restart, partial timeout summary, or schema repair after a cutoff.
-          if (recoveredLength) throw error;
+          if (recoveredLength || recoveredResponse) throw error;
           // Negotiated timeout observer aborted in-flight tools to trigger wind-down.
           // Give the AI a dedicated summary call with full conversation context so it
           // can explain what it accomplished and what remains incomplete.

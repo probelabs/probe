@@ -1,0 +1,161 @@
+import { afterEach, expect, jest, test } from '@jest/globals';
+import { ProbeAgent } from '../../src/agent/ProbeAgent.js';
+
+afterEach(() => jest.restoreAllMocks());
+
+const valid = '{"text":"Evidence checked"}';
+const call = (name, file) => ({ name, arguments: JSON.stringify({ file }) });
+const first = call('symbols', 'A.js');
+const bad = call(undefined, 'B.js');
+function fixture(events, reads = [], enabled = true) {
+  jest.replaceProperty(process, 'env', {
+    ...process.env,
+    NODE_ENV: 'development',
+    USE_MOCK_AI: 'false',
+    OPENAI_API_KEY: 'fixture',
+    OPENAI_API_URL: 'http://127.0.0.1:1/v1',
+  });
+  const requests = [],
+    seen = [];
+  jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    const event = events[requests.length - 1];
+    const isCall = typeof event === 'object';
+    const delta = isCall
+      ? {
+          tool_calls: [event]
+            .flat()
+            .map((fn, index) => ({
+              id: 'id' + requests.length + '_' + index,
+              index,
+              type: 'function',
+              function: fn,
+            })),
+        }
+      : { content: event ?? '' };
+    const sse =
+      [{ role: 'assistant', ...delta }, {}]
+        .map(
+          (d, i) =>
+            'data: ' +
+            JSON.stringify({
+              id: 'test',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'fixture',
+              choices: [{ index: 0, delta: d, finish_reason: i ? (isCall ? 'tool_calls' : 'stop') : null }],
+            }) +
+            '\n\n',
+        )
+        .join('') + 'data: [DONE]\n\n';
+    return new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const agent = new ProbeAgent({
+    provider: 'openai',
+    model: 'fixture',
+    allowedTools: ['symbols'],
+    maxIterations: 10,
+  });
+  agent.toolImplementations.symbols.execute = async ({ file }) => {
+    seen.push(file);
+    return 'checked ' + file;
+  };
+  const run = () =>
+    agent.answer('Read A.js and summarize.', [], {
+      schema: JSON.stringify({
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      }),
+      responseRecovery: enabled
+        ? {
+            readOnlyTools: reads,
+            instruction: 'Summarize completed checks.',
+            validate: (text) => text === valid,
+          }
+        : undefined,
+    });
+  return { requests, seen, agent, run };
+}
+
+test.each([
+  ['nameless', bad],
+  ['empty', ''],
+  ['progress', 'Starting the review.'],
+])('one correction with evidence for %s', async (_name, step) => {
+  const { run, requests, seen, agent } = fixture([first, step, valid]);
+  expect(await run()).toBe(valid);
+  expect(requests).toHaveLength(3);
+  expect(requests[2].tools).toBeUndefined();
+  expect(requests[2].messages.at(-1).content).toContain('Summarize completed checks.');
+  expect(requests[2].messages.find((m) => m.role === 'tool').content).toBe('checked A.js');
+  expect(JSON.stringify(agent.history)).toContain('checked A.js');
+  expect(seen).toEqual(['A.js']);
+});
+
+test('a disabled tool stays disabled even with read permissions', async () => {
+  const { run, requests, seen } = fixture([first, first, first, valid], ['symbols']);
+  expect(await run()).toBe(valid);
+  expect(requests[2].tool_choice).toBe('none');
+  expect(requests[3].tools).toBeUndefined();
+  expect(seen).toEqual(['A.js', 'A.js']);
+});
+
+test('a named missing read can run once with the first result preserved', async () => {
+  const { run, requests, seen } = fixture([first, bad, call('symbols', 'B.js'), valid], ['symbols']);
+  expect(await run()).toBe(valid);
+  expect(requests[2].tools.map((t) => t.function.name)).toEqual(['symbols']);
+  expect(requests[3].messages.filter((m) => m.role === 'tool').map((m) => m.content)).toEqual([
+    'checked A.js',
+    'checked B.js',
+  ]);
+  expect(seen).toEqual(['A.js', 'B.js']);
+});
+
+test.each([
+  ['repeat', first],
+  ['unlisted', call('other', 'B.js')],
+  ['second failure', bad],
+  ['empty answer', ''],
+])('fail closed on %s', async (_name, event) => {
+  const { run, requests, seen } = fixture([first, bad, event, valid], ['symbols']);
+  await expect(run()).rejects.toThrow();
+  expect(requests.length).toBeLessThanOrEqual(4);
+  expect(seen).toEqual(['A.js']);
+});
+
+test('no correction for the initial stream without evidence', async () => {
+  const { run, requests, seen } = fixture([bad, valid]);
+  await expect(run()).rejects.toThrow(/function.name/);
+  expect(requests).toHaveLength(1);
+  expect(seen).toEqual([]);
+});
+
+test('off by default', async () => {
+  const { run, requests } = fixture([first, bad, valid], [], false);
+  await expect(run()).rejects.toThrow(/function.name/);
+  expect(requests).toHaveLength(2);
+});
+
+test('parallel requests cannot run multiple reads or claim success', async () => {
+  const { run, seen } = fixture(
+    [first, bad, [call('symbols', 'B.js'), call('symbols', 'C.js')], valid],
+    ['symbols'],
+  );
+  await expect(run()).rejects.toThrow();
+  expect(seen.length).toBeLessThanOrEqual(2);
+});
+
+test('a corrected answer cannot issue more tools', async () => {
+  const { run, seen, requests } = fixture([first, bad, call('symbols', 'B.js')]);
+  await expect(run()).rejects.toThrow();
+  expect(requests).toHaveLength(3);
+  expect(seen).toEqual(['A.js']);
+});
+
+test('a malformed call after parallel reads preserves all results', async () => {
+  const { run, seen, requests } = fixture([[first, call('symbols', 'B.js')], bad, valid]);
+  expect(await run()).toBe(valid);
+  expect(seen).toEqual(['A.js', 'B.js']);
+  expect(requests[2].messages.filter((m) => m.role === 'tool')).toHaveLength(2);
+});
