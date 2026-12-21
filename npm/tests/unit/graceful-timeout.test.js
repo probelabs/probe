@@ -83,15 +83,16 @@ describe('prepareStep wind-down behavior', () => {
     agent.provider = null;
 
     let capturedOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       capturedOptions = opts;
-      return {
+      const result = {
         text: Promise.resolve('test response'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([]),
       };
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('test question');
@@ -163,15 +164,16 @@ describe('stopWhen wind-down behavior', () => {
     agent.provider = null;
 
     let capturedOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       capturedOptions = opts;
-      return {
+      const result = {
         text: Promise.resolve('test response'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([]),
       };
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('test question');
@@ -338,15 +340,16 @@ describe('Full wind-down cycle simulation', () => {
     agent.provider = null;
 
     let capturedOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       capturedOptions = opts;
-      return {
+      const result = {
         text: Promise.resolve('test response'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([]),
       };
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('test question');
@@ -387,15 +390,16 @@ describe('Full wind-down cycle simulation', () => {
     agent.provider = null;
 
     let capturedOptions = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
       capturedOptions = opts;
-      return {
+      const result = {
         text: Promise.resolve('test response'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([]),
       };
+      return consume ? consume(result) : result;
     });
 
     await agent.answer('test question');
@@ -430,18 +434,19 @@ describe('Graceful timeout empty-text fallback', () => {
   test('uses concatenated step text when wind-down produces empty finalText', async () => {
     const agent = createMockedAgent({ maxOperationTimeout: 100, gracefulTimeoutBonusSteps: 2 });
 
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_opts, consume) => {
       agent._gracefulTimeoutState.triggered = true;
-      return {
+      const result = {
         text: Promise.resolve('Some useful intermediate text from step 1'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([
           { text: 'Some useful intermediate text from step 1', finishReason: 'tool-calls', toolCalls: [{ toolName: 'search' }] },
           { text: '', finishReason: 'other', toolCalls: [] },
         ]),
       };
+      return consume ? consume(result) : result;
     });
 
     const result = await agent.answer('test question');
@@ -453,12 +458,12 @@ describe('Graceful timeout empty-text fallback', () => {
   test('builds fallback from tool results when all step texts are empty', async () => {
     const agent = createMockedAgent({ maxOperationTimeout: 100, gracefulTimeoutBonusSteps: 2 });
 
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_opts, consume) => {
       agent._gracefulTimeoutState.triggered = true;
-      return {
+      const result = {
         text: Promise.resolve(''),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([
           {
@@ -470,6 +475,7 @@ describe('Graceful timeout empty-text fallback', () => {
           { text: '', finishReason: 'other', toolCalls: [], toolResults: [] },
         ]),
       };
+      return consume ? consume(result) : result;
     });
 
     const result = await agent.answer('test question');
@@ -482,17 +488,18 @@ describe('Graceful timeout empty-text fallback', () => {
   test('uses generic timeout message when no tool results available', async () => {
     const agent = createMockedAgent({ maxOperationTimeout: 100, gracefulTimeoutBonusSteps: 2 });
 
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_opts, consume) => {
       agent._gracefulTimeoutState.triggered = true;
-      return {
+      const result = {
         text: Promise.resolve(''),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([
           { text: '', finishReason: 'other', toolCalls: [], toolResults: [] },
         ]),
       };
+      return consume ? consume(result) : result;
     });
 
     const result = await agent.answer('test question');
@@ -503,16 +510,17 @@ describe('Graceful timeout empty-text fallback', () => {
   test('does not trigger fallback when timeout did not fire', async () => {
     const agent = createMockedAgent({ maxOperationTimeout: 100, gracefulTimeoutBonusSteps: 2 });
 
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
-      return {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_opts, consume) => {
+      const result = {
         text: Promise.resolve('Normal response text'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([
           { text: 'Normal response text', finishReason: 'stop', toolCalls: [] },
         ]),
       };
+      return consume ? consume(result) : result;
     });
 
     const result = await agent.answer('test question');
@@ -523,18 +531,19 @@ describe('Graceful timeout empty-text fallback', () => {
   test('prepends timeout notice when wind-down produces non-empty text', async () => {
     const agent = createMockedAgent({ maxOperationTimeout: 100, gracefulTimeoutBonusSteps: 2 });
 
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_opts, consume) => {
       agent._gracefulTimeoutState.triggered = true;
-      return {
+      const result = {
         text: Promise.resolve('Model successfully wrapped up with partial results'),
         usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
+        response: Promise.resolve({ messages: [] }),
         experimental_providerMetadata: undefined,
         steps: Promise.resolve([
           { text: '', finishReason: 'tool-calls', toolCalls: [{ toolName: 'search' }] },
           { text: 'Model successfully wrapped up with partial results', finishReason: 'stop', toolCalls: [] },
         ]),
       };
+      return consume ? consume(result) : result;
     });
 
     const result = await agent.answer('test question');
