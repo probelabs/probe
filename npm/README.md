@@ -1175,3 +1175,15 @@ An explicit `activate` remains separate from that automatic catalogue.
 The CLI accepts `--plugin quality --plugin engineering:test-plan,reuse
 --skills local-style` alongside the bundle path and digest. To restrict
 the agent to discovery tools, set `--allowed-tools listSkills,useSkill`.
+
+### Recover a failed tool stream
+
+Pass `responseRecovery` to `agent.answer(prompt, [], options)` to opt in. Provide an
+`instruction` for the final format and a synchronous `validate(text)` predicate
+that checks the complete response, including required evidence. A bounded correction
+keeps earlier tool results and disables tools by default. For a missing function name
+only, `readOnlyTools` may list trusted, side-effect-free tools by exact name. At
+most one new lookup can run. Never include writes, shells or arbitrary workflows.
+If a tool may already have run without a receipt or the correction fails, the call
+rejects. Check external state before retrying. This policy does not apply during
+provider fallback, recursive schema repair or length recovery.

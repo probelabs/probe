@@ -360,6 +360,12 @@ export declare class HookManager {
 export interface AnswerOptions {
   /** Response schema for structured output */
   schema?: string;
+  /** Opt in to a single correction from completed tool results. Never list write tools. */
+  responseRecovery?: {
+    instruction: string;
+    validate: (text: string) => boolean;
+    readOnlyTools?: readonly string[];
+  };
   /** Retry one length-limited SDK response with the original step evidence and no tools. */
   lengthRecovery?: {
     instruction: string;
