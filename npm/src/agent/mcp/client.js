@@ -665,8 +665,10 @@ export class MCPClientManager {
       tools[name] = {
         description: tool.description,
         inputSchema: sanitizeSchemaForProvider(tool.inputSchema),
-        execute: async (args) => {
+        execute: async (args, context) => {
           const result = await this.callTool(name, args);
+          // Do not strip the protocol error flag before a recovery read is checked.
+          if (context?.recoveryRead && result.isError) throw new Error('MCP recovery read failed.');
           if (!result.content || !result.content[0]) {
             return JSON.stringify(result);
           }
