@@ -664,6 +664,7 @@ export class MCPClientManager {
       // Create a wrapper that calls the MCP tool
       tools[name] = {
         description: tool.description,
+        mcpServerName: tool.serverName,
         inputSchema: sanitizeSchemaForProvider(tool.inputSchema),
         execute: async (args, context) => {
           const result = await this.callTool(name, args);

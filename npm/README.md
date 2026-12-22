@@ -1184,12 +1184,21 @@ that checks the complete response, including required evidence. A bounded correc
 keeps earlier tool results and disables tools by default. For a missing function name
 only, `readOnlyTools` may list trusted, side-effect-free tools by exact name. At
 most one new lookup can run. Never include writes, shells or arbitrary workflows.
-For AI SDK v3 models with read recovery enabled, Probe holds tool calls until
+Once this turn has results, correction can use only a previously successful
+allowlisted read or another allowlisted read on the same MCP server. Other
+turns and matching name prefixes do not grant access.
+For AI SDK v3 models with response recovery enabled, Probe holds tool calls until
 the stream finishes cleanly. A missing name during the final flush discards the
 whole pending batch before any of its calls can execute.
 If the very first call is nameless and no tool started, correction requires one
 successful allowlisted lookup before an answer is accepted. Without a matching
-tool, the original error is returned. A partial batch is never replayed.
-If a tool may already have run without a receipt or the correction fails, the call
-rejects. Check external state before retrying. This policy does not apply during
+tool, the original error is returned. If the model attempts another tool after
+a verified correction read, Probe can make one last tool-free request from
+the receipts. The attempted call never runs and the answer must still validate.
+
+For tools with side effects, supply a synchronous `canRecover: () => !hasWritten`
+predicate backed by your tool execution state. A veto blocks correction and
+whole-stream retries so the caller can report partial work. If a tool may
+already have run without a receipt or correction fails, the call rejects.
+Check external state before retrying. This policy does not apply during
 provider fallback, recursive schema repair or length recovery.
