@@ -272,7 +272,7 @@ export interface ChatMessage {
 export interface AnswerOptions {
   /** Response schema for structured output */
   schema?: string;
-  /** Opt in to a single correction from completed tool results. Never list write tools. */
+  /** Opt in to bounded correction from completed results. A malformed read retry may get one final tool-free answer. Never list write tools. */
   responseRecovery?: {
     instruction: string;
     validate: (text: string) => boolean;
