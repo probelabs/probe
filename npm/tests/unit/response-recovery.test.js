@@ -117,7 +117,7 @@ test('a named missing read can run once with the first result preserved', async 
 test.each([
   ['repeat', first],
   ['unlisted', call('other', 'B.js')],
-  ['second failure', bad],
+  ['invalid format', 'INCOMPLETE'],
   ['empty answer', ''],
 ])('fail closed on %s', async (_name, event) => {
   const { run, requests, seen } = fixture([first, bad, event, valid], ['symbols']);
@@ -256,4 +256,32 @@ test.each(['length', 'error', 'cancel', 'eof', 'late-error'])('tool batch stays 
   const seen = [];
   await expect(stream.pipeTo(new WritableStream({ write(part) { seen.push(part.type); } }))).rejects.toThrow();
   expect(seen.filter(t => t.startsWith('tool-'))).toEqual([]);
+});
+
+test('after two malformed calls, synthesize only from the original receipts', async () => {
+  const { run, seen, requests } = fixture([first, bad, bad, valid], ['symbols']);
+  expect(await run()).toBe(valid);
+  expect(seen).toEqual(['A.js']);
+  expect(requests).toHaveLength(4);
+  expect(requests[3].tools).toBeUndefined();
+  expect(requests[3].messages.slice(0, -1)).toEqual(requests[2].messages.slice(0, -1));
+  expect(requests[3].messages.at(-1).content).toContain('No more tools');
+});
+
+test.each([bad, 'INCOMPLETE', call('symbols', 'B.js')])(
+  'final synthesis must validate and never dispatch another tool (%j)', async (last) => {
+    const { run, seen, requests } = fixture([first, bad, bad, last, valid], ['symbols']);
+    await expect(run()).rejects.toThrow();
+    expect(seen).toEqual(['A.js']);
+    expect(requests).toHaveLength(4);
+  },
+);
+
+test('no synthesis without receipts or after a correction already made a read', async () => {
+  for (const events of [[bad, bad, valid], [first, bad, call('symbols', 'B.js'), bad, valid]]) {
+    const { run, requests } = fixture(events, ['symbols']);
+    await expect(run()).rejects.toThrow();
+    expect(requests).toHaveLength(events.length - 1);
+    jest.restoreAllMocks();
+  }
 });

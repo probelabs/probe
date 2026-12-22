@@ -5204,11 +5204,25 @@ Double-check your response based on the criteria above. If everything looks good
               throw failure ?? incomplete();
             }
             const policy = currentIteration + 2 <= maxIterations ? recovery : { ...recovery, readOnlyTools: [] };
-            const plan = recoveryOptions(streamOptions, policy, stepInput, reason, firstRead);
+            const evidence = stepInput;
+            let plan = recoveryOptions(streamOptions, policy, evidence, reason, firstRead);
             if (!plan) throw failure ?? incomplete();
             recoveryRequest = plan.options;
             this.tracer?.addEvent?.('response.recovery', { reason, firstRead });
-            const corrected = await executeStream();
+            let corrected;
+            try {
+              corrected = await executeStream();
+            } catch (error) {
+              // The retry itself can contain a nameless call. Only attempt a final
+              // answer if no correction tool ran and the original evidence is intact.
+              if (!hasEvidence || !plan.canFinishWithoutTools() || toolStarts !== checkpointStarts ||
+                  this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                  currentIteration >= maxIterations || recoveryReason(error) !== 'missing-name') throw error;
+              plan = recoveryOptions(streamOptions, { ...policy, readOnlyTools: [] }, evidence, reason);
+              recoveryRequest = plan.options;
+              this.tracer?.addEvent?.('response.recovery', { reason, evidenceOnly: true });
+              corrected = await executeStream();
+            }
             const last = corrected.lastStep;
             if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
                 last?.finishReason !== 'stop' || last.toolCalls?.length || isReviewToolCall(corrected.finalText) ||

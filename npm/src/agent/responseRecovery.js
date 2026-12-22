@@ -114,6 +114,7 @@ export function recoveryOptions(options, policy, messages, reason, firstRead = f
       output: undefined,
       maxRetries: 0,
     },
+    canFinishWithoutTools: () => !firstRead && names.length > 0 && !used && !rejected,
     accepted(steps) {
       if (firstRead) {
         const results = steps[0]?.toolResults;
