@@ -1,5 +1,6 @@
 import { afterEach, expect, jest, test } from '@jest/globals';
 import { MCPClientManager } from '../../src/agent/mcp/client.js';
+import { guardToolBatch } from '../../src/agent/responseRecovery.js';
 import { ProbeAgent } from '../../src/agent/ProbeAgent.js';
 
 afterEach(() => jest.restoreAllMocks());
@@ -192,8 +193,16 @@ test('a failed first read cannot support an answer', async () => {
   expect(requests.length).toBeLessThanOrEqual(3);
 });
 
-test('partial first parallel batch cannot be retried', async () => {
-  const { run, requests, seen } = fixture([[first, bad], call('symbols', 'B.js'), valid], ['symbols']);
+test('malformed third call discards both named siblings before one fresh read', async () => {
+  const { run, requests, seen } = fixture([[first, call('symbols', 'C.js'), bad], call('symbols', 'B.js'), valid], ['symbols']);
+  expect(await run()).toBe(valid);
+  expect(requests).toHaveLength(3);
+  expect(seen).toEqual(['B.js']);
+  expect(requests[2].messages.filter(m => m.role === 'tool')).toHaveLength(1);
+});
+
+test('partial first parallel batch cannot be retried without an authorized read', async () => {
+  const { run, requests, seen } = fixture([[first, bad], call('symbols', 'B.js'), valid], []);
   await expect(run()).rejects.toThrow();
   expect(requests).toHaveLength(1);
   expect(seen).not.toContain('B.js');
@@ -206,4 +215,45 @@ test('MCP error text is not a successful read during correction', async () => {
   const lookup = client.getVercelTools().lookup;
   expect(await lookup.execute({})).toBe('unavailable');
   await expect(lookup.execute({}, { recoveryRead: true })).rejects.toThrow('MCP recovery read failed');
+});
+
+test('a malformed batch after a completed step preserves only completed evidence', async () => {
+  const { run, requests, seen } = fixture(
+    [first, [call('symbols', 'C.js'), bad], call('symbols', 'B.js'), valid], ['symbols'],
+  );
+  expect(await run()).toBe(valid);
+  expect(seen).toEqual(['A.js', 'B.js']);
+  expect(requests[2].messages.filter(m => m.role === 'tool').map(m => m.content)).toEqual(['checked A.js']);
+});
+
+test('successful parallel calls with recovery enabled execute once in the same step', async () => {
+  const { run, requests, seen } = fixture([[first, call('symbols', 'C.js')], valid], ['symbols']);
+  expect(await run()).toBe(valid);
+  expect(seen.sort()).toEqual(['A.js', 'C.js']);
+  expect(requests).toHaveLength(2);
+});
+
+test.each(['length', 'error', 'cancel', 'eof', 'late-error'])('tool batch stays private on %s', async mode => {
+  const controller = new AbortController();
+  const model = guardToolBatch({
+    specificationVersion: 'v3',
+    async doStream() {
+      return { stream: new ReadableStream({
+        start(s) {
+          s.enqueue({ type: 'text-delta', delta: 'progress' });
+          s.enqueue({ type: 'tool-input-start', toolName: 'write_file' });
+          s.enqueue({ type: 'tool-call', toolName: 'write_file' });
+          if (mode !== 'eof') s.enqueue({ type: 'finish', finishReason: { unified: mode === 'length' ? 'length' : 'tool-calls' } });
+          if (mode === 'error') s.enqueue({ type: 'error', error: new Error('failed') });
+          if (mode === 'cancel') controller.abort();
+          if (mode === 'late-error') s.error(new Error('late error'));
+          else s.close();
+        }
+      }) };
+    },
+  });
+  const { stream } = await model.doStream({ abortSignal: controller.signal });
+  const seen = [];
+  await expect(stream.pipeTo(new WritableStream({ write(part) { seen.push(part.type); } }))).rejects.toThrow();
+  expect(seen.filter(t => t.startsWith('tool-'))).toEqual([]);
 });
