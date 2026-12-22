@@ -360,11 +360,13 @@ export declare class HookManager {
 export interface AnswerOptions {
   /** Response schema for structured output */
   schema?: string;
-  /** Opt in to a single correction from completed tool results. Never list write tools. */
+  /** Opt in to bounded correction from completed results. Never list write tools. */
   responseRecovery?: {
     instruction: string;
     validate: (text: string) => boolean;
     readOnlyTools?: readonly string[];
+    /** Synchronous veto before correction or whole-stream retry, e.g. if a side effect has already occurred. */
+    canRecover?: () => boolean;
   };
   /** Retry one length-limited SDK response with the original step evidence and no tools. */
   lengthRecovery?: {

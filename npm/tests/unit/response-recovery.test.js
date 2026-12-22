@@ -22,6 +22,10 @@ function fixture(events, reads = [], enabled = true) {
   jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
     requests.push(JSON.parse(init.body));
     const event = events[requests.length - 1];
+    if (event instanceof Error) {
+      const sse = 'data: ' + JSON.stringify({ error: { message: event.message, type: 'api_error' } }) + '\n\ndata: [DONE]\n\n';
+      return new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
+    }
     const isCall = typeof event === 'object';
     const delta = isCall
       ? {
@@ -62,7 +66,7 @@ function fixture(events, reads = [], enabled = true) {
     seen.push(file);
     return 'checked ' + file;
   };
-  const run = () =>
+  const run = (overrides = {}) =>
     agent.answer('Read A.js and summarize.', [], {
       schema: JSON.stringify({
         type: 'object',
@@ -72,6 +76,7 @@ function fixture(events, reads = [], enabled = true) {
       responseRecovery: enabled
         ? {
             readOnlyTools: reads,
+            ...overrides,
             instruction: 'Summarize completed checks.',
             validate: (text) => text === valid,
           }
@@ -284,4 +289,107 @@ test('no synthesis without receipts or after a correction already made a read', 
     expect(requests).toHaveLength(events.length - 1);
     jest.restoreAllMocks();
   }
+});
+
+function mockBridge(agent) {
+  const client = new MCPClientManager();
+  for (const [name, serverName] of Object.entries({
+    records_lookup: 'records', records_detail: 'records', records_other: 'records_v2', write: 'editor',
+  })) {
+    client.tools.set(name, { serverName, inputSchema: { type: 'object', properties: {file: {type: 'string'}} } });
+  }
+  client.callTool = jest.fn(async (name, args) => ({
+    content: [{ type: 'text', text: name + ' ' + args.file }],
+  }));
+  agent.mcpBridge = {
+    getToolNames: () => [...client.tools.keys()],
+    getVercelTools: () => client.getVercelTools(),
+  };
+  return client.callTool;
+}
+
+test('a committed write can veto recovery and cannot be replayed or reported as success', async () => {
+  const { agent, run, requests } = fixture([call('write', 'A'), bad, valid], ['symbols']);
+  const execute = mockBridge(agent);
+  await expect(run({ canRecover: () => execute.mock.calls.length === 0 })).rejects.toThrow(/function.name/);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(requests).toHaveLength(2);
+});
+
+test('completed unrelated calls never unlock a configured correction read', async () => {
+  const { agent, run, requests, seen } = fixture([first, bad, valid], ['records_lookup']);
+  const execute = mockBridge(agent);
+  expect(await run()).toBe(valid);
+  expect(requests[0].tools.map(t => t.function.name)).toContain('records_lookup');
+  expect(requests[2].tools).toBeUndefined();
+  expect(execute).not.toHaveBeenCalled();
+  expect(seen).toEqual(['A.js']);
+});
+
+test('only authorized reads on the same active MCP server remain available', async () => {
+  const { agent, run, requests } = fixture(
+    [call('records_lookup', 'A'), bad, call('records_detail', 'B'), valid],
+    ['records_lookup', 'records_detail', 'records_other', 'symbols'],
+  );
+  const execute = mockBridge(agent);
+  expect(await run()).toBe(valid);
+  expect(requests[2].tools.map(t => t.function.name)).toEqual(['records_lookup', 'records_detail']);
+  expect(execute.mock.calls.map(([name]) => name)).toEqual(['records_lookup', 'records_detail']);
+});
+
+test.each([true, false])('a blocked write after one verified recovery read finishes without tools (first=%s)', async firstRead => {
+  const initial = firstRead ? [] : [first];
+  const { agent, run, requests, seen } = fixture(
+    [...initial, bad, call('symbols', 'B.js'), call('write', 'C'), valid], ['symbols'],
+  );
+  const execute = mockBridge(agent);
+  expect(await run()).toBe(valid);
+  expect(requests).toHaveLength(initial.length + 4);
+  expect(requests.at(-1).tools).toBeUndefined();
+  expect(requests.at(-1).messages.at(-1).content).toContain('rejected');
+  const receipts = requests.at(-1).messages.filter(m => m.role === 'tool').map(m => m.content);
+  expect(receipts).toEqual(firstRead ? ['checked B.js'] : ['checked A.js', 'checked B.js']);
+  expect(execute).not.toHaveBeenCalled();
+  expect(seen).toEqual(firstRead ? ['B.js'] : ['A.js', 'B.js']);
+  expect(JSON.stringify(agent.history)).toContain('checked B.js');
+});
+
+test('no further calls if the final evidence-only response requests another write', async () => {
+  const write = call('write', 'C');
+  const { agent, run, requests, seen } = fixture([bad, first, write, write, valid], ['symbols']);
+  const execute = mockBridge(agent);
+  await expect(run()).rejects.toThrow();
+  expect(requests).toHaveLength(4);
+  expect(seen).toEqual(['A.js']);
+  expect(execute).not.toHaveBeenCalled();
+});
+
+test('a failed read cannot authorize a fallback even if the model tries a disabled tool', async () => {
+  const { agent, run, requests } = fixture([bad, first, call('write', 'C'), valid], ['symbols']);
+  const execute = mockBridge(agent);
+  agent.toolImplementations.symbols.execute = async () => { throw Error('unavailable'); };
+  await expect(run()).rejects.toThrow();
+  expect(requests.length).toBeLessThanOrEqual(3);
+  expect(execute).not.toHaveBeenCalled();
+});
+
+test('invalid arguments give the model one normal step of feedback without replaying siblings', async () => {
+  const { agent, run, requests, seen } = fixture([
+    [call('write', 'A'), {name: 'symbols', arguments: '{}'}], first, valid,
+  ]);
+  const execute = mockBridge(agent);
+  expect(await run()).toBe(valid);
+  expect(requests[1].messages.at(-1).content).toContain('Correct only invalid requests');
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(seen).toEqual(['A.js']);
+});
+
+test('a transient provider failure after a write does not replay the tool loop', async () => {
+  const write = call('write', 'A');
+  const { agent, run, requests } = fixture([write, Error('rate limit exceeded'), write, valid]);
+  agent.retryConfig = { maxRetries: 1, initialDelay: 1 };
+  const execute = mockBridge(agent);
+  await expect(run({ canRecover: () => !execute.mock.calls.length })).rejects.toThrow(/replay blocked/);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(requests).toHaveLength(2);
 });

@@ -1726,8 +1726,14 @@ export class ProbeAgent {
     // The SDK can deliver a provider error via onError, then resolve text
     // with a partial answer or reject steps with a generic no-output error.
     // Keep the error local to one attempt, including fallback attempts.
-    const runAttempt = async (streamOptions) => {
-      if (++attempts > 1) this._observe('onRetry', { attempt: attempts });
+    const runAttempt = async ({ canReplay, ...streamOptions }) => {
+      if (++attempts > 1) {
+        // A whole-stream retry replays tool steps, unlike an SDK HTTP retry.
+        if (canReplay && !canReplay()) {
+          throw new Error('Incomplete response: replay blocked after a side effect.');
+        }
+        this._observe('onRetry', { attempt: attempts });
+      }
       if (this.diagnostics?.onStep || this.diagnostics?.onFirstChunk) {
         const onChunk = streamOptions.onChunk;
         let first = true;
@@ -2518,6 +2524,7 @@ export class ProbeAgent {
         const wrappedSchema = sanitizedSchema && sanitizedSchema._def ? sanitizedSchema : jsonSchema(sanitizedSchema);
         nativeTools[name] = tool({
           description: mcpTool.description || `MCP tool: ${name}`,
+          mcpServerName: mcpTool.mcpServerName,
           inputSchema: wrappedSchema,
           execute: mcpTool.execute,
         });
@@ -4118,6 +4125,7 @@ Follow these instructions carefully:
       let recoveredResponse = false;
       const recovery = !options._schemaFormatted && !options._disableTools && !this.fallbackManager
         ? options.responseRecovery : undefined;
+      const canRecover = () => !recovery?.canRecover || recovery.canRecover() === true;
       let currentIteration = 0;
       let finalResult = null; // Will be set to a descriptive failure message if max iterations reached
       const DEFAULT_MAX_ITER_MSG = 'I was unable to complete your request due to reaching the maximum number of tool iterations.';
@@ -4947,6 +4955,12 @@ Double-check your response based on the criteria above. If everything looks good
                 }
               }
 
+              if (recovery && lastStep?.toolCalls?.some(call => call.invalid && !call.providerExecuted)) {
+                return { messages: [...messages, {
+                  role: 'user',
+                  content: 'Invalid tool requests did not execute. Follow the declared tool names, argument names and required fields. Correct only invalid requests. Never repeat a completed action.',
+                }] };
+              }
               return undefined;
             },
             maxTokens: maxResponseTokens,
@@ -5084,7 +5098,8 @@ Double-check your response based on the criteria above. If everything looks good
           }
 
           if (recovery) {
-            if (recovery.readOnlyTools?.length) streamOptions.model = guardToolBatch(streamOptions.model);
+            streamOptions.canReplay = canRecover;
+            streamOptions.model = guardToolBatch(streamOptions.model);
             streamOptions.experimental_onToolCallStart = () => { toolStarts++; };
             // A valid sibling can still be waiting for validation when a batch fails.
             streamOptions.onChunk = ({ chunk }) => {
@@ -5199,12 +5214,12 @@ Double-check your response based on the criteria above. If everything looks good
             const firstRead = reason === 'missing-name' && firstStep && !sawToolInput &&
               currentIteration === 0 && toolStarts === 0;
             const hasEvidence = stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool');
-            if (recoveredLength || toolStarts !== checkpointStarts || (!hasEvidence && !firstRead) ||
+            if (!canRecover() || recoveredLength || toolStarts !== checkpointStarts || (!hasEvidence && !firstRead) ||
                 this._abortController.signal.aborted || gracefulTimeoutState.triggered || currentIteration >= maxIterations) {
               throw failure ?? incomplete();
             }
             const policy = currentIteration + 2 <= maxIterations ? recovery : { ...recovery, readOnlyTools: [] };
-            const evidence = stepInput;
+            let evidence = stepInput;
             let plan = recoveryOptions(streamOptions, policy, evidence, reason, firstRead);
             if (!plan) throw failure ?? incomplete();
             recoveryRequest = plan.options;
@@ -5213,14 +5228,14 @@ Double-check your response based on the criteria above. If everything looks good
             try {
               corrected = await executeStream();
             } catch (error) {
-              // The retry itself can contain a nameless call. Only attempt a final
-              // answer if no correction tool ran and the original evidence is intact.
-              if (!hasEvidence || !plan.canFinishWithoutTools() || toolStarts !== checkpointStarts ||
-                  this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
-                  currentIteration >= maxIterations || recoveryReason(error) !== 'missing-name') throw error;
-              plan = recoveryOptions(streamOptions, { ...policy, readOnlyTools: [] }, evidence, reason);
+              const correctionReason = recoveryReason(error);
+              const receipts = plan.finalEvidence(correctionReason, toolStarts - checkpointStarts);
+              if (!receipts || this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
+                  currentIteration >= maxIterations || !canRecover()) throw error;
+              evidence = receipts;
+              plan = recoveryOptions(streamOptions, { ...policy, readOnlyTools: [] }, evidence, correctionReason);
               recoveryRequest = plan.options;
-              this.tracer?.addEvent?.('response.recovery', { reason, evidenceOnly: true });
+              this.tracer?.addEvent?.('response.recovery', { reason: correctionReason, evidenceOnly: true });
               corrected = await executeStream();
             }
             const last = corrected.lastStep;
@@ -5228,7 +5243,7 @@ Double-check your response based on the criteria above. If everything looks good
                 last?.finishReason !== 'stop' || last.toolCalls?.length || isReviewToolCall(corrected.finalText) ||
                 !plan.accepted(await corrected.result.steps) || !recovery.validate(corrected.finalText)) throw incomplete();
             // Keep the exact preceding tool results, including the optional missing read.
-            currentMessages = [...stepInput];
+            currentMessages = [...evidence];
             return corrected;
           };
 
@@ -5478,7 +5493,7 @@ Double-check your response based on the criteria above. If everything looks good
 
         } catch (error) {
           // No compaction restart, partial timeout summary, or schema repair after a cutoff.
-          if (recoveredLength || recoveredResponse) throw error;
+          if (recoveredLength || recoveredResponse || !canRecover()) throw error;
           // Negotiated timeout observer aborted in-flight tools to trigger wind-down.
           // Give the AI a dedicated summary call with full conversation context so it
           // can explain what it accomplished and what remains incomplete.

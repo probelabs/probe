@@ -56,6 +56,32 @@ export function recoveryReason(error, result, policy) {
   }
 }
 
+// Scope a correction to reads evidenced by this turn. A configured read can
+// also follow another configured read on the same MCP server (search -> get).
+// Never infer the server from model-supplied text or a tool name prefix.
+function relevantReads(options, policy, messages, firstRead) {
+  const allowed = policy.readOnlyTools ?? [];
+  if (firstRead || !allowed.length) return allowed;
+  const used = new Set();
+  const servers = new Set();
+  for (const message of messages.slice(options.messages.length)) {
+    if (message.role !== 'tool' || !Array.isArray(message.content)) continue;
+    for (const { type, toolName, output } of message.content) {
+      if (type !== 'tool-result' || !allowed.includes(toolName) ||
+          !output || output.type?.startsWith('error') || !validRead(output.value)) continue;
+      used.add(toolName);
+      const server = options.tools[toolName]?.mcpServerName;
+      if (server) servers.add(server);
+    }
+  }
+  return allowed.filter(name => used.has(name) || servers.has(options.tools[name]?.mcpServerName));
+}
+
+function validRead(output) {
+  return output != null && output.isError !== true && output.success !== false &&
+    !(typeof output === 'string' && (!output.trim() || /^\s*<error\b/i.test(output)));
+}
+
 export function recoveryOptions(options, policy, messages, reason, firstRead = false) {
   const calls = messages.flatMap((m) =>
     m.role === 'assistant' && Array.isArray(m.content) ? m.content.filter((c) => c.type === 'tool-call') : [],
@@ -64,7 +90,7 @@ export function recoveryOptions(options, policy, messages, reason, firstRead = f
   let used = false;
   let rejected = false;
   if (reason === 'missing-name') {
-    for (const name of policy.readOnlyTools ?? []) {
+    for (const name of relevantReads(options, policy, messages, firstRead)) {
       const tool = Object.hasOwn(options.tools, name) && options.tools[name];
       if (typeof tool?.execute !== 'function' || tool.type === 'provider') continue;
       reads[name] = {
@@ -91,6 +117,7 @@ export function recoveryOptions(options, policy, messages, reason, firstRead = f
   const feedback = [
     why[reason],
     'Keep completed results. Do not repeat actions or claim unconfirmed outcomes.',
+    'Report pending actions as incomplete. A rejected request did not execute.',
     firstRead
       ? 'No tool results are available. Make exactly one relevant read using ' + names.join(', ') + ' before answering.'
       : names.length
@@ -101,6 +128,17 @@ export function recoveryOptions(options, policy, messages, reason, firstRead = f
     policy.instruction,
     'If required evidence is missing, reply INCOMPLETE. Do not invent results.',
   ].join(' ');
+  let readEvidence;
+  function accepted(steps) {
+    if (firstRead || used) {
+      const results = steps[0]?.toolResults;
+      if (!used || results?.length !== 1 || !validRead(results[0].output)) return false;
+    }
+    return !rejected && steps.every(step =>
+      (step.toolCalls ?? []).every(call => !call.invalid && Object.hasOwn(reads, call.toolName)) &&
+      !(step.content ?? []).some(item => item.type === 'tool-error'),
+    );
+  }
   return {
     options: {
       ...options,
@@ -108,30 +146,29 @@ export function recoveryOptions(options, policy, messages, reason, firstRead = f
       tools: names.length ? reads : undefined,
       toolChoice: undefined,
       prepareStep: names.length
-        ? ({ stepNumber }) => (stepNumber ? { activeTools: [], toolChoice: 'none' } : {})
+        ? ({ stepNumber, steps, messages: current }) => {
+            if (!stepNumber) return {};
+            // Save only the verified read, excluding the temporary instruction.
+            // A tool request during synthesis must not cause a second dispatch.
+            if (used && accepted(steps)) {
+              readEvidence = [...messages, ...current.slice(messages.length + 1)];
+            }
+            return {
+              activeTools: [],
+              toolChoice: 'none',
+              messages: [...current, { role: 'user', content: 'No more tools. Answer from completed results only. ' + policy.instruction }],
+            };
+          }
         : undefined,
       stopWhen: ({ steps }) => steps.length >= (names.length ? 2 : 1),
       output: undefined,
       maxRetries: 0,
     },
-    canFinishWithoutTools: () => !firstRead && names.length > 0 && !used && !rejected,
-    accepted(steps) {
-      if (firstRead) {
-        const results = steps[0]?.toolResults;
-        if (!used || results?.length !== 1) return false;
-        // Probe tools can return formatted failures as ordinary SDK tool results.
-        const output = results[0].output;
-        if (output == null || output.isError === true ||
-            (typeof output === 'string' && (!output.trim() || /^\s*<error\b/i.test(output)))) return false;
-      }
-      return (
-        !rejected &&
-        steps.every(
-          (step) =>
-            (step.toolCalls ?? []).every((call) => !call.invalid && Object.hasOwn(reads, call.toolName)) &&
-            !(step.content ?? []).some((item) => item.type === 'tool-error'),
-        )
-      );
+    accepted,
+    finalEvidence(errorReason, starts) {
+      if (rejected) return;
+      if (errorReason === 'tools-disabled' && starts === 1) return readEvidence;
+      if (errorReason === 'missing-name' && !firstRead && names.length && !used && starts === 0) return messages;
     },
   };
 }
