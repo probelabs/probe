@@ -1,4 +1,5 @@
 use super::language_trait::LanguageImpl;
+use crate::utils::text::truncate_to_char_boundary;
 use tree_sitter::{Language as TSLanguage, Node};
 
 /// Implementation of LanguageImpl for QML (Qt Modeling Language, .qml)
@@ -31,13 +32,8 @@ impl QmlLanguage {
     fn truncate_signature(&self, text: &str, max_len: usize) -> String {
         let trimmed = text.trim();
         if trimmed.len() > max_len {
-            // Slice on a char boundary so multi-byte UTF-8 cannot panic the
-            // truncation.
-            let mut end = max_len - 3;
-            while !trimmed.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}...", &trimmed[..end])
+            let truncated = truncate_to_char_boundary(trimmed, max_len.saturating_sub(3));
+            format!("{}...", truncated)
         } else {
             trimmed.to_string()
         }

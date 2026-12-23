@@ -398,15 +398,22 @@ pub fn build_combined_pattern(terms: &[String]) -> String {
             "DEBUG: Combined pattern built in {} with {} terms: {}",
             format_duration(duration),
             limited_terms.len(),
-            if pattern.len() > 200 {
-                format!("{}...", &pattern[..200])
-            } else {
-                pattern.clone()
-            }
+            format_pattern_preview(&pattern)
         );
     }
 
     pattern
+}
+
+fn format_pattern_preview(pattern: &str) -> String {
+    if pattern.len() > 200 {
+        format!(
+            "{}...",
+            crate::utils::text::truncate_to_char_boundary(pattern, 200)
+        )
+    } else {
+        pattern.to_string()
+    }
 }
 
 /// Generate regex patterns that respect the AST's logical structure.
@@ -885,5 +892,19 @@ pub fn create_universal_query_plan() -> QueryPlan {
         is_universal_query: true, // This is a universal query that should match all content
         special_case_indices: HashSet::new(),
         special_case_terms_lower: HashMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_pattern_preview;
+
+    #[test]
+    fn test_format_pattern_preview_truncates_on_char_boundary() {
+        let prefix = "a".repeat(199);
+        let pattern = format!("{prefix}表tail");
+        assert!(!pattern.is_char_boundary(200));
+        assert_eq!(format_pattern_preview(&pattern), format!("{prefix}..."));
+        assert_eq!(format_pattern_preview("short"), "short");
     }
 }

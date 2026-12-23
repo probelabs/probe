@@ -1,5 +1,6 @@
 use super::common::truncate_to_char_boundary;
 use super::language_trait::LanguageImpl;
+use crate::utils::text::truncate_to_char_boundary;
 use tree_sitter::{Language as TSLanguage, Node};
 
 /// Implementation of LanguageImpl for Markdown
@@ -509,15 +510,6 @@ describe("test suite", () => {
         );
         assert!(sig.len() <= limit + "...".len());
         assert!(!sig.contains('\u{2014}'));
-    }
-
-    #[test]
-    fn test_truncate_to_char_boundary() {
-        assert_eq!(truncate_to_char_boundary("short", 50), "short");
-        assert_eq!(truncate_to_char_boundary("abcdef", 3), "abc");
-        // The em dash occupies bytes 1..4, so a 2-byte budget backs off to 1.
-        assert_eq!(truncate_to_char_boundary("a\u{2014}b", 2), "a");
-        assert_eq!(truncate_to_char_boundary("a\u{2014}b", 4), "a\u{2014}");
     }
 
     #[test]
