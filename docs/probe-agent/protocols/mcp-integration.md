@@ -130,9 +130,8 @@ Search code in a specified directory using Elasticsearch-like query syntax with 
 | `reranker` | string | Reranking method ('hybrid', 'hybrid2', 'bm25', 'tfidf') | No |
 | `frequencySearch` | boolean | Use frequency-based search with stemming and stopword removal | No |
 | `exact` | boolean | Use exact matching without stemming or stopword removal | No |
-| `maxResults` | number | Maximum number of results to return | No |
-| `maxBytes` | number | Maximum total bytes of code content to return | No |
-| `maxTokens` | number | Maximum total tokens in code content to return (for AI usage) | No |
+| `maxResults` | integer | Limit results for this call, up to the server limit | No |
+| `maxTokens` | integer | Limit tokens of matching code for this call, up to the server limit | No |
 | `allowTests` | boolean | Allow test files and test code blocks in search results | No |
 | `noMerge` | boolean | Disable merging of adjacent code blocks after ranking | No |
 | `mergeThreshold` | number | Maximum number of lines between code blocks to consider them adjacent for merging | No |
@@ -144,7 +143,8 @@ Search code in a specified directory using Elasticsearch-like query syntax with 
 {
   "path": "/path/to/your/project",
   "query": "authentication flow",
-  "maxTokens": 20000
+  "maxResults": 5,
+  "maxTokens": 1000
 }
 ```
 
@@ -295,7 +295,19 @@ You can configure the MCP server to search specific directories by default:
 
 ### Limiting Results
 
-You can set default limits for search results:
+`search_code` defaults to 20 results and 8000 tokens of matching code per call.
+Set either limit when starting the server:
+
+```bash
+probe mcp --max-results 5 --max-tokens 1000
+```
+
+Each flag overrides its corresponding environment variable. Limits must be
+positive integers. An invalid limit or unknown flag stops the server at startup.
+To request less code for a single search, pass `maxResults` or `maxTokens`
+to `search_code`. Larger requests are capped at the server limits.
+
+For clients that start Probe with `npx`, set the environment variables like this:
 
 ```json
 {
@@ -304,10 +316,12 @@ You can set default limits for search results:
       "command": "npx",
       "args": [
         "-y",
-        "@probelabs/probe@latest"
+        "@probelabs/probe@latest",
+        "mcp"
       ],
       "env": {
-        "PROBE_MAX_TOKENS": "20000"
+        "PROBE_MAX_RESULTS": "5",
+        "PROBE_MAX_TOKENS": "1000"
       }
     }
   }
