@@ -23,34 +23,63 @@ import { search, query, extract, grep, getBinaryPath, setBinaryPath } from '../i
 
 type OutputFormat = 'outline' | 'outline-xml' | 'json';
 
+interface ServerConfig {
+  timeout: number;
+  lsp: boolean;
+  format: OutputFormat;
+  maxResults: number;
+  maxTokens: number;
+}
+
+function usageError(message: string): never {
+  console.error(`probe mcp: ${message}. See 'probe mcp --help'.`);
+  process.exit(1);
+}
+
+function optionValue(option: string, value: string | undefined): string {
+  if (!value || value.startsWith('-')) usageError(`Missing value for ${option}`);
+  return value;
+}
+
+function parseLimit(name: string, value: string): number {
+  const limit = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit < 1) {
+    usageError(`${name} requires a positive integer`);
+  }
+  return limit;
+}
+
 // Parse command-line arguments
-function parseArgs(): { timeout?: number; lsp?: boolean; format?: OutputFormat } {
+function parseArgs(): ServerConfig {
   const args = process.argv.slice(2);
-  const config: { timeout?: number; lsp?: boolean; format?: OutputFormat } = {};
-  
+  const config: Partial<ServerConfig> = {};
+
   for (let i = 0; i < args.length; i++) {
-    if ((args[i] === '--timeout' || args[i] === '-t') && i + 1 < args.length) {
-      const timeout = parseInt(args[i + 1], 10);
+    const arg = args[i];
+    if (arg === '--max-results' || arg === '--max-tokens') {
+      const key = arg === '--max-results' ? 'maxResults' : 'maxTokens';
+      config[key] = parseLimit(arg, optionValue(arg, args[++i]));
+    } else if (arg === '--timeout' || arg === '-t') {
+      const value = optionValue(arg, args[++i]);
+      const timeout = parseInt(value, 10);
       if (!isNaN(timeout) && timeout > 0) {
         config.timeout = timeout;
         console.error(`Timeout set to ${timeout} seconds`);
       } else {
-        console.error(`Invalid timeout value: ${args[i + 1]}. Using default.`);
+        console.error(`Invalid timeout value: ${value}. Using default.`);
       }
-      i++; // Skip the next argument
-    } else if (args[i] === '--lsp') {
+    } else if (arg === '--lsp') {
       config.lsp = true;
       console.error('LSP mode enabled');
-    } else if (args[i] === '--format' && i + 1 < args.length) {
-      const format = args[i + 1] as OutputFormat;
+    } else if (arg === '--format') {
+      const format = optionValue(arg, args[++i]);
       if (format === 'outline' || format === 'outline-xml' || format === 'json') {
         config.format = format;
         console.error(`Output format set to ${format}`);
       } else {
-        console.error(`Invalid format value: ${args[i + 1]}. Using default.`);
+        console.error(`Invalid format value: ${format}. Using default.`);
       }
-      i++; // Skip the next argument
-    } else if (args[i] === '--help' || args[i] === '-h') {
+    } else if (arg === '--help' || arg === '-h') {
       console.error(`
 Probe MCP Server
 
@@ -59,16 +88,28 @@ Usage:
 
 Options:
   --timeout, -t <seconds>  Set timeout for search operations (default: 30)
+  --max-results <n>        Search result limit (PROBE_MAX_RESULTS, default: 20)
+  --max-tokens <n>         Search token limit (PROBE_MAX_TOKENS, default: 8000)
   --lsp                    Enable LSP (Language Server Protocol) for enhanced features
                            Automatically initializes language servers for the current workspace
   --format <format>        Output format for search responses (outline|outline-xml|json)
-  --help, -h              Show this help message
+  --help, -h               Show this help message
+
+Search limits must be positive integers. Flags override environment variables.
 `);
       process.exit(0);
+    } else {
+      usageError(`Unknown option: ${arg}`);
     }
   }
 
-  return config;
+  return {
+    timeout: config.timeout ?? 30,
+    lsp: config.lsp ?? false,
+    format: config.format ?? 'outline-xml',
+    maxResults: config.maxResults ?? parseLimit('PROBE_MAX_RESULTS', process.env.PROBE_MAX_RESULTS ?? '20'),
+    maxTokens: config.maxTokens ?? parseLimit('PROBE_MAX_TOKENS', process.env.PROBE_MAX_TOKENS ?? '8000'),
+  };
 }
 
 const cliConfig = parseArgs();
@@ -129,6 +170,8 @@ console.error(`Bin directory: ${binDir}`);
 interface SearchCodeArgs {
   path: string;
   query: string | string[];
+  maxResults?: number;
+  maxTokens?: number;
   exact?: boolean;
   strictElasticSyntax?: boolean;
   session?: string;
@@ -168,20 +211,18 @@ interface GrepArgs {
   context?: number;
 }
 
+function searchLimit(name: string, requested: number | undefined, cap: number): number {
+  if (requested === undefined) return cap;
+  if (!Number.isSafeInteger(requested) || requested < 1) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return Math.min(requested, cap);
+}
+
 class ProbeServer {
   private server: Server;
-  private defaultTimeout: number;
-  private lspEnabled: boolean;
-  private defaultFormat: OutputFormat;
 
-  constructor(
-    timeout: number = 30,
-    lspEnabled: boolean = false,
-    defaultFormat: OutputFormat = 'outline-xml'
-  ) {
-    this.defaultTimeout = timeout;
-    this.lspEnabled = lspEnabled;
-    this.defaultFormat = defaultFormat;
+  constructor(private readonly config: ServerConfig) {
     this.server = new Server(
       {
         name: '@probelabs/probe',
@@ -222,6 +263,16 @@ class ProbeServer {
               query: {
                 type: 'string',
                 description: 'ElasticSearch query syntax. Use explicit AND/OR operators and parentheses for grouping. For exact matches, wrap terms in quotes. Examples: "functionName" (exact match), (error AND handler), ("getUserId" AND NOT deprecated)',
+              },
+              maxResults: {
+                type: 'integer',
+                minimum: 1,
+                description: `Maximum search results for this call, capped at ${this.config.maxResults}.`,
+              },
+              maxTokens: {
+                type: 'integer',
+                minimum: 1,
+                description: `Maximum search result tokens for this call, capped at ${this.config.maxTokens}.`,
               },
               exact: {
                 type: 'boolean',
@@ -417,8 +468,8 @@ class ProbeServer {
         // Smart defaults for MCP usage
         allowTests: true,          // Include test files by default
         session: args.session || "new", // Use provided session for pagination, or start fresh
-        maxResults: 20,            // Reasonable limit for context window
-        maxTokens: 8000,           // Fits in most AI context windows
+        maxResults: searchLimit('maxResults', args.maxResults, this.config.maxResults),
+        maxTokens: searchLimit('maxTokens', args.maxTokens, this.config.maxTokens),
         strictElasticSyntax: false, // Relaxed syntax by default in MCP mode
       };
 
@@ -428,10 +479,10 @@ class ProbeServer {
       // Note: nextPage is a semantic hint for AI clients - no special handling needed
 
       // Handle format based on server default
-      if (this.defaultFormat === 'outline' || this.defaultFormat === 'outline-xml') {
-        options.format = this.defaultFormat;
-      } else if (this.defaultFormat === 'json') {
+      if (this.config.format === 'json') {
         options.json = true;
+      } else {
+        options.format = this.config.format;
       }
       if (args.session !== undefined && args.session.trim() !== '') {
         options.session = args.session;
@@ -439,15 +490,11 @@ class ProbeServer {
         options.session = "new";
       }
       // Use timeout from args, or fall back to instance default
-      if (args.timeout !== undefined) {
-        options.timeout = args.timeout;
-      } else if (this.defaultTimeout !== undefined) {
-        options.timeout = this.defaultTimeout;
-      }
+      options.timeout = args.timeout ?? this.config.timeout;
       // Pass LSP flag if enabled globally or per-request
       if (args.lsp !== undefined) {
         options.lsp = args.lsp;
-      } else if (this.lspEnabled) {
+      } else if (this.config.lsp) {
         options.lsp = true;
       }
       
@@ -499,7 +546,7 @@ class ProbeServer {
       // Pass LSP flag if enabled globally or per-request
       if (args.lsp !== undefined) {
         options.lsp = args.lsp;
-      } else if (this.lspEnabled) {
+      } else if (this.config.lsp) {
         options.lsp = true;
       }
       
@@ -606,7 +653,7 @@ class ProbeServer {
     // We don't need to verify or download the binary in the MCP server anymore
     
     // Initialize LSP servers for the current workspace if --lsp flag is enabled
-    if (this.lspEnabled) {
+    if (this.config.lsp) {
       const workspaceRoot = process.cwd();
       console.error(`Initializing LSP servers for workspace: ${workspaceRoot}`);
       
@@ -654,10 +701,5 @@ class ProbeServer {
   }
 }
 
-// Instantiate server with (timeout, lspEnabled, format)
-const server = new ProbeServer(
-  cliConfig.timeout ?? 30,
-  cliConfig.lsp ?? false,
-  cliConfig.format || 'outline-xml'
-);
+const server = new ProbeServer(cliConfig);
 server.run().catch(console.error);

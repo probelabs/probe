@@ -31,8 +31,8 @@ probe mcp
 # Basic MCP server
 probe mcp
 
-# With specific directory
-probe mcp --path ./my-project
+# Limit each search (pass the directory as path when calling search_code)
+probe mcp --max-results 5 --max-tokens 1000
 
 # Via npx
 npx -y @probelabs/probe@latest mcp
@@ -44,7 +44,7 @@ When running as an MCP server, Probe exposes these tools:
 
 | Tool | Description |
 |------|-------------|
-| `search` | Semantic code search with Elasticsearch syntax |
+| `search_code` | Semantic code search with Elasticsearch syntax |
 | `query` | AST-based structural queries |
 | `extract` | Extract code blocks from files |
 | `symbols` | List all symbols in a file (TOC with line numbers) |
@@ -53,19 +53,25 @@ When running as an MCP server, Probe exposes these tools:
 
 ### Tool Schemas
 
-**search**
+**search_code**
+
+The server caps each search at 20 results and 8000 tokens by default.
+See [Limiting Results](./mcp-server.md#limiting-results) for startup options.
+Individual searches can request lower limits.
+
 ```json
 {
-  "name": "search",
+  "name": "search_code",
   "description": "Search for code patterns using semantic search",
   "inputSchema": {
     "type": "object",
     "properties": {
       "query": { "type": "string", "description": "Search query" },
       "path": { "type": "string", "description": "Directory to search" },
-      "maxResults": { "type": "integer", "default": 10 }
+      "maxResults": { "type": "integer", "minimum": 1 },
+      "maxTokens": { "type": "integer", "minimum": 1 }
     },
-    "required": ["query"]
+    "required": ["path", "query"]
   }
 }
 ```

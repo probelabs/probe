@@ -38,9 +38,7 @@ mod token_limiter_failure_tests {
     }
 
     #[test]
-    #[should_panic(expected = "Token limit severely exceeded")]
-    fn test_compressed_code_causes_severe_overrun() {
-        // This test demonstrates that compressed code can cause massive token overruns
+    fn test_compressed_code_respects_budget() {
         let compressed_blocks = [
             "let[a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z]=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26];",
             "const{x,y,z,w}={x:1,y:2,z:3,w:4};if(x>y){z=x+y}else{z=x-y}for(let i=0;i<10;i++){console.log(i)}",
@@ -56,25 +54,23 @@ mod token_limiter_failure_tests {
         let token_limit = 100;
         let limited = apply_limits(results, None, None, Some(token_limit));
 
-        // Calculate actual token count to verify overrun
         let actual_total_tokens: usize = limited
             .results
             .iter()
             .map(|r| count_block_tokens(&r.code))
             .sum();
 
-        if actual_total_tokens > token_limit {
-            let overrun_percent =
-                ((actual_total_tokens - token_limit) as f64 / token_limit as f64) * 100.0;
-            panic!(
-                "Token limit severely exceeded: {actual_total_tokens} actual tokens vs {token_limit} limit ({overrun_percent:.1}% overrun)"
-            );
-        }
+        assert!(actual_total_tokens <= token_limit);
+        assert_eq!(
+            limited.limits_applied.unwrap().total_tokens,
+            actual_total_tokens
+        );
+        let first_skipped = &limited.skipped_files[0];
+        assert!(actual_total_tokens + count_block_tokens(&first_skipped.code) > token_limit);
     }
 
     #[test]
-    #[should_panic(expected = "90% threshold bypassed")]
-    fn test_90_percent_threshold_bypass() {
+    fn test_underestimated_last_block_is_skipped() {
         // Create blocks that stay under 90% estimation but exceed 100% actual
         // The key is to use content that tokenizes inefficiently (many tokens per character)
         let deceptive_blocks = [
@@ -98,11 +94,20 @@ mod token_limiter_failure_tests {
 
         let actual_total: usize = results.iter().map(|r| count_block_tokens(&r.code)).sum();
 
-        if estimated_total < ninety_percent_threshold && actual_total > token_limit {
-            panic!(
-                "90% threshold bypassed: {estimated_total} estimated < {ninety_percent_threshold} threshold, but {actual_total} actual > {token_limit} limit"
-            );
-        }
+        assert!(estimated_total < ninety_percent_threshold && actual_total > token_limit);
+        let limited = apply_limits(results, None, None, Some(token_limit));
+        assert_eq!(limited.results.len(), 2);
+        assert_eq!(limited.skipped_files.len(), 1);
+        assert_eq!(limited.skipped_files[0].code, deceptive_blocks[2]);
+        let totals = limited.limits_applied.unwrap();
+        assert_eq!(
+            totals.total_tokens,
+            actual_total - count_block_tokens(deceptive_blocks[2])
+        );
+        assert_eq!(
+            totals.total_bytes,
+            deceptive_blocks[0].len() + deceptive_blocks[1].len()
+        );
     }
 
     #[test]
@@ -149,7 +154,7 @@ mod token_limiter_failure_tests {
             .collect();
 
         let token_limit = 150;
-        let limited = apply_limits(results.clone(), None, None, Some(token_limit));
+        let limited = apply_limits(results, None, None, Some(token_limit));
 
         let reported_tokens = limited
             .limits_applied
@@ -163,15 +168,8 @@ mod token_limiter_failure_tests {
             .map(|r| count_block_tokens(&r.code))
             .sum();
 
-        // Check if accumulation of small errors leads to significant undercount
-        if actual_tokens > reported_tokens {
-            let undercount_percent =
-                ((actual_tokens - reported_tokens) as f64 / reported_tokens as f64) * 100.0;
-            assert!(
-                undercount_percent < 20.0,
-                "Accumulation of errors caused {undercount_percent}% undercount ({actual_tokens} actual vs {reported_tokens} reported)"
-            );
-        }
+        assert!(actual_tokens > 0 && actual_tokens <= token_limit);
+        assert_eq!(actual_tokens, reported_tokens);
     }
 
     #[test]
@@ -237,30 +235,48 @@ mod token_limiter_failure_tests {
     }
 
     #[test]
-    fn test_exact_90_percent_threshold_behavior() {
-        // Test the exact behavior at the 90% threshold
-        let token_limit = 100;
-        let threshold_90_percent = (token_limit as f64 * 0.9) as usize; // 90 tokens
+    fn test_dense_block_must_fit_in_full() {
+        let dense = "a=1;b=2;".repeat(15);
+        let cost = count_block_tokens(&dense);
+        let results = vec![
+            create_test_result("x", Some(2)),
+            create_test_result(&dense, Some(1)),
+        ];
 
-        // Create content that gets us exactly to 90% with estimation
-        // but exceeds 100% with actual tokens
-        let crafted_content = "a=1;b=2;".repeat(15); // Should estimate ~22-23 tokens but be much more
+        let too_small = apply_limits(results.clone(), None, None, Some(cost - 1));
+        assert!(too_small.results.is_empty());
+        assert_eq!(too_small.skipped_files.len(), 2);
+        assert_eq!(too_small.limits_applied.unwrap().total_tokens, 0);
 
-        let _results = [create_test_result(&crafted_content, Some(0))];
+        let exact = apply_limits(results, None, None, Some(cost));
+        assert_eq!(exact.results.len(), 1);
+        assert_eq!(exact.results[0].code, dense);
+        assert_eq!(exact.limits_applied.unwrap().total_tokens, cost);
+        assert_eq!(exact.skipped_files[0].code, "x");
+    }
 
-        let estimated_tokens = (crafted_content.len() / 4).max(1);
-        let actual_tokens = count_block_tokens(&crafted_content);
+    #[test]
+    fn test_count_and_byte_limits_without_token_budget() {
+        let results = vec![
+            create_test_result("last", None),
+            create_test_result("second", Some(2)),
+            create_test_result("é", Some(1)),
+        ];
+        let zero = apply_limits(results.clone(), Some(0), None, None);
+        assert!(zero.results.is_empty());
+        assert_eq!(zero.skipped_files.len(), 2);
 
-        println!(
-            "Crafted content: {} bytes, {} estimated, {} actual",
-            crafted_content.len(),
-            estimated_tokens,
-            actual_tokens
-        );
+        let limited = apply_limits(results.clone(), Some(2), Some(2), None);
+        assert_eq!(limited.results.len(), 1);
+        assert_eq!(limited.results[0].code, "é");
+        assert_eq!(limited.skipped_files.len(), 1);
+        assert_eq!(limited.skipped_files[0].code, "second");
+        let totals = limited.limits_applied.unwrap();
+        assert_eq!(totals.total_bytes, 2);
+        assert_eq!(totals.total_tokens, 0);
 
-        // Verify our setup creates the problematic scenario
-        if estimated_tokens < threshold_90_percent && actual_tokens > token_limit {
-            println!("SUCCESS: Created scenario where estimation ({estimated_tokens}) < 90% threshold ({threshold_90_percent}) but actual ({actual_tokens}) > limit ({token_limit})");
-        }
+        let unlimited = apply_limits(results, None, None, None);
+        assert!(unlimited.limits_applied.is_none());
+        assert_eq!(unlimited.results[0].code, "last");
     }
 }
