@@ -1,3 +1,5 @@
+import type { CompletionCheckOptions, CompletionCheckEvent } from '../../index.js';
+export type { CompletionCheckOptions, CompletionCheckEvent } from '../../index.js';
 // TypeScript definitions for ProbeAgent class
 import { EventEmitter } from 'events';
 import type { RetryOptions } from './RetryManager';
@@ -141,6 +143,10 @@ export interface ProbeAgentOptions {
   };
   /** Custom prompt to run after completion for validation/review (runs before mermaid/JSON validation) */
   completionPrompt?: string;
+  /** Optional check before completionPrompt. No check when completionPrompt is absent. */
+  completionCheck?: CompletionCheckOptions;
+  /** Best effort. A shadow event may arrive after answer() returns. */
+  onCompletionCheck?: (event: CompletionCheckEvent) => void;
   /** Enable task management system for tracking multi-step progress */
   enableTasks?: boolean;
   /** Timeout in ms for AI requests (default: 120000 or REQUEST_TIMEOUT env var). `0` disables the per-request deadline; Codex startup remains bounded. */

@@ -158,5 +158,6 @@ export {
 	taskSystemPrompt,
 	createTaskTool
 };
+export { validateCompletionCheck } from './agent/completionCheck.js';
 export { decide, DecisionError, validateDecisionConfig, validateDecisionQuestions } from './decisions.js';
 export { gitSnapshot } from './git-snapshot.js';

@@ -160,6 +160,10 @@ export interface ProbeAgentOptions {
   };
   /** Custom prompt to run after attempt_completion for validation/review (runs before mermaid/JSON validation) */
   completionPrompt?: string;
+  /** Optional check before completionPrompt. No check when completionPrompt is absent. */
+  completionCheck?: CompletionCheckOptions;
+  /** Best effort. A shadow event may arrive after answer() returns. */
+  onCompletionCheck?: (event: CompletionCheckEvent) => void;
   /** Enable task management system for tracking multi-step progress */
   enableTasks?: boolean;
   /** Timeout in ms for AI requests (default: 120000 or REQUEST_TIMEOUT env var). Used to abort hung requests. */
@@ -1363,3 +1367,32 @@ export declare function decide(
   signal?: AbortSignal,
   fallbackConfig?: false | { providers: [DecisionConfig] }
 ): Promise<DecisionResult>;
+
+export type CompletionCheckOptions =
+  | { mode: 'always'; decision?: DecisionConfig; questions?: Record<string, string> }
+  | {
+      mode: 'shadow' | 'conditional';
+      decision: DecisionConfig;
+      /** Stable criterion IDs mapped to positive questions. */
+      questions: Record<string, string>;
+      /** Explicit, sanitized user request. Missing or blank keeps normal review. */
+      request?: string;
+      /** Optional, separately sanitized evidence. Never includes tool history automatically. */
+      evidence?: string;
+    };
+
+export interface CompletionCheckEvent {
+  mode: CompletionCheckOptions['mode'];
+  outcome: 'pass' | 'fail' | 'uncertain' | 'error' | 'oversize' | 'sensitive' | 'always';
+  errorCode?: DecisionError['code'] | 'internal';
+  durationMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  review: 'skipped' | 'changed' | 'unchanged' | 'rejected' | 'error';
+  reviewDurationMs: number;
+  reviewInputTokens?: number;
+  reviewOutputTokens?: number;
+  criteria: Array<{ id: string; outcome: 'pass' | 'fail' | 'uncertain'; probability: number }>;
+}
+
+export declare function validateCompletionCheck(value: unknown): asserts value is CompletionCheckOptions;

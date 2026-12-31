@@ -1,0 +1,262 @@
+import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
+import { ProbeAgent, validateCompletionCheck } from '../../src/index.js';
+
+const decision = { provider: 'google', model: 'gemini-decision-2', api_key_env: 'TEST_DECISION_KEY' };
+const questions = { relevant: 'Does the answer address the request?', brief: 'Is it concise?' };
+const config = { mode: 'conditional', decision, questions, request: 'Check fixture.js' };
+const draft = 'Draft text';
+const reviewed = 'Verified text';
+const expanded = 'Expanded context which must not go to the decision provider';
+const pass = { type: 'choice', choice: 'pass', probabilities: { pass: 0.95, fail: 0.01, uncertain: 0.04 } };
+const fail = { type: 'choice', choice: 'fail', probabilities: { pass: 0.01, fail: 0.95, uncertain: 0.04 } };
+const verdict = (brief = pass) => Response.json({
+  answers: { relevant: pass, brief }, usage: { total_input_tokens: 55, total_output_tokens: 2 },
+});
+
+beforeEach(() => {
+  jest.replaceProperty(process, 'env', {
+    ...process.env, NODE_ENV: 'development', USE_MOCK_AI: 'false',
+    OPENAI_API_KEY: 'fixture', OPENAI_API_URL: 'http://127.0.0.1:1/v1', TEST_DECISION_KEY: 'test-only',
+  });
+  jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network call'));
+});
+afterEach(() => jest.restoreAllMocks());
+
+function agentFor(completionCheck, overrides = {}) {
+  const agent = new ProbeAgent({
+    provider: 'openai', model: 'fixture', allowedTools: ['symbols'], maxIterations: 6,
+    completionPrompt: 'Review evidence.', completionCheck, onCompletionCheck: jest.fn(), ...overrides,
+  });
+  jest.spyOn(agent, 'getSystemMessage').mockResolvedValue('Private system instructions');
+  agent.toolImplementations.symbols.execute = jest.fn(async () => 'Private tool output');
+  return agent;
+}
+
+// Real AI SDK 7 adapters with only the HTTP boundary replaced.
+function mockNetwork(decide, responses = [draft, reviewed]) {
+  const chats = [], checks = [];
+  fetch.mockImplementation(async (target, init) => {
+    const body = JSON.parse(init.body);
+    if (String(target).endsWith('/decisions')) {
+      checks.push(body);
+      return decide(init);
+    }
+    const content = responses[chats.length];
+    chats.push(body);
+    if (content === undefined) throw new Error('Unexpected chat call');
+    const delta = content === null
+      ? { role: 'assistant', tool_calls: [{ index: 0, id: 'fixture', type: 'function',
+          function: { name: 'symbols', arguments: '{"file":"fixture.js"}' } }] }
+      : { role: 'assistant', content };
+    const stream = [delta, {}].map((part, i) => 'data: ' + JSON.stringify({
+      id: 'test', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+      choices: [{ index: 0, delta: part, finish_reason: i ? (content === null ? 'tool_calls' : 'stop') : null }],
+      ...(i && { usage: { prompt_tokens: 19, completion_tokens: 4, total_tokens: 23 } }),
+    }) + '\n\n').join('') + 'data: [DONE]\n\n';
+    return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  return { chats, checks };
+}
+
+test('batch once after the last tool and skip only on a clear pass', async () => {
+  const { chats, checks } = mockNetwork(() => verdict(), [null, draft]);
+  const agent = agentFor({ ...config, evidence: 'One file checked' });
+  expect(await agent.answer(expanded)).toBe(draft);
+  expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+  expect(chats).toHaveLength(2);
+  expect(checks).toHaveLength(1);
+  expect(JSON.parse(checks[0].input[0].text)).toEqual({
+    request: config.request, draft, evidence: 'One file checked',
+  });
+  expect(Object.keys(checks[0].questions)).toEqual(Object.keys(questions));
+  for (const forbidden of [expanded, 'Private', 'Review evidence.', 'test-only']) {
+    expect(JSON.stringify(checks)).not.toContain(forbidden);
+  }
+  expect(agent.onCompletionCheck).toHaveBeenCalledTimes(1);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'conditional', outcome: 'pass', review: 'skipped', inputTokens: 55, outputTokens: 2,
+    reviewDurationMs: 0, durationMs: expect.any(Number),
+  }));
+});
+
+test.each([
+  ['fail', () => verdict(fail)],
+  ['uncertain', () => verdict({ ...pass, confidence: 0.5 })],
+  ['uncertain', () => verdict({ ...pass, probabilities: { pass: 0.89, fail: 0, uncertain: 0.11 } })],
+  ['uncertain', () => verdict({ ...pass, choice: 'uncertain', probabilities: { pass: 0, fail: 0, uncertain: 1 } })],
+  ['error', () => Response.json({ answers: {}, usage: {} })],
+  ['error', () => new Response('Private upstream error', { status: 429 })],
+])('conditional %s keeps one text-only review and no tool replay', async (outcome, response) => {
+  const { chats, checks } = mockNetwork(response, [null, draft, reviewed]);
+  const agent = agentFor(config);
+  expect(await agent.answer(expanded)).toBe(reviewed);
+  expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+  expect(checks).toHaveLength(1);
+  expect(chats).toHaveLength(3);
+  expect(chats[2].tool_choice).toBe('none');
+  expect(JSON.stringify(chats[2].messages)).toContain('Private tool output');
+  const prompt = chats[2].messages.at(-1).content;
+  expect(prompt).not.toContain(questions.relevant);
+  if (outcome !== 'error') expect(prompt).toContain(questions.brief);
+  const [event] = agent.onCompletionCheck.mock.calls[0];
+  expect(event).toMatchObject({ outcome, review: 'changed', reviewInputTokens: 19, reviewOutputTokens: 4 });
+  for (const value of [draft, reviewed, expanded, 'Private', questions.brief, config.request]) {
+    expect(JSON.stringify(event)).not.toContain(value);
+  }
+});
+
+test.each([
+  ['always', { mode: 'always' }],
+  ['uncertain', { ...config, request: undefined }],
+  ['error', { ...config, questions: {} }],
+  ['error', { ...config, questions: { 'bad id': 'Invalid' } }],
+  ['sensitive', { ...config, request: 'Authorization: Bearer secret-token' }],
+  ['sensitive', { ...config, evidence: 'Contains test-only' }],
+  ['oversize', { ...config, request: '🌍'.repeat(8192) }],
+  ['oversize', { ...config, evidence: 'x'.repeat(8193) }],
+])('preserves review without decision dispatch for %s', async (outcome, completionCheck) => {
+  const { chats, checks } = mockNetwork(() => verdict(), [draft, draft]);
+  const agent = agentFor(completionCheck);
+  expect(await agent.answer(expanded)).toBe(draft);
+  expect(checks).toHaveLength(0);
+  expect(chats).toHaveLength(2);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ outcome, review: 'unchanged' }));
+});
+
+test('shadow never delays or changes review and can report after the answer', async () => {
+  const pending = Promise.withResolvers();
+  const observed = Promise.withResolvers();
+  const { chats, checks } = mockNetwork(() => pending.promise);
+  const agent = agentFor({ ...config, mode: 'shadow' }, { onCompletionCheck: observed.resolve });
+  expect(await agent.answer(expanded)).toBe(reviewed);
+  expect(chats).toHaveLength(2);
+  expect(chats[1].messages.at(-1).content).not.toContain(questions.brief);
+  pending.resolve(verdict(fail));
+  expect(await observed.promise).toMatchObject({
+    mode: 'shadow', outcome: 'fail', review: 'changed', reviewDurationMs: expect.any(Number),
+    criteria: [{ id: 'relevant', outcome: 'pass' }, { id: 'brief', outcome: 'fail' }],
+  });
+  expect(checks).toHaveLength(1);
+});
+
+test('failed decision deadline keeps review and does not retry', async () => {
+  const { checks } = mockNetwork(({ signal }) => new Promise((_, reject) =>
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
+  const agent = agentFor({ ...config, decision: { ...decision, timeout_ms: 50 } });
+  expect(await agent.answer(expanded)).toBe(reviewed);
+  expect(checks).toHaveLength(1);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({
+    outcome: 'error', errorCode: 'timeout', review: 'changed',
+  }));
+});
+
+test.each([null, '<tool_call>do not execute</tool_call>'])('rejects tool attempts during review', async response => {
+  const { chats } = mockNetwork(() => verdict(fail), [null, draft, response]);
+  const agent = agentFor(config);
+  expect(await agent.answer(expanded)).toBe(draft);
+  expect(chats).toHaveLength(3);
+  expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ review: 'rejected' }));
+});
+
+test.each([true, false])('in-loop stopWhen, prepareStep and post-stream share one check, pass=%s', async clear => {
+  const { checks } = mockNetwork(() => verdict(clear ? pass : fail));
+  const agent = agentFor(config);
+  const stream = jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
+    const steps = [{ finishReason: 'stop', text: draft, toolCalls: [] }];
+    const stop = await opts.stopWhen({ steps });
+    expect(stop).toBe(clear);
+    if (!stop) {
+      const review = await opts.prepareStep({ steps, stepNumber: 1, messages: opts.messages });
+      expect(review.toolChoice).toBe('none');
+      expect(review.messages.at(-1).content).toContain(questions.brief);
+      steps.push({ finishReason: 'stop', text: reviewed, toolCalls: [] });
+    }
+    return consume({ steps, responseMessages: [] });
+  });
+  expect(await agent.answer(expanded)).toBe(clear ? draft : reviewed);
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(checks).toHaveLength(1);
+  expect(agent.onCompletionCheck).toHaveBeenCalledTimes(1);
+});
+
+test('validator, clone and disabled completion paths', async () => {
+  validateCompletionCheck(config);
+  expect(() => validateCompletionCheck({ ...config, decision: { ...decision, api_key: 'not permitted' } })).toThrow();
+  expect(() => validateCompletionCheck({ ...config, questions: { q: 'x'.repeat(1025) } })).toThrow();
+  const { checks } = mockNetwork(() => verdict(), [draft, draft]);
+  const agent = agentFor(config);
+  expect(agent.clone().completionCheck).toEqual(config);
+  await agent.answer(expanded, [], { _completionPromptProcessed: true });
+  await agentFor(config, { completionPrompt: null }).answer(expanded);
+  expect(checks).toHaveLength(0);
+  expect(agent.onCompletionCheck).not.toHaveBeenCalled();
+});
+
+test('completion telemetry contains stable IDs only, and a broken observer is harmless', async () => {
+  mockNetwork(() => verdict(fail));
+  const tracer = {
+    withSpan: async (_, run) => run(), recordEvent: jest.fn(), addEvent: jest.fn(),
+  };
+  const agent = agentFor(config, { tracer, onCompletionCheck: async () => { throw new Error('ignored'); } });
+  expect(await agent.answer(expanded)).toBe(reviewed);
+  const checks = tracer.recordEvent.mock.calls.filter(([name]) => name === 'completion.check');
+  expect(checks).toHaveLength(1);
+  expect(checks[0][1]).toMatchObject({
+    'completion.check.mode': 'conditional', 'completion.check.outcome': 'fail',
+    'completion.check.failed_ids': ['brief'], 'completion.check.review': 'changed',
+    'completion.check.review_input_tokens': 19, 'completion.check.output_tokens': 2,
+  });
+  for (const value of [draft, reviewed, expanded, 'Private', questions.brief, config.request]) {
+    expect(JSON.stringify(checks)).not.toContain(value);
+  }
+});
+
+test('no decision on a timeout summary constructed from raw tool output', async () => {
+  const agent = agentFor(config);
+  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
+    if (!consume) {
+      expect(opts.toolChoice).toBe('none');
+      return { text: reviewed };
+    }
+    agent._gracefulTimeoutState.triggered = true;
+    return consume({ steps: [
+      { text: '', finishReason: 'tool-calls', toolResults: [{ output: 'Private tool output' }] },
+      { text: '', finishReason: 'stop' },
+    ] });
+  });
+  expect(await agent.answer(expanded)).toBe(reviewed);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'uncertain' }));
+});
+
+test('in-loop review rejects native tool calls before history or a new tool-enabled turn', async () => {
+  const { checks } = mockNetwork(() => verdict(fail));
+  const agent = agentFor(config);
+  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
+    const steps = [{ finishReason: 'stop', text: draft, toolCalls: [] }];
+    expect(await opts.stopWhen({ steps })).toBe(false);
+    const messages = [...opts.messages, { role: 'assistant', content: draft }];
+    const review = await opts.prepareStep({ steps, stepNumber: 1, messages });
+    expect(review.toolChoice).toBe('none');
+    steps.push({ finishReason: 'tool-calls', toolCalls: [{ toolName: 'symbols' }], text: 'bad review' });
+    expect(await opts.stopWhen({ steps })).toBe(true);
+    return consume({ steps, responseMessages: [{ role: 'assistant', content: 'bad review' }] });
+  });
+  expect(await agent.answer(expanded)).toBe(draft);
+  expect(checks).toHaveLength(1);
+  expect(JSON.stringify(agent.history)).not.toContain('bad review');
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ review: 'rejected' }));
+});
+
+test('review exception keeps the candidate and reports no exception text', async () => {
+  mockNetwork(() => verdict(fail));
+  const agent = agentFor(config);
+  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_, consume) => {
+    if (!consume) throw new Error('Private review error');
+    return consume({ steps: [{ text: draft, finishReason: 'stop' }] });
+  });
+  expect(await agent.answer(expanded)).toBe(draft);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ review: 'error' }));
+  expect(JSON.stringify(agent.onCompletionCheck.mock.calls)).not.toContain('Private review error');
+});

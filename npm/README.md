@@ -116,6 +116,58 @@ Use `validateDecisionConfig(config)`
 and `validateDecisionQuestions(questions, config.provider)` to validate configuration
 without credentials or a network call.
 
+### Checking a draft before completion review
+
+`completionPrompt` runs a text-only review. With no `completionCheck` or
+`mode: 'always'` it continues to run without a decision. To measure how often
+review changes the draft, start with `shadow`. It runs one batch alongside the
+normal review and never changes the review prompt or waits for the verdict.
+
+```js
+import { ProbeAgent } from '@probelabs/probe';
+
+const request = 'Explain why this parser rejects empty input.';
+const agent = new ProbeAgent({
+  completionPrompt: 'Check the explanation against the evidence and correct any errors.',
+  completionCheck: {
+    mode: 'shadow',
+    decision: { provider: 'google', model: 'gemini-decision-2', timeout_ms: 3000 },
+    request,
+    questions: {
+      relevant: 'Does the draft explain why empty input is rejected?',
+      sources: 'Does the draft identify the source file and validation rule?',
+    },
+  },
+  onCompletionCheck(event) {
+    console.log(event.outcome, event.review, event.durationMs);
+  },
+});
+const answer = await agent.answer(request);
+```
+
+`conditional` skips review only if every criterion passes with probability
+at least 0.9 and, when supplied, confidence at least 0.9. Failed or uncertain
+criteria are included in the text-only review. Invalid responses, timeouts
+and other errors keep the normal review. No decision runs without
+`completionPrompt`. Existing validation and schema repair still run.
+
+Both decision modes send the draft, configured questions, explicit `request`
+and optional `evidence` string to the selected provider. Use a trusted
+provider and only supply material approved for it. Probe never automatically
+includes the argument to `answer()`, system instructions, history, images or
+raw tool results. Common credential patterns prevent dispatch, but detection
+cannot identify every secret. Missing or empty requests, multimodal turns,
+or oversized input retain review. Use a fresh configuration per request.
+Evidence is limited to 8 KiB and combined request, evidence and draft to
+32 KiB of UTF-8. Provide 1–32 positive criteria, up to 1024 bytes each, with
+stable IDs matching `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`. Validate configuration
+without network access using `validateCompletionCheck(config)`.
+
+The optional callback and `completion.check` trace event report verdict,
+review outcome, durations, available token counts and criterion identifiers
+without prompt or answer text. IDs should contain no sensitive information.
+Shadow observations are best effort and may arrive after `answer()` returns.
+
 ### Using as a Command-Line Tool
 
 When installed globally, the `probe` command will be available directly from the command line:
