@@ -27,6 +27,7 @@ const REQUEST_TIMEOUT_DEFAULT = 120000;
 const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
+import { createCompletionCheck } from './completionCheck.js';
 import { guardToolBatch, recoveryReason, recoveryOptions } from './responseRecovery.js';
 import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
 import { streamText, generateText, tool, isStepCount, jsonSchema, Output } from 'ai';
@@ -426,6 +427,8 @@ export class ProbeAgent {
    * @param {Array<Object>} [options.fallback.providers] - List of provider configurations for custom fallback
    * @param {boolean} [options.fallback.stopOnSuccess=true] - Stop on first success
    * @param {number} [options.fallback.maxTotalAttempts=10] - Maximum total attempts across all providers
+   * @param {Object} [options.completionCheck] - Optional decision before completion review
+   * @param {Function} [options.onCompletionCheck] - Receive content-free completion check metrics
    * @param {string} [options.completionPrompt] - Custom prompt to run after completion for validation/review (runs before mermaid/JSON validation)
    * @param {number} [options.maxOutputTokens] - Maximum tokens for tool output before truncation (default: 20000, can also be set via PROBE_MAX_OUTPUT_TOKENS env var)
    * @param {number} [options.requestTimeout] - Timeout in ms for AI requests (default: 120000 or REQUEST_TIMEOUT env var). `0` disables the per-request deadline; the Codex startup handshake remains bounded.
@@ -486,6 +489,8 @@ export class ProbeAgent {
 
     // Completion prompt for post-completion validation/review
     this.completionPrompt = options.completionPrompt || null;
+    this.completionCheck = options.completionCheck;
+    this.onCompletionCheck = options.onCompletionCheck;
 
     // Native thinking/reasoning effort for LLM providers
     // Accepted values: 'off' (default), 'low', 'medium', 'high', or a number (budget tokens)
@@ -4349,6 +4354,36 @@ Follow these instructions carefully:
       let completionPromptInjected = false;
       let preCompletionResult = null; // Stores the result before completionPrompt for fallback
 
+      const check = this.completionCheck && this.completionPrompt && !options._completionPromptProcessed
+        ? createCompletionCheck(this.completionCheck, this._abortController.signal, this.tracer, this.onCompletionCheck)
+        : null;
+      let reviewStatus;
+      let beforeInlineReview;
+      const usableReview = (text, step) => (step?.finishReason == null || step.finishReason === 'stop') &&
+        !step?.toolCalls?.length && text?.trim() && !isReviewToolCall(text) &&
+        (!recovery || recovery.validate(text));
+      // Timeout summaries can contain raw tool output. Never dispatch partial
+      // work, multimodal requests or pseudo-tool calls to a decision provider.
+      const checkDraft = (draft, step) => check?.check(draft,
+        gracefulTimeoutState.triggered || !!images?.length || isReviewToolCall(draft) ||
+        !!step?.toolCalls?.length || (step?.finishReason != null && step.finishReason !== 'stop'));
+      const startReview = resultToReview => {
+        completionPromptInjected = true;
+        preCompletionResult = resultToReview;
+        this.tracer?.recordEvent?.('completion_prompt.started', {
+          'completion_prompt.original_result_length': resultToReview.length
+        });
+        return `${this.completionPrompt}${check?.startReview() ?? ''}
+
+Here is the result to review:
+<result>
+${resultToReview}
+</result>
+
+IMPORTANT: First review ALL completed work in the conversation above before taking any action.
+Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
+      };
+
       // Graceful timeout state — shared between setTimeout (in streamTextWithRetryAndFallback)
       // and prepareStep/stopWhen callbacks (in streamText loop)
       const gracefulTimeoutState = {
@@ -4698,6 +4733,8 @@ or
             messages: messagesForAI,
             tools,
             stopWhen: ({ steps }) => {
+              // Never continue into a tool-enabled step after a text-only review.
+              if (completionPromptInjected && steps.at(-1)?.toolCalls?.length) return true;
               // Graceful timeout wind-down: override normal limits, stop only when bonus steps exhausted
               if (gracefulTimeoutState.triggered) {
                 if (gracefulTimeoutState.bonusStepsUsed >= gracefulTimeoutState.bonusStepsMax) {
@@ -4727,7 +4764,9 @@ or
                 if (this.completionPrompt && !options._completionPromptProcessed && !completionPromptInjected) {
                   // Save the pre-completion result for fallback
                   preCompletionResult = lastStep.text || null;
-                  return false; // Force continuation — prepareStep will inject the prompt
+                  // The SDK awaits stop conditions, but prepareStep cannot cancel
+                  // a generation once it has started. Only a clear pass stops here.
+                  return checkDraft(lastStep.text || '') ?? false;
                 }
               }
 
@@ -4917,32 +4956,11 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
 
                 // Completion prompt: inject review message on first stop
                 if (this.completionPrompt && !options._completionPromptProcessed && !completionPromptInjected) {
-                  completionPromptInjected = true;
-                  const resultToReview = lastStep.text || preCompletionResult || '';
-
-                  if (this.debug) {
-                    console.log('[DEBUG] Injecting completion prompt into main loop via prepareStep...');
-                  }
-
-                  if (this.tracer) {
-                    this.tracer.recordEvent('completion_prompt.started', {
-                      'completion_prompt.original_result_length': resultToReview.length
-                    });
-                  }
-
-                  const completionPromptMessage = `${this.completionPrompt}
-
-Here is the result to review:
-<result>
-${resultToReview}
-</result>
-
-IMPORTANT: First review ALL completed work in the conversation above before taking any action.
-Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
-
+                  const draft = lastStep.text || preCompletionResult || '';
+                  beforeInlineReview = messages;
                   return {
-                    messages: appendUser(completionPromptMessage),
-                    toolChoice: 'none' // Force text-only review — no tool calls
+                    messages: appendUser(startReview(draft)),
+                    toolChoice: 'none'
                   };
                 }
               }
@@ -4959,6 +4977,7 @@ Double-check your response based on the criteria above. If everything looks good
             temperature: this.temperature,
             onStepEnd: (stepResult) => {
               const { toolResults, toolCalls, text, reasoningText, finishReason, usage, providerMetadata } = stepResult;
+              if (completionPromptInjected) check?.recordUsage(usage);
               currentIteration++;
               toolContext.currentIteration = currentIteration;
 
@@ -5031,8 +5050,8 @@ Double-check your response based on the criteria above. If everything looks good
                 this.tokenCounter.recordUsage(usage, providerMetadata);
               }
 
-              // Stream text to callback if present
-              if (options.onStream && text) {
+              // Review text is released only after the stream closes cleanly.
+              if (!beforeInlineReview && options.onStream && text) {
                 options.onStream(text);
               }
 
@@ -5090,8 +5109,10 @@ Double-check your response based on the criteria above. If everything looks good
             streamOptions.providerOptions = providerOpts;
           }
 
+          if (recovery || this.completionPrompt) {
+            streamOptions.canReplay = () => !beforeInlineReview && canRecover();
+          }
           if (recovery) {
-            streamOptions.canReplay = canRecover;
             streamOptions.model = guardToolBatch(streamOptions.model);
             streamOptions.onToolExecutionStart = () => { toolStarts++; };
             // A valid sibling can still be waiting for validation when a batch fails.
@@ -5184,6 +5205,10 @@ Double-check your response based on the criteria above. If everything looks good
             } catch (error) {
               failure = error;
             }
+            if (beforeInlineReview) {
+              if (failure) throw failure;
+              return result;
+            }
             const reason = recoveryReason(failure, result, recovery);
             if (!reason) return result;
             const incomplete = () => new Error('Incomplete response: unable to recover a verified final answer.');
@@ -5251,7 +5276,7 @@ Double-check your response based on the criteria above. If everything looks good
           }
 
           const policy = options.lengthRecovery;
-          if (policy && aiResult.lastStep?.finishReason === 'length') {
+          if (!beforeInlineReview && policy && aiResult.lastStep?.finishReason === 'length') {
             const incomplete = () => new Error('Incomplete response: output limit reached and no complete validated answer was available.');
             if (recoveredLength || options._schemaFormatted || !stepInput?.length ||
                 this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
@@ -5369,7 +5394,13 @@ Double-check your response based on the criteria above. If everything looks good
           // SDK 7 response.messages contains only the last step. Preserve earlier tool
           // evidence for the reviewer and future turns. Older engines use response.
           const resultMessages = await aiResult.result.responseMessages ?? await (await aiResult.result.response)?.messages;
-          if (resultMessages) {
+          if (beforeInlineReview && !usableReview(finalResult, aiResult.lastStep)) {
+            // As in the follow-up path, discard the review turn in full, including
+            // malformed calls, so future turns never inherit a pending action.
+            currentMessages = [prefix, ...beforeInlineReview];
+            finalResult = preCompletionResult;
+            reviewStatus = 'rejected';
+          } else if (resultMessages) {
             // Append the AI-generated messages to our message list
             for (const msg of resultMessages) {
               currentMessages.push(msg);
@@ -5381,33 +5412,14 @@ Double-check your response based on the criteria above. If everything looks good
           // If the model answered without tool calls (or its final step had none),
           // stopWhen never gets a chance to force continuation. In that case, run
           // a second streamText pass with the completion prompt injected.
-          if (!recoveredResponse && this.completionPrompt && !options._completionPromptProcessed && !completionPromptInjected && !abortSummaryTaken && finalResult) {
-            completionPromptInjected = true;
-            preCompletionResult = finalResult;
-
-            if (this.debug) {
-              console.log('[DEBUG] Injecting completion prompt as post-streamText follow-up pass...');
-            }
-
-            if (this.tracer) {
-              this.tracer.recordEvent('completion_prompt.started', {
-                'completion_prompt.original_result_length': finalResult.length
-              });
-            }
-
-            const completionPromptMessage = `${this.completionPrompt}
-
-Here is the result to review:
-<result>
-${finalResult}
-</result>
-
-IMPORTANT: First review ALL completed work in the conversation above before taking any action.
-Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
-
+          const needsReview = !recoveredResponse && this.completionPrompt && !options._completionPromptProcessed &&
+            !completionPromptInjected && !abortSummaryTaken && finalResult;
+          if (needsReview && (!check || !(await checkDraft(finalResult, aiResult.lastStep)))) {
+            const completionPromptMessage = startReview(finalResult);
             const beforeReview = currentMessages.length;
             currentMessages.push({ role: 'user', content: completionPromptMessage });
 
+            let reviewStreamError = false;
             const completionStreamOptions = {
               model: this.provider ? this.provider(this.model) : this.model,
               instructions: systemMessage,
@@ -5416,12 +5428,12 @@ Double-check your response based on the criteria above. If everything looks good
               toolChoice: 'none', // Force text-only response — no tool calls during review
               maxOutputTokens: maxResponseTokens,
               temperature: this.temperature,
-              onStepEnd: ({ toolResults, text, finishReason, usage, providerMetadata }) => {
+              // SDK 7 can resolve finalStep with partial text after an in-band error.
+              onError: () => { reviewStreamError = true; },
+              onStepEnd: ({ toolResults, finishReason, usage, providerMetadata }) => {
+                check?.recordUsage(usage);
                 if (usage) {
                   this.tokenCounter.recordUsage(usage, providerMetadata);
-                }
-                if (options.onStream && text) {
-                  options.onStream(text);
                 }
                 if (this.debug) {
                   console.log(`[DEBUG] Completion prompt step finished (reason: ${finishReason}, tools: ${toolResults?.length || 0})`);
@@ -5437,20 +5449,26 @@ Double-check your response based on the criteria above. If everything looks good
             try {
               this._observe('onPass', { purpose: 'completion' });
               const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
-              const cpFinalText = (await cpResult.finalStep)?.text ?? await cpResult.text;
+              const cpStep = await cpResult.finalStep;
+              const cpFinalText = cpStep?.text ?? await cpResult.text;
+              if (reviewStreamError) throw new Error('Completion review stream failed');
 
               // Only commit an accepted review to the conversation.
-              if (cpFinalText?.trim() && !isReviewToolCall(cpFinalText) && (!recovery || recovery.validate(cpFinalText))) {
+              if (usableReview(cpFinalText, cpStep)) {
                 const cpMessages = await cpResult.responseMessages ?? await (await cpResult.response)?.messages;
+                options.onStream?.(cpFinalText);
                 if (cpMessages) currentMessages.push(...cpMessages);
                 finalResult = cpFinalText;
               } else {
                 currentMessages.length = beforeReview;
+                reviewStatus = 'rejected';
                 this.tracer?.recordEvent?.('completion_prompt.rejected', {
-                  'completion_prompt.reason': cpFinalText?.trim() ? 'tool_call' : 'empty'
+                  'completion_prompt.reason': cpStep?.finishReason && cpStep.finishReason !== 'stop'
+                    ? 'incomplete' : cpFinalText?.trim() ? 'tool_call' : 'empty'
                 });
               }
             } catch (cpError) {
+              reviewStatus = 'error';
               currentMessages.length = beforeReview;
               if (this.debug) {
                 console.log(`[DEBUG] Completion prompt follow-up failed: ${cpError.message}, keeping original result`);
@@ -5464,10 +5482,21 @@ Double-check your response based on the criteria above. If everything looks good
               throw new Error('Incomplete response: no usable answer after review');
             }
             finalResult = preCompletionResult;
+            reviewStatus = 'rejected';
           }
+          if (beforeInlineReview && !reviewStatus) options.onStream?.(finalResult);
+          check?.finish(finalResult, reviewStatus);
           break; // Success
 
         } catch (error) {
+          if (beforeInlineReview && preCompletionResult && !isReviewToolCall(preCompletionResult) &&
+              !this._abortController.signal.aborted && error?.name !== 'AbortError') {
+            // A failed inline review must never replay the original tool loop.
+            currentMessages = [prefix, ...beforeInlineReview];
+            finalResult = preCompletionResult;
+            check?.finish(finalResult, 'error');
+            break;
+          }
           // No compaction restart, partial timeout summary, or schema repair after a cutoff.
           if (recoveredLength || recoveredResponse || !canRecover()) throw error;
           // Negotiated timeout observer aborted in-flight tools to trigger wind-down.
@@ -6201,6 +6230,8 @@ Double-check your response based on the criteria above. If everything looks good
       disableMermaidValidation: this.disableMermaidValidation,
       disableJsonValidation: this.disableJsonValidation,
       completionPrompt: this.completionPrompt,
+      // completionCheck and its observer belong to a single request. A clone
+      // must opt in with its own request and callback through overrides.
       skillBundle: this.skillBundle,
       enableSkills: this.enableSkills,
       skillDirs: this.skillDirs ? [...this.skillDirs] : null,
