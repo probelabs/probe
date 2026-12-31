@@ -4359,8 +4359,9 @@ Follow these instructions carefully:
         : null;
       let reviewStatus;
       let beforeInlineReview;
-      const usableReview = (text, step) => !step?.toolCalls?.length && text?.trim() &&
-        !isReviewToolCall(text) && (!recovery || recovery.validate(text));
+      const usableReview = (text, step) => (step?.finishReason == null || step.finishReason === 'stop') &&
+        !step?.toolCalls?.length && text?.trim() && !isReviewToolCall(text) &&
+        (!recovery || recovery.validate(text));
       // Timeout summaries can contain raw tool output. Never dispatch partial
       // work, multimodal requests or pseudo-tool calls to a decision provider.
       const checkDraft = (draft, step) => check?.check(draft,
@@ -5049,8 +5050,8 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 this.tokenCounter.recordUsage(usage, providerMetadata);
               }
 
-              // Stream text to callback if present
-              if (options.onStream && text) {
+              // Review text is released only after the stream closes cleanly.
+              if (!beforeInlineReview && options.onStream && text) {
                 options.onStream(text);
               }
 
@@ -5108,8 +5109,10 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             streamOptions.providerOptions = providerOpts;
           }
 
+          if (recovery || this.completionPrompt) {
+            streamOptions.canReplay = () => !beforeInlineReview && canRecover();
+          }
           if (recovery) {
-            streamOptions.canReplay = canRecover;
             streamOptions.model = guardToolBatch(streamOptions.model);
             streamOptions.onToolExecutionStart = () => { toolStarts++; };
             // A valid sibling can still be waiting for validation when a batch fails.
@@ -5202,6 +5205,10 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             } catch (error) {
               failure = error;
             }
+            if (beforeInlineReview) {
+              if (failure) throw failure;
+              return result;
+            }
             const reason = recoveryReason(failure, result, recovery);
             if (!reason) return result;
             const incomplete = () => new Error('Incomplete response: unable to recover a verified final answer.');
@@ -5269,7 +5276,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           }
 
           const policy = options.lengthRecovery;
-          if (policy && aiResult.lastStep?.finishReason === 'length') {
+          if (!beforeInlineReview && policy && aiResult.lastStep?.finishReason === 'length') {
             const incomplete = () => new Error('Incomplete response: output limit reached and no complete validated answer was available.');
             if (recoveredLength || options._schemaFormatted || !stepInput?.length ||
                 this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
@@ -5412,6 +5419,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             const beforeReview = currentMessages.length;
             currentMessages.push({ role: 'user', content: completionPromptMessage });
 
+            let reviewStreamError = false;
             const completionStreamOptions = {
               model: this.provider ? this.provider(this.model) : this.model,
               instructions: systemMessage,
@@ -5420,13 +5428,12 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               toolChoice: 'none', // Force text-only response — no tool calls during review
               maxOutputTokens: maxResponseTokens,
               temperature: this.temperature,
-              onStepEnd: ({ toolResults, text, finishReason, usage, providerMetadata }) => {
+              // SDK 7 can resolve finalStep with partial text after an in-band error.
+              onError: () => { reviewStreamError = true; },
+              onStepEnd: ({ toolResults, finishReason, usage, providerMetadata }) => {
                 check?.recordUsage(usage);
                 if (usage) {
                   this.tokenCounter.recordUsage(usage, providerMetadata);
-                }
-                if (options.onStream && text) {
-                  options.onStream(text);
                 }
                 if (this.debug) {
                   console.log(`[DEBUG] Completion prompt step finished (reason: ${finishReason}, tools: ${toolResults?.length || 0})`);
@@ -5444,17 +5451,20 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
               const cpStep = await cpResult.finalStep;
               const cpFinalText = cpStep?.text ?? await cpResult.text;
+              if (reviewStreamError) throw new Error('Completion review stream failed');
 
               // Only commit an accepted review to the conversation.
               if (usableReview(cpFinalText, cpStep)) {
                 const cpMessages = await cpResult.responseMessages ?? await (await cpResult.response)?.messages;
+                options.onStream?.(cpFinalText);
                 if (cpMessages) currentMessages.push(...cpMessages);
                 finalResult = cpFinalText;
               } else {
                 currentMessages.length = beforeReview;
                 reviewStatus = 'rejected';
                 this.tracer?.recordEvent?.('completion_prompt.rejected', {
-                  'completion_prompt.reason': cpFinalText?.trim() ? 'tool_call' : 'empty'
+                  'completion_prompt.reason': cpStep?.finishReason && cpStep.finishReason !== 'stop'
+                    ? 'incomplete' : cpFinalText?.trim() ? 'tool_call' : 'empty'
                 });
               }
             } catch (cpError) {
@@ -5474,10 +5484,19 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             finalResult = preCompletionResult;
             reviewStatus = 'rejected';
           }
+          if (beforeInlineReview && !reviewStatus) options.onStream?.(finalResult);
           check?.finish(finalResult, reviewStatus);
           break; // Success
 
         } catch (error) {
+          if (beforeInlineReview && preCompletionResult && !isReviewToolCall(preCompletionResult) &&
+              !this._abortController.signal.aborted && error?.name !== 'AbortError') {
+            // A failed inline review must never replay the original tool loop.
+            currentMessages = [prefix, ...beforeInlineReview];
+            finalResult = preCompletionResult;
+            check?.finish(finalResult, 'error');
+            break;
+          }
           // No compaction restart, partial timeout summary, or schema repair after a cutoff.
           if (recoveredLength || recoveredResponse || !canRecover()) throw error;
           // Negotiated timeout observer aborted in-flight tools to trigger wind-down.

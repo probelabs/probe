@@ -168,7 +168,10 @@ without network access using `validateCompletionCheck(config)`.
 
 The optional callback and `completion.check` trace event report verdict,
 review outcome, durations, available token counts and criterion identifiers
-without prompt or answer text. IDs should contain no sensitive information.
+without prompt or answer text. Changes compare the raw draft and accepted
+review before formatting or schema repair, so whitespace changes count.
+Incomplete or failed reviews keep the original draft and do not publish
+partial review text to `onStream`. IDs should contain no sensitive information.
 Shadow observations are best effort and may arrive after `answer()` returns.
 
 ### Using as a Command-Line Tool

@@ -44,6 +44,7 @@ function mockNetwork(decide, responses = [draft, reviewed]) {
     const content = responses[chats.length];
     chats.push(body);
     if (content === undefined) throw new Error('Unexpected chat call');
+    if (content instanceof Response) return content;
     const delta = content === null
       ? { role: 'assistant', tool_calls: [{ index: 0, id: 'fixture', type: 'function',
           function: { name: 'symbols', arguments: '{"file":"fixture.js"}' } }] }
@@ -156,7 +157,11 @@ test.each([null, '<tool_call>do not execute</tool_call>'])('rejects tool attempt
   expect(await agent.answer(expanded)).toBe(draft);
   expect(chats).toHaveLength(3);
   expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
-  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ review: 'rejected' }));
+  // SDK 7 reports the prohibited native call as a stream error. Text that
+  // imitates a call is rejected by Probe after the stream finishes.
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({
+    review: response === null ? 'error' : 'rejected',
+  }));
 });
 
 test.each([true, false])('in-loop stopWhen, prepareStep and post-stream share one check, pass=%s', async clear => {
@@ -277,4 +282,54 @@ test('clones inherit review only and opt in with an independent request and obse
   expect(JSON.parse(checks[0].input[0].text)).toEqual({ request: 'New request', draft });
   expect(onCompletionCheck).toHaveBeenCalledTimes(1);
   expect(parent.onCompletionCheck).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['length', 'rejected'],
+  ['content_filter', 'rejected'],
+  ['in-band error', 'error'],
+  ['stop', 'changed'],
+])('streaming review finishes with %s, publishes only accepted text', async (finish, status) => {
+  const chunk = (delta, finish_reason) => ({
+    id: 'test', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+    choices: [{ index: 0, delta, finish_reason }],
+  });
+  const frames = [chunk({ role: 'assistant', content: reviewed }, null),
+    finish === 'in-band error' ? { error: { message: 'Private error', type: 'api_error' } } : chunk({}, finish)];
+  const stream = frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
+  const { chats } = mockNetwork(() => verdict(fail), [draft,
+    new Response(stream, { headers: { 'content-type': 'text/event-stream' } })]);
+  const agent = agentFor(config);
+  const onStream = jest.fn();
+  const accepted = status === 'changed';
+  expect(await agent.answer(expanded, [], { onStream })).toBe(accepted ? reviewed : draft);
+  expect(chats).toHaveLength(2);
+  expect(onStream.mock.calls.flat()).toEqual(accepted ? [draft, reviewed] : [draft]);
+  expect(JSON.stringify(agent.history).includes(reviewed)).toBe(accepted);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ review: status }));
+});
+
+test.each(['length', 'error'])('inline review ending in %s keeps the draft without replay', async reason => {
+  mockNetwork(() => verdict(fail));
+  const agent = agentFor(config);
+  const onStream = jest.fn();
+  const stream = jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
+    const steps = [{ finishReason: 'stop', text: draft, toolCalls: [] }];
+    opts.onStepEnd(steps[0]);
+    expect(await opts.stopWhen({ steps })).toBe(false);
+    const messages = [...opts.messages, { role: 'assistant', content: draft }];
+    await opts.prepareStep({ steps, stepNumber: 1, messages });
+    expect(opts.canReplay()).toBe(false);
+    const partial = { finishReason: reason, text: reviewed, toolCalls: [] };
+    opts.onStepEnd(partial);
+    if (reason === 'error') throw new Error('Review failed');
+    return consume({ steps: [...steps, partial], responseMessages: [{ role: 'assistant', content: reviewed }] });
+  });
+  expect(await agent.answer(expanded, [], { onStream })).toBe(draft);
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(onStream.mock.calls.flat()).toEqual([draft]);
+  expect(JSON.stringify(agent.history)).not.toContain(reviewed);
+  expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({
+    review: reason === 'error' ? 'error' : 'rejected',
+  }));
 });
