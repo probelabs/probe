@@ -690,7 +690,7 @@ export class MCPClientManager {
               if (block.type === 'text') {
                 parts.push({ type: 'text', text: block.text });
               } else if (block.type === 'image') {
-                parts.push({ type: 'image-data', data: block.data, mediaType: block.mimeType });
+                parts.push({ type: 'file', mediaType: block.mimeType ?? 'image', data: { type: 'data', data: block.data } });
               }
             }
             return { type: 'content', value: parts };

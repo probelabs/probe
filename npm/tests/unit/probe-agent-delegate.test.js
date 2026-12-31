@@ -431,14 +431,14 @@ describe('Delegate tracer handling', () => {
     await expect(delegate({
       task: 'Test task',
       tracer: null
-    })).rejects.not.toThrow('createDelegationSpan is not a function');
+    })).resolves.toBe('Mock streaming response');
   });
 
   test('should not throw when tracer is undefined', async () => {
     await expect(delegate({
       task: 'Test task',
       tracer: undefined
-    })).rejects.not.toThrow('createDelegationSpan is not a function');
+    })).resolves.toBe('Mock streaming response');
   });
 });
 

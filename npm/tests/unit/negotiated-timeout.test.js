@@ -22,6 +22,17 @@ function createAgent(opts = {}) {
   });
 }
 
+// The SDK starts executing tools while the consumer is waiting for steps.
+function streamWithEvents(duringRequest) {
+  return (opts, consume) => consume({
+    steps: Promise.resolve().then(() => {
+      duringRequest();
+      return [{ text: 'response' }];
+    }),
+    responseMessages: Promise.resolve([]),
+  });
+}
+
 /**
  * Extracts prepareStep/stopWhen callbacks and internal state from a real
  * ProbeAgent by intercepting streamTextWithRetryAndFallback.
@@ -34,15 +45,9 @@ async function extractCallbacks(agentOpts = {}) {
   agent.provider = null;
 
   let capturedOptions = null;
-  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
+  jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
     capturedOptions = opts;
-    return {
-      text: Promise.resolve('test response'),
-      usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-      response: { messages: Promise.resolve([]) },
-      experimental_providerMetadata: undefined,
-      steps: Promise.resolve([]),
-    };
+    return consume({ steps: Promise.resolve([{ text: 'test response' }]), responseMessages: Promise.resolve([]) });
   });
 
   await agent.answer('test question');
@@ -179,7 +184,7 @@ describe('In-flight tool tracking', () => {
     agent.provider = null;
 
     let activeToolsDuringRequest = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(streamWithEvents(() => {
       // Emit events while the request is in-flight
       agent.events.emit('toolCall', {
         toolCallId: 'tc-1', name: 'delegate',
@@ -193,15 +198,7 @@ describe('In-flight tool tracking', () => {
         toolCallId: 'tc-1', name: 'delegate',
         args: { task: 'analyze auth' }, status: 'completed',
       });
-
-      return {
-        text: Promise.resolve('response'),
-        usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
-        experimental_providerMetadata: undefined,
-        steps: Promise.resolve([]),
-      };
-    });
+    }));
 
     await agent.answer('test question');
 
@@ -221,7 +218,7 @@ describe('In-flight tool tracking', () => {
 
     let sizeAfterStart = 0;
     let sizeAfterError = 0;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async () => {
+    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(streamWithEvents(() => {
       agent.events.emit('toolCall', {
         toolCallId: 'tc-2', name: 'search',
         args: { query: 'test' }, status: 'started',
@@ -233,15 +230,7 @@ describe('In-flight tool tracking', () => {
         args: { query: 'test' }, status: 'error',
       });
       sizeAfterError = agent._activeTools.size;
-
-      return {
-        text: Promise.resolve('response'),
-        usage: Promise.resolve({ promptTokens: 10, completionTokens: 5 }),
-        response: { messages: Promise.resolve([]) },
-        experimental_providerMetadata: undefined,
-        steps: Promise.resolve([]),
-      };
-    });
+    }));
 
     await agent.answer('test question');
 
@@ -382,7 +371,8 @@ describe('Observer LLM decision handling', () => {
     agent._abortController = { abort: jest.fn(), signal: { aborted: false } };
 
     // The observer catches errors and falls back to graceful stop
-    // Simulate by calling runObserver with no provider set (will fail)
+    // Keep this failure local even if the host has a configured default gateway.
+    agent.provider = () => { throw new Error('observer unavailable'); };
     await negotiatedTimeoutState.runObserver();
 
     // With no real model, generateText will throw — observer falls back to graceful stop
@@ -421,7 +411,7 @@ describe('prepareStep extension message delivery', () => {
     negotiatedTimeoutState.extensionMessage = '⏰ Granted 5 more minutes.';
 
     const result = prepareStep({ steps: [], stepNumber: 0 });
-    expect(result.userMessage).toContain('Granted 5 more minutes');
+    expect(result.messages?.at(-1)?.content).toContain('Granted 5 more minutes');
     // toolChoice should NOT be 'none' — tools remain available
     expect(result.toolChoice).toBeUndefined();
 
@@ -445,7 +435,7 @@ describe('prepareStep extension message delivery', () => {
     const result = prepareStep({ steps: [], stepNumber: 0 });
     // Should enter graceful wind-down, not deliver extension message
     expect(result.toolChoice).toBe('none');
-    expect(result.userMessage).toContain('PROGRESS REPORT');
+    expect(result.messages?.at(-1)?.content).toContain('PROGRESS REPORT');
   });
 });
 
@@ -473,8 +463,8 @@ describe('Full negotiated timeout lifecycle', () => {
 
     // Main loop unblocks and prepareStep delivers the message
     const step1 = prepareStep({ steps: [], stepNumber: 0 });
-    expect(step1.userMessage).toContain('granted 5 more minute(s)');
-    expect(step1.userMessage).toContain('Extensions remaining: 1');
+    expect(step1.messages?.at(-1)?.content).toContain('granted 5 more minute(s)');
+    expect(step1.messages?.at(-1)?.content).toContain('Extensions remaining: 1');
     expect(negotiatedTimeoutState.extensionMessage).toBeNull(); // cleared
 
     // Phase 3: Second timeout → observer declines → graceful wind-down
@@ -483,7 +473,7 @@ describe('Full negotiated timeout lifecycle', () => {
     // prepareStep should now show graceful wind-down
     const step2 = prepareStep({ steps: [], stepNumber: 1 });
     expect(step2.toolChoice).toBe('none');
-    expect(step2.userMessage).toContain('PROGRESS REPORT');
+    expect(step2.messages?.at(-1)?.content).toContain('PROGRESS REPORT');
 
     // stopWhen should stop after bonus steps exhausted
     gracefulTimeoutState.bonusStepsUsed = 2;

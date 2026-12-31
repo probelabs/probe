@@ -88,7 +88,7 @@ describe('ProbeAgent finalText uses last step text (no planning preamble)', () =
     jest.restoreAllMocks();
   });
 
-  test('multi-step with empty last step text falls back to result.text', async () => {
+  test('empty final step must not expose a prior planning message', async () => {
     const agent = createMockedAgent();
     const steps = [
       { text: 'Searching...', toolCalls: [{ toolName: 'search' }], finishReason: 'tool-calls' },
@@ -98,8 +98,8 @@ describe('ProbeAgent finalText uses last step text (no planning preamble)', () =
     mockStreamText(agent, createMockStreamResult('Searching...', steps));
 
     const result = await agent.answer('Find something');
-    // Falls back to full result.text when last step is empty
-    expect(result).toBe('Searching...');
+    // SDK aggregated text can still contain an earlier plan after an empty final step.
+    expect(result).toBe('');
     jest.restoreAllMocks();
   });
 

@@ -23,6 +23,8 @@ await fs.mkdir(join(cjsDir, 'agent'), { recursive: true });
 
 console.log('Building CommonJS modules...');
 
+// AI SDK 7 is ESM-only. Bundle it and its providers into both CommonJS entry
+// points so consumers never need to require an ESM dependency.
 // Build main index file
 await esbuild.build({
   entryPoints: [join(npmDir, 'src/index.js')],
@@ -31,12 +33,8 @@ await esbuild.build({
   format: 'cjs',
   outfile: join(cjsDir, 'index.cjs'),
   external: [
-    '@ai-sdk/anthropic',
-    '@ai-sdk/openai', 
-    '@ai-sdk/google',
     '@modelcontextprotocol/sdk',
     '@opentelemetry/*',
-    'ai',
     'axios',
     'fs-extra',
     'tar',
@@ -62,12 +60,8 @@ await esbuild.build({
   format: 'cjs',
   outfile: join(cjsDir, 'agent/ProbeAgent.cjs'),
   external: [
-    '@ai-sdk/anthropic',
-    '@ai-sdk/openai',
-    '@ai-sdk/google',
     '@modelcontextprotocol/sdk',
     '@opentelemetry/*',
-    'ai',
     'axios',
     'fs-extra',
     'tar',

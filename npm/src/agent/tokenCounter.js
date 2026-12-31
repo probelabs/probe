@@ -45,6 +45,7 @@ export class TokenCounter {
       this.currentCachedPromptTokens = 0;
       this.history = [];
     }
+    this.currentRead = this.currentWrite = this.totalRead = this.totalWrite = 0;
     this.debug = process.env.DEBUG === '1';
   }
 
@@ -123,7 +124,7 @@ export class TokenCounter {
   /**
    * Record token usage from the AI SDK's result for a single LLM call.
    * This resets 'current' counters and updates totals.
-   * @param {Object} usage - The usage object { promptTokens, completionTokens, totalTokens }
+   * @param {Object} usage - SDK inputTokens/outputTokens with optional cache details, or legacy promptTokens/completionTokens
    * @param {Object} providerMetadata - Metadata possibly containing cache info
    */
   recordUsage(usage, providerMetadata) {
@@ -140,8 +141,8 @@ export class TokenCounter {
     this.currentCachedPromptTokens = 0;
 
     // --- Process usage data ---
-    const promptTokens = Number(usage.promptTokens) || 0;
-    const completionTokens = Number(usage.completionTokens) || 0;
+    const promptTokens = Number(usage.inputTokens ?? usage.promptTokens) || 0;
+    const completionTokens = Number(usage.outputTokens ?? usage.completionTokens) || 0;
 
     // Update CURRENT tokens for this call
     this.currentRequestTokens = promptTokens;
@@ -153,8 +154,8 @@ export class TokenCounter {
 
     // --- Process Provider Metadata for Cache Info ---
     if (providerMetadata?.anthropic) {
-      const cacheCreation = Number(providerMetadata.anthropic.cacheCreationInputTokens) || 0;
-      const cacheRead = Number(providerMetadata.anthropic.cacheReadInputTokens) || 0;
+      const cacheCreation = Number(usage.inputTokenDetails?.cacheWriteTokens ?? providerMetadata.anthropic.cacheCreationInputTokens) || 0;
+      const cacheRead = Number(usage.inputTokenDetails?.cacheReadTokens ?? providerMetadata.anthropic.cacheReadInputTokens) || 0;
 
       this.currentCacheCreationTokens = cacheCreation;
       this.currentCacheReadTokens = cacheRead;
@@ -168,7 +169,7 @@ export class TokenCounter {
     }
 
     if (providerMetadata?.openai) {
-      const cachedPrompt = Number(providerMetadata.openai.cachedPromptTokens) || 0;
+      const cachedPrompt = Number(usage.inputTokenDetails?.cacheReadTokens ?? providerMetadata.openai.cachedPromptTokens) || 0;
 
       this.currentCachedPromptTokens = cachedPrompt;
       this.cachedPromptTokens += cachedPrompt;
@@ -177,6 +178,13 @@ export class TokenCounter {
         console.log(`[DEBUG] OpenAI cached prompt tokens (current): ${cachedPrompt}`);
       }
     }
+
+    // SDK 7 provides these counts for every provider. Legacy provider fields
+    // remain available for consumers that need the original breakdown.
+    this.currentRead = usage.inputTokenDetails?.cacheReadTokens ?? (this.currentCacheReadTokens + this.currentCachedPromptTokens);
+    this.currentWrite = usage.inputTokenDetails?.cacheWriteTokens ?? this.currentCacheCreationTokens;
+    this.totalRead += this.currentRead;
+    this.totalWrite += this.currentWrite;
 
     if (this.debug) {
       console.log(
@@ -287,6 +295,8 @@ export class TokenCounter {
     this.cachedPromptTokens = 0;
     this.currentCachedPromptTokens = 0;
 
+    this.currentRead = this.currentWrite = this.totalRead = this.totalWrite = 0;
+
     // Clear history and context
     this.history = [];
     this.contextSize = 0; // Reset calculated context size
@@ -307,6 +317,8 @@ export class TokenCounter {
     this.currentCacheReadTokens = 0;
     this.currentCachedPromptTokens = 0;
 
+    this.currentRead = this.currentWrite = 0;
+
     // Calculate context size based on current history *before* new messages are added
     this.calculateContextSize(); // Updates this.contextSize
 
@@ -326,10 +338,10 @@ export class TokenCounter {
     const currentContextSize = this.calculateContextSize(); // Recalculates and updates this.contextSize
 
     // Consolidate cache info for simpler reporting
-    const currentCacheRead = this.currentCacheReadTokens + this.currentCachedPromptTokens;
-    const currentCacheWrite = this.currentCacheCreationTokens;
-    const totalCacheRead = this.cacheReadTokens + this.cachedPromptTokens;
-    const totalCacheWrite = this.cacheCreationTokens;
+    const currentCacheRead = this.currentRead;
+    const currentCacheWrite = this.currentWrite;
+    const totalCacheRead = this.totalRead;
+    const totalCacheWrite = this.totalWrite;
 
     const usageData = {
       contextWindow: currentContextSize, // Use the freshly calculated value
@@ -380,8 +392,8 @@ export class TokenCounter {
    */
   getUsageSummary() {
     const totalTokens = this.requestTokens + this.responseTokens;
-    const cacheRead = this.cacheReadTokens + this.cachedPromptTokens;
-    const cacheWrite = this.cacheCreationTokens;
+    const cacheRead = this.totalRead;
+    const cacheWrite = this.totalWrite;
 
     return {
       totalTokens,

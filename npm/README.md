@@ -4,6 +4,9 @@ A Node.js wrapper for the [probe](https://github.com/probelabs/probe) code searc
 
 ## Installation
 
+Requires Node.js 22.12 or newer. The ESM and CommonJS entry points use Vercel
+AI SDK 7. Applications that declare `ai` as a peer should [upgrade to SDK 7](https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0).
+
 ### Local Installation
 
 ```bash
@@ -59,6 +62,59 @@ const extractResults = await extract({
   files: ['/path/to/your/project/src/main.js:42']
 });
 ```
+
+### Scoring questions in one call
+
+Use `decide` for classification or routing. It sends a shared
+string or JSON value and a map of questions through the Vercel AI SDK's
+[`experimental_decide`](https://ai-sdk.dev/docs/ai-sdk-core/decisions). The SDK is
+loaded on demand. This does not change the chat or tool execution APIs.
+
+```js
+import { decide } from '@probelabs/probe';
+
+// Set GEMINI_API_KEY in the host environment.
+const result = await decide(
+  { provider: 'google', model: 'gemini-decision-2', timeout_ms: 10000 },
+  { message: 'When is the next check?' },
+  {
+    intent: {
+      type: 'choice',
+      instructions: 'Select the most relevant topic.',
+      options: { schedule: 'Scheduled checks', other: 'Any other topic' },
+    },
+    change: { type: 'boolean', instructions: 'Did the user request a change?' },
+  },
+);
+
+console.log(result.answers.intent.value, result.answers.intent.probabilities);
+console.log(result.answers.change.probability, result.usage);
+```
+
+| Provider | Example model | Default environment variable |
+| --- | --- | --- |
+| `google` | `gemini-decision-2` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| `typesafe` | `jev-latest` | `TYPESAFE_API_KEY` |
+| `fireworks` | `accounts/fireworks/models/drex` | `FIREWORKS_API_KEY` |
+
+Fireworks uses the SDK's TypeSafe provider with Fireworks' own System One endpoint
+and credential. For a trusted gateway, set `endpoint_env` and `api_key_env` to the
+names of host variables containing the full HTTPS endpoint and its key. The endpoint
+must end with `/decisions` (Google) or `/systemone` (Fireworks or TypeSafe). Redirects
+are disabled. Do not accept either variable name from user input.
+
+Boolean `probability` is the probability of **yes**. An optional `confidence` may
+describe a confident **no**. Pick your own thresholds and keep authorization
+separate. A fourth argument accepts an `AbortSignal`. The default timeout is ten
+seconds. Probe makes one attempt by default and throws `DecisionError` on failure.
+An optional fifth argument, `{ providers: [alternateConfig] }`, permits one alternate
+decision provider on retryable network errors or HTTP 408, 429 or 5xx. It receives
+the **same input**, shares the original timeout and is disabled by
+`DISABLE_FALLBACK=1`. The result identifies the provider and model that succeeded.
+There is no implicit chat fallback or retry on invalid answers.
+Use `validateDecisionConfig(config)`
+and `validateDecisionQuestions(questions, config.provider)` to validate configuration
+without credentials or a network call.
 
 ### Using as a Command-Line Tool
 

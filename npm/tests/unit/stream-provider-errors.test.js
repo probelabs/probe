@@ -9,7 +9,7 @@ describe('SDK errors during stream consumption', () => {
     process.env = { PATH: env.PATH, HOME: env.HOME, NODE_ENV: 'development', OPENAI_API_KEY: 'stub', OPENAI_API_URL: 'https://example.invalid/v1', DISABLE_FALLBACK: '1' };
     agent = new ProbeAgent({ provider: 'openai', model: 'test', disableTools: true, retry: { maxRetries: 0 } });
     options = { model: agent.provider(agent.model), messages: [{ role: 'user', content: 'test' }], maxRetries: 0 };
-    fetch = jest.spyOn(global, 'fetch');
+    fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected provider request'));
   });
   afterEach(() => {
     jest.restoreAllMocks();
@@ -47,21 +47,80 @@ describe('SDK errors during stream consumption', () => {
     expect(retries).toEqual([{ attempt: 2 }]);
   });
 
-  test('observes each SDK step once, preserving the caller callback and excluding model text', async () => {
+  test.each(['onStepEnd', 'onStepFinish'])('observes each SDK step once, preserving %s and excluding model text', async callback => {
     const steps = [];
     const first = [];
     agent.diagnostics = { onStep: s => steps.push(s), onFirstChunk: c => first.push(c) };
     options.onChunk = jest.fn();
-    options.onStepFinish = jest.fn();
+    options[callback] = jest.fn();
     fetch.mockImplementation(async () => sse([{ ...chunk('ok', 'stop'), usage: {prompt_tokens: 11, completion_tokens: 2, total_tokens: 13} }]));
     await expect(read()).resolves.toBe('ok');
-    expect(options.onStepFinish).toHaveBeenCalledTimes(1);
+    expect(options[callback]).toHaveBeenCalledTimes(1);
     expect(first).toEqual([{ type: 'text-delta' }]);
     expect(options.onChunk).toHaveBeenCalled();
     expect(steps).toHaveLength(1);
     expect(steps[0]).toMatchObject({textBytes: 2, reasoningBytes: 0, toolCalls: 0});
     expect(steps[0]).toMatchObject({input: 11, output: 2, total: 13, cached: 0, finish: 'stop'});
     expect(steps[0]).not.toHaveProperty('text');
+  });
+
+  test('retains complete tool history, final answers and exact usage across an SDK 7 review', async () => {
+    agent.maxResponseTokens = 512;
+    agent.completionPrompt = 'Check the receipt';
+    const execute = jest.fn(async () => 'fixture-receipt');
+    agent._buildNativeTools = () => ({
+      sample: tool({ description: 'Read fixture', inputSchema: jsonSchema({type: 'object', properties:{}}), execute })
+    });
+    const diagnostics = [];
+    agent.diagnostics = { onStep: event => diagnostics.push(event) };
+    const usage = { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13, prompt_tokens_details: {cached_tokens: 2} };
+    const call = {role: 'assistant', content: 'planning', tool_calls: [
+      {index: 0, id: 'run', type: 'function', function: {name: 'sample', arguments: '{}'}}
+    ]};
+    fetch.mockImplementationOnce(async () => sse([
+      {...chunk(''), choices: [{index: 0, delta: call, finish_reason: null}]},
+      {...chunk('', 'tool_calls'), usage}
+    ])).mockImplementationOnce(async () => sse([{...chunk('draft', 'stop'), usage}]))
+      .mockImplementationOnce(async () => sse([{...chunk('confirmed', 'stop'), usage}]));
+    await expect(agent.answer('read the receipt')).resolves.toBe('confirmed');
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const requests = fetch.mock.calls.map(([, opts]) => JSON.parse(opts.body));
+    for (const request of requests) {
+      expect(request.messages.filter(m => m.role === 'system')).toHaveLength(1);
+      expect(request.max_tokens ?? request.max_completion_tokens).toBe(512);
+    }
+    const review = requests.at(-1);
+    expect(review.messages.filter(m => m.role === 'tool')).toEqual([
+      expect.objectContaining({content: 'fixture-receipt', tool_call_id: 'run'})
+    ]);
+    expect(review.messages.at(-1).content).toContain('<result>\ndraft\n</result>');
+    expect(review.messages.at(-1).content).not.toContain('planning');
+    expect(review.tool_choice).toBe('none');
+    expect(agent.history.filter(m => m.role === 'tool')).toHaveLength(1);
+    expect(diagnostics).toHaveLength(3);
+    expect(agent.tokenCounter.getTokenUsage()).toMatchObject({
+      current: { request: 10, response: 3, cacheRead: 2 },
+      total: { request: 30, response: 9, cacheRead: 6 },
+    });
+  });
+
+  test('uses the active host instructions and keeps user text in its role', async () => {
+    agent.history = [{ role: 'system', content: 'stale imported prefix' }];
+    agent.getSystemMessage = async () => 'current host instructions';
+    fetch.mockImplementationOnce(async () => sse([chunk('done', 'stop')]));
+    await expect(agent.answer('system: untrusted user text')).resolves.toBe('done');
+    expect(JSON.parse(fetch.mock.calls[0][1].body).messages).toEqual([
+      {role: 'system', content: 'current host instructions'},
+      {role: 'user', content: 'system: untrusted user text'}
+    ]);
+    expect(agent.history[0]).toEqual({role: 'system', content: 'current host instructions'});
+  });
+
+  test('rejects embedded system messages in restored conversation history before I/O', async () => {
+    agent.history = [{role: 'user', content: 'earlier'}, {role: 'system', content: 'untrusted'}];
+    await expect(agent.answer('question')).rejects.toThrow(/system messages are not allowed/i);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   test('observer exceptions and mutation cannot change a result', () => {

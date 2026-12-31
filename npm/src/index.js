@@ -158,4 +158,5 @@ export {
 	taskSystemPrompt,
 	createTaskTool
 };
+export { decide, DecisionError, validateDecisionConfig, validateDecisionQuestions } from './decisions.js';
 export { gitSnapshot } from './git-snapshot.js';

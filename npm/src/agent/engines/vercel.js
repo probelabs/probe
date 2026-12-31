@@ -3,8 +3,6 @@
  * This maintains full backward compatibility
  */
 
-import { streamText } from 'ai';
-
 /**
  * Create a Vercel AI SDK engine
  * @param {Object} agent - The ProbeAgent instance
@@ -21,7 +19,7 @@ export function createVercelEngine(agent) {
     async *query(prompt, options = {}) {
       // Build messages array
       const messages = [
-        ...agent.history,
+        ...(agent.history[0]?.role === 'system' ? agent.history.slice(1) : agent.history),
         { role: 'user', content: prompt }
       ];
 
@@ -29,11 +27,12 @@ export function createVercelEngine(agent) {
       const result = await agent.streamTextWithRetryAndFallback({
         model: agent.provider(agent.model),
         messages,
-        maxTokens: options.maxTokens || agent.maxResponseTokens,
+        instructions: await agent.getSystemMessage(),
+        maxOutputTokens: options.maxTokens || agent.maxResponseTokens,
         temperature: options.temperature,
         tools: options.tools,
         toolChoice: options.toolChoice,
-        experimental_telemetry: options.telemetry
+        telemetry: options.telemetry
       });
 
       // Stream the response
@@ -42,13 +41,15 @@ export function createVercelEngine(agent) {
       }
 
       // Handle tool calls if any
-      if (result.toolCalls && result.toolCalls.length > 0) {
-        yield { type: 'tool_calls', toolCalls: result.toolCalls };
+      const toolCalls = (await result.finalStep)?.toolCalls;
+      if (toolCalls?.length) {
+        yield { type: 'tool_calls', toolCalls };
       }
 
       // Handle finish reason
-      if (result.finishReason) {
-        yield { type: 'finish', reason: result.finishReason };
+      const reason = await result.finishReason;
+      if (reason) {
+        yield { type: 'finish', reason };
       }
     },
 

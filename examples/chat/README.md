@@ -18,7 +18,7 @@ A command-line and web interface for interacting with Probe code search using AI
 
 ## Prerequisites
 
-- Node.js 18 or higher
+- Node.js 22.12 or higher
 - Probe CLI installed and available in your PATH
 - An API key for Anthropic Claude, OpenAI, or Google Gemini
 
