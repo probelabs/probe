@@ -6211,8 +6211,8 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
       disableMermaidValidation: this.disableMermaidValidation,
       disableJsonValidation: this.disableJsonValidation,
       completionPrompt: this.completionPrompt,
-      completionCheck: this.completionCheck,
-      onCompletionCheck: this.onCompletionCheck,
+      // completionCheck and its observer belong to a single request. A clone
+      // must opt in with its own request and callback through overrides.
       skillBundle: this.skillBundle,
       enableSkills: this.enableSkills,
       skillDirs: this.skillDirs ? [...this.skillDirs] : null,

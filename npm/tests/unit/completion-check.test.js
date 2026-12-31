@@ -180,13 +180,12 @@ test.each([true, false])('in-loop stopWhen, prepareStep and post-stream share on
   expect(agent.onCompletionCheck).toHaveBeenCalledTimes(1);
 });
 
-test('validator, clone and disabled completion paths', async () => {
+test('validator and disabled completion paths', async () => {
   validateCompletionCheck(config);
   expect(() => validateCompletionCheck({ ...config, decision: { ...decision, api_key: 'not permitted' } })).toThrow();
   expect(() => validateCompletionCheck({ ...config, questions: { q: 'x'.repeat(1025) } })).toThrow();
   const { checks } = mockNetwork(() => verdict(), [draft, draft]);
   const agent = agentFor(config);
-  expect(agent.clone().completionCheck).toEqual(config);
   await agent.answer(expanded, [], { _completionPromptProcessed: true });
   await agentFor(config, { completionPrompt: null }).answer(expanded);
   expect(checks).toHaveLength(0);
@@ -259,4 +258,23 @@ test('review exception keeps the candidate and reports no exception text', async
   expect(await agent.answer(expanded)).toBe(draft);
   expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({ review: 'error' }));
   expect(JSON.stringify(agent.onCompletionCheck.mock.calls)).not.toContain('Private review error');
+});
+
+test('clones inherit review only and opt in with an independent request and observer', async () => {
+  const { checks } = mockNetwork(() => verdict(), [draft, reviewed, draft]);
+  const parent = agentFor({ ...config, evidence: 'Parent evidence' });
+  const child = parent.clone();
+  expect(child.completionCheck).toBeUndefined();
+  expect(child.onCompletionCheck).toBeUndefined();
+  expect(await child.answer('Unrelated request')).toBe(reviewed);
+  expect(checks).toHaveLength(0);
+
+  const onCompletionCheck = jest.fn();
+  const completionCheck = { ...config, request: 'New request' };
+  const optedIn = parent.clone({ overrides: { completionCheck, onCompletionCheck } });
+  expect(await optedIn.answer('New request')).toBe(draft);
+  expect(checks).toHaveLength(1);
+  expect(JSON.parse(checks[0].input[0].text)).toEqual({ request: 'New request', draft });
+  expect(onCompletionCheck).toHaveBeenCalledTimes(1);
+  expect(parent.onCompletionCheck).not.toHaveBeenCalled();
 });

@@ -158,6 +158,9 @@ includes the argument to `answer()`, system instructions, history, images or
 raw tool results. Common credential patterns prevent dispatch, but detection
 cannot identify every secret. Missing or empty requests, multimodal turns,
 or oversized input retain review. Use a fresh configuration per request.
+Clones and delegated agents inherit the review prompt only. To enable checks
+on a clone, supply its own `completionCheck` and optional `onCompletionCheck`
+in `clone({ overrides: { completionCheck, onCompletionCheck } })`.
 Evidence is limited to 8 KiB and combined request, evidence and draft to
 32 KiB of UTF-8. Provide 1–32 positive criteria, up to 1024 bytes each, with
 stable IDs matching `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`. Validate configuration
