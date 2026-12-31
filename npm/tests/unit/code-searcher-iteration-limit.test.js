@@ -55,10 +55,10 @@ describe('Code-searcher iteration limit handling', () => {
     expect(result).toBeDefined();
     expect(result.toolChoice).toBe('none');
     // Code-searcher should be told to output JSON
-    expect(result.userMessage).toContain('JSON');
-    expect(result.userMessage).toContain('searches');
+    expect(result.messages?.at(-1)?.content).toContain('JSON');
+    expect(result.messages?.at(-1)?.content).toContain('searches');
     // Should NOT contain the generic text about "BEST answer" for code-searcher
-    expect(result.userMessage).not.toContain('Provide your BEST answer');
+    expect(result.messages?.at(-1)?.content).not.toContain('Provide your BEST answer');
 
     jest.restoreAllMocks();
   });
@@ -84,9 +84,9 @@ describe('Code-searcher iteration limit handling', () => {
     expect(result).toBeDefined();
     expect(result.toolChoice).toBe('none');
     // Regular agent should get the generic message
-    expect(result.userMessage).toContain('PROGRESS REPORT');
+    expect(result.messages?.at(-1)?.content).toContain('PROGRESS REPORT');
     // Should NOT mention JSON output format
-    expect(result.userMessage).not.toContain('JSON response');
+    expect(result.messages?.at(-1)?.content).not.toContain('JSON response');
 
     jest.restoreAllMocks();
   });
@@ -127,7 +127,7 @@ describe('Code-searcher iteration limit handling', () => {
     // The message should include search summary since tool calls were tracked
     // (Note: _toolCallLog is populated by the actual execution loop, not by prepareStep;
     //  the search summary here reflects what was logged during the agent's run)
-    expect(result.userMessage).toContain('LAST ITERATION');
+    expect(result.messages?.at(-1)?.content).toContain('LAST ITERATION');
 
     jest.restoreAllMocks();
   });

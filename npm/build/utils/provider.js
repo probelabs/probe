@@ -8,7 +8,7 @@
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createGoogle } from '@ai-sdk/google';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 
 export function isErgoProfile(model) {
@@ -68,7 +68,7 @@ export function createProviderInstance(config) {
 		}
 
 		case 'google':
-			return createGoogleGenerativeAI({
+			return createGoogle({
 				apiKey: config.apiKey,
 				...(config.baseURL && { baseURL: config.baseURL }),
 				...(config.headers && { headers: config.headers })

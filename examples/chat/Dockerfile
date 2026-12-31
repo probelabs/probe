@@ -1,5 +1,5 @@
 # Build stage - use alpine for smaller size
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 # Set build arguments for better caching
 ARG NODE_ENV=production
@@ -38,7 +38,7 @@ RUN rm -rf node_modules && \
     find node_modules -name "*.spec.js" -delete
 
 # Runtime stage - use alpine for smaller size
-FROM node:20-alpine
+FROM node:24-alpine
 
 # Build arguments for metadata
 ARG VERSION=dev

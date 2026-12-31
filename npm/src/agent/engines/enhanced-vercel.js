@@ -2,8 +2,6 @@
  * Enhanced Vercel AI SDK Engine with proper tool and prompt support
  */
 
-import { streamText } from 'ai';
-
 /**
  * Create an enhanced Vercel AI SDK engine with full tool support
  * @param {Object} agent - The ProbeAgent instance
@@ -23,8 +21,7 @@ export function createEnhancedVercelEngine(agent) {
 
       // Build messages array with system prompt
       const messages = [
-        { role: 'system', content: systemMessage },
-        ...agent.history,
+        ...(agent.history[0]?.role === 'system' ? agent.history.slice(1) : agent.history),
         { role: 'user', content: prompt }
       ];
 
@@ -32,11 +29,12 @@ export function createEnhancedVercelEngine(agent) {
       const result = await agent.streamTextWithRetryAndFallback({
         model: agent.provider(agent.model),
         messages,
-        maxTokens: options.maxTokens || agent.maxResponseTokens,
+        instructions: systemMessage,
+        maxOutputTokens: options.maxTokens || agent.maxResponseTokens,
         temperature: options.temperature || 0.3,
         // Note: Vercel AI SDK doesn't use structured tools for XML format
         // The tools are embedded in the system prompt
-        experimental_telemetry: options.telemetry
+        telemetry: options.telemetry
       });
 
       // Stream the response
@@ -47,8 +45,9 @@ export function createEnhancedVercelEngine(agent) {
       }
 
       // Handle finish reason
-      if (result.finishReason) {
-        yield { type: 'finish', reason: result.finishReason };
+      const reason = await result.finishReason;
+      if (reason) {
+        yield { type: 'finish', reason };
       }
     },
 

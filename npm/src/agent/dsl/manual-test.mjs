@@ -39,10 +39,10 @@ async function llmCall(instruction, data, options = {}) {
   const prompt = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
   const result = await generateText({
     model: google('gemini-2.5-flash'),
-    system: instruction,
+    instructions: instruction,
     prompt: prompt.substring(0, 100000),
     temperature: options.temperature || 0.3,
-    maxTokens: options.maxTokens || 4000,
+    maxOutputTokens: options.maxTokens || 4000,
   });
   return result.text;
 }

@@ -5,11 +5,11 @@ import { isDeepStrictEqual } from 'node:util';
 // tool's name. Delay the tool portion of this step until a clean stream end.
 // A failed transform never flushes, so no sibling can race the correction.
 export function guardToolBatch(model) {
-  if (model?.specificationVersion !== 'v3') return model;
+  if (!['v3', 'v4'].includes(model?.specificationVersion)) return model;
   return wrapLanguageModel({
     model,
     middleware: {
-      specificationVersion: 'v3',
+      specificationVersion: 'v4',
       async wrapStream({ doStream, params }) {
         const result = await doStream();
         const pending = [];

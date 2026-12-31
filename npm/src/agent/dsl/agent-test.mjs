@@ -40,10 +40,10 @@ async function llmCall(instruction, data, options = {}) {
   const prompt = (dataStr || '(empty)').substring(0, 100000);
   const result = await generateText({
     model: google('gemini-2.5-flash'),
-    system: instruction,
+    instructions: instruction,
     prompt,
     temperature: options.temperature || 0.3,
-    maxTokens: options.maxTokens || 4000,
+    maxOutputTokens: options.maxTokens || 4000,
   });
   return result.text;
 }
@@ -52,10 +52,10 @@ async function llmCall(instruction, data, options = {}) {
 async function agentGenerate(systemPrompt, userTask) {
   const result = await generateText({
     model: google('gemini-2.5-flash'),
-    system: systemPrompt,
+    instructions: systemPrompt,
     prompt: userTask,
     temperature: 0.3,
-    maxTokens: 4000,
+    maxOutputTokens: 4000,
   });
   return result.text;
 }

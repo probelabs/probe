@@ -29,7 +29,7 @@ const REQUEST_TIMEOUT_MAX = 3600000;
 
 import { guardToolBatch, recoveryReason, recoveryOptions } from './responseRecovery.js';
 import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
-import { streamText, generateText, tool, stepCountIs, jsonSchema, Output } from 'ai';
+import { streamText, generateText, tool, isStepCount, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import { existsSync } from 'fs';
@@ -255,8 +255,10 @@ export function debugTruncate(s, limit = 200) {
 export function debugLogToolResults(toolResults) {
   if (!toolResults || toolResults.length === 0) return;
   for (const tr of toolResults) {
-    const argsStr = tr.args != null ? JSON.stringify(tr.args) : '<no args>';
-    const resultStr = tr.result != null ? (typeof tr.result === 'string' ? tr.result : JSON.stringify(tr.result)) : '<no result>';
+    const input = tr.input ?? tr.args;
+    const argsStr = input != null ? JSON.stringify(input) : '<no args>';
+    const output = tr.output ?? tr.result;
+    const resultStr = output != null ? (typeof output === 'string' ? output : JSON.stringify(output)) : '<no result>';
     console.log(`[DEBUG]   tool: ${tr.toolName} | args: ${debugTruncate(argsStr)} | result: ${debugTruncate(resultStr)}`);
   }
 }
@@ -1675,10 +1677,10 @@ export class ProbeAgent {
 
     // Pass system message and other options including abort signal
     const engineOptions = {
-      maxTokens: options.maxTokens,
+      maxTokens: options.maxOutputTokens ?? options.maxTokens,
       temperature: options.temperature,
       messages: options.messages,
-      systemPrompt: options.messages.find(m => m.role === 'system')?.content,
+      systemPrompt: options.instructions ?? options.messages.find(m => m.role === 'system')?.content,
       abortSignal: controller.signal
     };
 
@@ -1737,17 +1739,18 @@ export class ProbeAgent {
       if (this.diagnostics?.onStep || this.diagnostics?.onFirstChunk) {
         const onChunk = streamOptions.onChunk;
         let first = true;
-        const onStepFinish = streamOptions.onStepFinish;
+        const onStepEnd = streamOptions.onStepEnd ?? streamOptions.onStepFinish;
         streamOptions = {
           ...streamOptions,
           onChunk: (event) => {
-            if (first) {
+            // SDK 7 also emits lifecycle parts before the first provider content.
+            if (first && ['text-delta', 'reasoning-delta', 'tool-input-start', 'tool-input-delta', 'tool-call', 'file', 'source'].includes(event.chunk?.type)) {
               first = false;
               this._observe('onFirstChunk', { type: event.chunk?.type });
             }
             return onChunk?.(event);
           },
-          onStepFinish: (step) => {
+          onStepEnd: (step) => {
             first = true;
             const u = step.usage;
             this._observe('onStep', {
@@ -1761,7 +1764,7 @@ export class ProbeAgent {
               reasoning: u?.outputTokenDetails?.reasoningTokens ?? u?.reasoningTokens,
               total: u?.totalTokens
             });
-            return onStepFinish?.(step);
+            return onStepEnd?.(step);
           }
         };
       }
@@ -2554,10 +2557,10 @@ export class ProbeAgent {
                 model: this.provider(this.model.includes('flash') ? this.model : this.model.replace('pro', 'flash')),
                 messages: [{ role: 'user', content: query }],
                 tools: { google_search: this.provider.tools.googleSearch({}) },
-                stopWhen: stepCountIs(2),
-                maxTokens: 4000
+                stopWhen: isStepCount(2),
+                maxOutputTokens: 4000
               });
-              return searchResult.text || 'No search results found.';
+              return searchResult.finalStep.text || 'No search results found.';
             } catch (err) {
               if (this.debug) console.error(`[DEBUG] google_search wrapper error:`, err.message);
               return `Search failed: ${err.message}`;
@@ -2582,10 +2585,10 @@ export class ProbeAgent {
                 model: this.provider(this.model.includes('flash') ? this.model : this.model.replace('pro', 'flash')),
                 messages: [{ role: 'user', content: `Summarize the content at this URL: ${url}` }],
                 tools: { url_context: this.provider.tools.urlContext({}) },
-                stopWhen: stepCountIs(2),
-                maxTokens: 4000
+                stopWhen: isStepCount(2),
+                maxOutputTokens: 4000
               });
-              return fetchResult.text || 'Could not fetch URL content.';
+              return fetchResult.finalStep.text || 'Could not fetch URL content.';
             } catch (err) {
               if (this.debug) console.error(`[DEBUG] url_context wrapper error:`, err.message);
               return `URL fetch failed: ${err.message}`;
@@ -3102,7 +3105,7 @@ export class ProbeAgent {
     for (const entry of this.pendingImages.values()) {
       if (typeof entry === 'string') {
         // Image data URL
-        parts.push({ type: 'image', image: entry });
+        parts.push({ type: 'file', mediaType: 'image', data: entry });
       } else if (entry && entry.type === 'document') {
         // Document (PDF) — use Vercel AI SDK 'file' content part
         parts.push({
@@ -4072,35 +4075,20 @@ Follow these instructions carefully:
         userMessage.content = [
           { type: 'text', text: textContent },
           ...images.map(image => ({
-            type: 'image',
-            image: image
+            type: 'file',
+            mediaType: 'image',
+            data: image
           }))
         ];
       }
 
-      // Initialize conversation with existing history + new user message
-      // If history already contains a system message (from session cloning), reuse it for cache efficiency
-      // Otherwise add a fresh system message
-      const hasSystemMessage = this.history.length > 0 && this.history[0].role === 'system';
-      let currentMessages;
-
-      if (hasSystemMessage) {
-        // A restored session must not replace the active host contract with a stale prefix.
-        currentMessages = [
-          ...(this.skillBundle ? [{ role: 'system', content: systemMessage }, ...this.history.slice(1)] : this.history),
-          userMessage
-        ];
-        if (this.debug) {
-          console.log('[DEBUG] Reusing existing system message from history for cache efficiency');
-        }
-      } else {
-        // Add fresh system message (first call or empty history)
-        currentMessages = [
-          { role: 'system', content: systemMessage },
-          ...this.history, // Include previous conversation history
-          userMessage
-        ];
-      }
+      // Keep one stable prefix in stored history for cloning and compaction.
+      // Only the host's current prompt can become SDK instructions. Never opt
+      // into treating an embedded system message in history as authoritative.
+      const withoutPrefix = messages => messages[0]?.role === 'system' ? messages.slice(1) : messages;
+      const prefix = { role: 'system', content: systemMessage };
+      let currentMessages = [prefix, ...withoutPrefix(this.history), userMessage];
+      const sdkMessages = messages => this.prepareMessagesWithImages(withoutPrefix(messages));
 
       // Proactively compact for multi-turn conversations.
       // On turn 2+, previous turns contain full tool call/result history which can
@@ -4529,7 +4517,7 @@ or
           const observerResult = await generateText({
             model: modelInstance,
             messages: [{ role: 'user', content: observerPrompt }],
-            maxTokens: 500,
+            maxOutputTokens: 500,
           });
 
           const responseText = observerResult.text.trim();
@@ -4537,8 +4525,8 @@ or
           if (this.tracer) {
             this.tracer.addEvent('negotiated_timeout.observer_response', {
               response_text: responseText,
-              usage_prompt_tokens: observerResult.usage?.promptTokens,
-              usage_completion_tokens: observerResult.usage?.completionTokens,
+              usage_prompt_tokens: observerResult.usage?.inputTokens,
+              usage_completion_tokens: observerResult.usage?.outputTokens,
             });
           }
 
@@ -4697,7 +4685,7 @@ or
       let compactionAttempted = false;
       while (true) {
         try {
-          const messagesForAI = this.prepareMessagesWithImages(currentMessages);
+          const messagesForAI = sdkMessages(currentMessages);
 
           let stepInput;
           let firstStep = false;
@@ -4706,6 +4694,7 @@ or
           let checkpointStarts = 0;
           const streamOptions = {
             model: this.provider ? this.provider(this.model) : this.model,
+            instructions: systemMessage,
             messages: messagesForAI,
             tools,
             stopWhen: ({ steps }) => {
@@ -4778,7 +4767,9 @@ or
 
               return false;
             },
-            prepareStep: ({ steps, stepNumber, messages }) => {
+            prepareStep: ({ steps, stepNumber, messages = [] }) => {
+              // SDK 7 carries the returned message list forward to later steps.
+              const appendUser = content => [...messages, { role: 'user', content }];
               // The SDK passes the full context here, before the next generation.
               // A new answer() turn would compact away tool evidence.
               if (options.lengthRecovery || recovery) stepInput = messages;
@@ -4792,7 +4783,7 @@ or
                 if (this.debug) {
                   console.log(`[DEBUG] prepareStep: delivering timeout observer extension message`);
                 }
-                return { userMessage: msg };
+                return { messages: appendUser(msg) };
               }
 
               // Graceful timeout wind-down: force text-only response with wrap-up reminder
@@ -4814,7 +4805,7 @@ or
                   }
                   return {
                     toolChoice: 'none',
-                    userMessage: `⚠️ TIME BUDGET EXHAUSTED. Your allocated time for this task has run out. You have ${remaining} step(s) remaining to provide your answer.\n\nIMPORTANT: This is a time budget constraint, NOT a system shutdown or error. The system is working perfectly — you simply used all your allocated time.\n\nDo NOT say things like "the system is shutting down" or "try again later" — the user submitted a request and is waiting for YOUR answer right now.\n\nYou MUST now produce a detailed PROGRESS REPORT so that a follow-up agent can continue your work without starting over. Structure your response as follows:\n\n## Task\nWhat was the original request / goal.\n\n## Completed Work\nWhat you successfully accomplished — include ALL findings, code snippets, file paths, data, and conclusions gathered. Be specific and include actual content, not just descriptions.\n\n## Key Findings\nConcrete facts, answers, or data points you discovered. Include file paths with line numbers, code snippets, configuration values, etc.\n\n## Attempted but Inconclusive\nWhat you tried that did not yield clear results — include the approach and why it was inconclusive, so the next agent does not repeat it.\n\n## Not Started / Remaining\nWhat parts of the task you did not get to, and any recommendations for how to approach them.\n\n## Suggested Next Steps\nSpecific, actionable steps for a follow-up agent to continue this work efficiently.\n\nIMPORTANT: Include ALL useful data you gathered inline — do not just say "I found X", actually include X. The next agent will only see this report, not your tool call history.`
+                    messages: appendUser(`⚠️ TIME BUDGET EXHAUSTED. Your allocated time for this task has run out. You have ${remaining} step(s) remaining to provide your answer.\n\nIMPORTANT: This is a time budget constraint, NOT a system shutdown or error. The system is working perfectly — you simply used all your allocated time.\n\nDo NOT say things like "the system is shutting down" or "try again later" — the user submitted a request and is waiting for YOUR answer right now.\n\nYou MUST now produce a detailed PROGRESS REPORT so that a follow-up agent can continue your work without starting over. Structure your response as follows:\n\n## Task\nWhat was the original request / goal.\n\n## Completed Work\nWhat you successfully accomplished — include ALL findings, code snippets, file paths, data, and conclusions gathered. Be specific and include actual content, not just descriptions.\n\n## Key Findings\nConcrete facts, answers, or data points you discovered. Include file paths with line numbers, code snippets, configuration values, etc.\n\n## Attempted but Inconclusive\nWhat you tried that did not yield clear results — include the approach and why it was inconclusive, so the next agent does not repeat it.\n\n## Not Started / Remaining\nWhat parts of the task you did not get to, and any recommendations for how to approach them.\n\n## Suggested Next Steps\nSpecific, actionable steps for a follow-up agent to continue this work efficiently.\n\nIMPORTANT: Include ALL useful data you gathered inline — do not just say "I found X", actually include X. The next agent will only see this report, not your tool call history.`)
                   };
                 }
 
@@ -4869,7 +4860,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
 
                 return {
                   toolChoice: 'none',
-                  userMessage: lastIterMessage
+                  messages: appendUser(lastIterMessage)
                 };
               }
 
@@ -4897,7 +4888,8 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 const last3 = steps.slice(-3);
                 const allErrors = last3.every(s =>
                   s.toolResults?.length > 0 && s.toolResults.every(tr => {
-                    const r = typeof tr.result === 'string' ? tr.result : '';
+                    const output = tr.output ?? tr.result;
+                    const r = typeof output === 'string' ? output : '';
                     return r.includes('<error ') || r.includes('does not exist');
                   })
                 );
@@ -4919,7 +4911,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                   const taskSummary = this.taskManager.getTaskSummary();
                   const blockedMessage = createTaskCompletionBlockedMessage(taskSummary);
                   return {
-                    userMessage: blockedMessage
+                    messages: appendUser(blockedMessage)
                   };
                 }
 
@@ -4949,7 +4941,7 @@ IMPORTANT: First review ALL completed work in the conversation above before taki
 Double-check your response based on the criteria above. If everything looks good, respond with your previous answer exactly as-is. If your text has inaccuracies, fix the text. This is a text-only review. NEVER redo work or output tool calls. If evidence is missing, report the gap without claiming success. Respond with the COMPLETE corrected answer.`;
 
                   return {
-                    userMessage: completionPromptMessage,
+                    messages: appendUser(completionPromptMessage),
                     toolChoice: 'none' // Force text-only review — no tool calls
                   };
                 }
@@ -4963,10 +4955,10 @@ Double-check your response based on the criteria above. If everything looks good
               }
               return undefined;
             },
-            maxTokens: maxResponseTokens,
+            maxOutputTokens: maxResponseTokens,
             temperature: this.temperature,
-            onStepFinish: (stepResult) => {
-              const { toolResults, toolCalls, text, reasoningText, finishReason, usage } = stepResult;
+            onStepEnd: (stepResult) => {
+              const { toolResults, toolCalls, text, reasoningText, finishReason, usage, providerMetadata } = stepResult;
               currentIteration++;
               toolContext.currentIteration = currentIteration;
 
@@ -4974,10 +4966,11 @@ Double-check your response based on the criteria above. If everything looks good
               if (toolCalls?.length > 0) {
                 for (let i = 0; i < toolCalls.length; i++) {
                   const tc = toolCalls[i];
-                  const tr = toolResults?.[i];
+                  const tr = tc.toolCallId ? toolResults?.find(item => item.toolCallId === tc.toolCallId) : toolResults?.[i];
                   let resultBrief = '';
                   if (tr) {
-                    const raw = typeof tr.result === 'string' ? tr.result : JSON.stringify(tr.result);
+                    const output = tr.output ?? tr.result;
+                    const raw = typeof output === 'string' ? output : JSON.stringify(output);
                     resultBrief = raw ? raw.substring(0, 500) : '';
                   }
                   const tcArgs = tc.args || (typeof tc.input === 'string' ? (() => { try { return JSON.parse(tc.input); } catch { return {}; } })() : tc.input) || {};
@@ -5035,7 +5028,7 @@ Double-check your response based on the criteria above. If everything looks good
 
               // Record token usage
               if (usage) {
-                this.tokenCounter.recordUsage(usage);
+                this.tokenCounter.recordUsage(usage, providerMetadata);
               }
 
               // Stream text to callback if present
@@ -5100,7 +5093,7 @@ Double-check your response based on the criteria above. If everything looks good
           if (recovery) {
             streamOptions.canReplay = canRecover;
             streamOptions.model = guardToolBatch(streamOptions.model);
-            streamOptions.experimental_onToolCallStart = () => { toolStarts++; };
+            streamOptions.onToolExecutionStart = () => { toolStarts++; };
             // A valid sibling can still be waiting for validation when a batch fails.
             streamOptions.onChunk = ({ chunk }) => {
               if (chunk.type === 'tool-input-start' || chunk.type === 'tool-call') sawToolInput = true;
@@ -5146,18 +5139,9 @@ Double-check your response based on the criteria above. If everything looks good
               }
 
               try {
-                // Use only the last step's text as the final answer.
-                // result.text concatenates ALL steps (including intermediate planning text),
-                // but the user should only see the final answer from the last step.
+                // Never promote intermediate planning text to the final answer.
                 const steps = await result.steps;
-                let finalText;
-                if (steps && steps.length > 1) {
-                  // Multi-step: use last step's text (the actual answer after tool calls)
-                  const lastStepText = steps[steps.length - 1].text;
-                  finalText = lastStepText || await result.text;
-                } else {
-                  finalText = await result.text;
-                }
+                const finalText = steps?.at(-1)?.text ?? await result.text;
 
                 // Native schema responses can legitimately carry their payload in result.output
                 // while text and steps stay empty. Plain text answers with no steps and no
@@ -5173,12 +5157,7 @@ Double-check your response based on the criteria above. If everything looks good
                   console.log(`[DEBUG] streamText completed: ${steps?.length || 0} steps, finalText=${finalText?.length || 0} chars`);
                 }
 
-                // Record final token usage
-                const usage = await result.usage;
-                if (usage) {
-                  this.tokenCounter.recordUsage(usage, result.experimental_providerMetadata);
-                }
-
+                // onStepEnd records each call. SDK 7 result.usage sums those same steps.
                 return { finalText, result, lastStep: steps?.at(-1) };
               } finally {
                 // Clean up graceful timeout timers
@@ -5243,7 +5222,7 @@ Double-check your response based on the criteria above. If everything looks good
                 last?.finishReason !== 'stop' || last.toolCalls?.length || isReviewToolCall(corrected.finalText) ||
                 !plan.accepted(await corrected.result.steps) || !recovery.validate(corrected.finalText)) throw incomplete();
             // Keep the exact preceding tool results, including the optional missing read.
-            currentMessages = [...evidence];
+            currentMessages = [prefix, ...evidence];
             return corrected;
           };
 
@@ -5295,7 +5274,7 @@ Double-check your response based on the criteria above. If everything looks good
                   last?.finishReason !== 'stop' || !last.text?.trim() || last.toolCalls?.length) throw incomplete();
               finalResult = policy.validate(last.text, partial);
               if (typeof finalResult !== 'string' || !finalResult.trim()) throw incomplete();
-              currentMessages = [...evidence, {role: 'assistant', content: finalResult}];
+              currentMessages = [prefix, ...evidence, {role: 'assistant', content: finalResult}];
               break;
             } catch (error) {
               if (this._abortController.signal.aborted) throw error;
@@ -5343,8 +5322,9 @@ Double-check your response based on the criteria above. If everything looks good
               // Some models (e.g., Gemini) return finishReason:'other' with empty text
               // when forced from tool-calling to text-only mode mid-task.
               try {
-                // Try result.text (concatenation of all step texts)
-                const allText = await aiResult.result.text;
+                // Only the explicit partial-report path may combine intermediate steps.
+                const steps = await aiResult.result.steps;
+                const allText = steps?.map(step => step.text).filter(Boolean).join('\n');
                 if (allText && allText.trim()) {
                   finalResult = timeoutNotice + allText;
                   if (this.debug) {
@@ -5352,12 +5332,12 @@ Double-check your response based on the criteria above. If everything looks good
                   }
                 } else {
                   // Last resort: collect tool result summaries as partial information
-                  const steps = await aiResult.result.steps;
                   const toolSummaries = [];
                   for (const step of (steps || [])) {
                     if (step.toolResults?.length > 0) {
                       for (const tr of step.toolResults) {
-                        const resultText = typeof tr.result === 'string' ? tr.result : JSON.stringify(tr.result);
+                        const output = tr.output ?? tr.result;
+                        const resultText = typeof output === 'string' ? output : JSON.stringify(output);
                         if (resultText && resultText.length > 0 && resultText.length < 5000) {
                           toolSummaries.push(resultText.substring(0, 2000));
                         }
@@ -5386,10 +5366,9 @@ Double-check your response based on the criteria above. If everything looks good
           }
 
           // Update currentMessages from the result for history storage
-          // The SDK manages the full message history internally
-          // response is a Promise in the streaming SDK. Resolve it before
-          // reading messages so the reviewer sees the original tool results.
-          const resultMessages = await (await aiResult.result.response)?.messages;
+          // SDK 7 response.messages contains only the last step. Preserve earlier tool
+          // evidence for the reviewer and future turns. Older engines use response.
+          const resultMessages = await aiResult.result.responseMessages ?? await (await aiResult.result.response)?.messages;
           if (resultMessages) {
             // Append the AI-generated messages to our message list
             for (const msg of resultMessages) {
@@ -5431,14 +5410,15 @@ Double-check your response based on the criteria above. If everything looks good
 
             const completionStreamOptions = {
               model: this.provider ? this.provider(this.model) : this.model,
-              messages: this.prepareMessagesWithImages(currentMessages),
+              instructions: systemMessage,
+              messages: sdkMessages(currentMessages),
               tools,
               toolChoice: 'none', // Force text-only response — no tool calls during review
-              maxTokens: maxResponseTokens,
+              maxOutputTokens: maxResponseTokens,
               temperature: this.temperature,
-              onStepFinish: ({ toolResults, text, finishReason, usage }) => {
+              onStepEnd: ({ toolResults, text, finishReason, usage, providerMetadata }) => {
                 if (usage) {
-                  this.tokenCounter.recordUsage(usage);
+                  this.tokenCounter.recordUsage(usage, providerMetadata);
                 }
                 if (options.onStream && text) {
                   options.onStream(text);
@@ -5457,15 +5437,11 @@ Double-check your response based on the criteria above. If everything looks good
             try {
               this._observe('onPass', { purpose: 'completion' });
               const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
-              const cpFinalText = await cpResult.text;
-              const cpUsage = await cpResult.usage;
-              if (cpUsage) {
-                this.tokenCounter.recordUsage(cpUsage, cpResult.experimental_providerMetadata);
-              }
+              const cpFinalText = (await cpResult.finalStep)?.text ?? await cpResult.text;
 
               // Only commit an accepted review to the conversation.
               if (cpFinalText?.trim() && !isReviewToolCall(cpFinalText) && (!recovery || recovery.validate(cpFinalText))) {
-                const cpMessages = await (await cpResult.response)?.messages;
+                const cpMessages = await cpResult.responseMessages ?? await (await cpResult.response)?.messages;
                 if (cpMessages) currentMessages.push(...cpMessages);
                 finalResult = cpFinalText;
               } else {
@@ -5557,15 +5533,16 @@ Double-check your response based on the criteria above. If everything looks good
               const summaryFn = async () => {
                 const summaryResult = await generateText({
                   model: modelInstance,
-                  messages: this.prepareMessagesWithImages(summaryMessages),
-                  maxTokens: 4000,
+                  instructions: systemMessage,
+                  messages: sdkMessages(summaryMessages),
+                  maxOutputTokens: 4000,
                 });
 
                 if (this.tracer) {
                   this.tracer.addEvent('negotiated_timeout.abort_summary_completed', {
                     summary_length: summaryResult.text?.length || 0,
-                    usage_prompt_tokens: summaryResult.usage?.promptTokens,
-                    usage_completion_tokens: summaryResult.usage?.completionTokens,
+                    usage_prompt_tokens: summaryResult.usage?.inputTokens,
+                    usage_completion_tokens: summaryResult.usage?.outputTokens,
                   });
                 }
 

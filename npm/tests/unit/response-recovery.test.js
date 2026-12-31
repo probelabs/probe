@@ -238,10 +238,12 @@ test('successful parallel calls with recovery enabled execute once in the same s
   expect(requests).toHaveLength(2);
 });
 
-test.each(['length', 'error', 'cancel', 'eof', 'late-error'])('tool batch stays private on %s', async mode => {
+test.each(['v3', 'v4'].flatMap(version =>
+  ['length', 'error', 'cancel', 'eof', 'late-error'].map(mode => [version, mode])
+))('%s tool batch stays private on %s', async (version, mode) => {
   const controller = new AbortController();
   const model = guardToolBatch({
-    specificationVersion: 'v3',
+    specificationVersion: version,
     async doStream() {
       return { stream: new ReadableStream({
         start(s) {
@@ -257,7 +259,7 @@ test.each(['length', 'error', 'cancel', 'eof', 'late-error'])('tool batch stays 
       }) };
     },
   });
-  const { stream } = await model.doStream({ abortSignal: controller.signal });
+  const { stream } = await model.doStream({ prompt: [], abortSignal: controller.signal });
   const seen = [];
   await expect(stream.pipeTo(new WritableStream({ write(part) { seen.push(part.type); } }))).rejects.toThrow();
   expect(seen.filter(t => t.startsWith('tool-'))).toEqual([]);

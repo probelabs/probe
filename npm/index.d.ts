@@ -1131,7 +1131,7 @@ export declare const tools: {
  */
 export interface ProbeAgentEvents {
   on(event: 'toolCall', listener: (event: ToolCallEvent | GovernedCodexNativeToolAggregate) => void): this;
-  emit(event: 'toolCall', event: ToolCallEvent | GovernedCodexNativeToolAggregate): boolean;
+  emit(event: 'toolCall', payload: ToolCallEvent | GovernedCodexNativeToolAggregate): boolean;
   removeListener(event: 'toolCall', listener: (event: ToolCallEvent | GovernedCodexNativeToolAggregate) => void): this;
   removeAllListeners(event?: 'toolCall'): this;
 }
@@ -1306,3 +1306,60 @@ export declare function gitSnapshot(options: {
   environment?: (dir: string) => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
   onError?: () => void;
 }): Promise<{dir: string; commit: string; checkedAt: number}>;
+
+/** Typed, single-call decisions. Requires Node.js 22.12 or newer at execution time. */
+export interface DecisionConfig {
+  provider: 'google' | 'fireworks' | 'typesafe';
+  model: string;
+  /** Name of a host environment variable containing the full decision endpoint. */
+  endpoint_env?: string;
+  api_key_env?: string;
+  timeout_ms?: number;
+}
+
+export interface DecisionQuestion {
+  type: 'boolean' | 'choice';
+  instructions: string;
+  options?: Record<string, string>;
+}
+
+export interface DecisionAnswer {
+  type: DecisionQuestion['type'];
+  /** Probability of yes, independent of confidence in the winning answer. */
+  probability?: number;
+  value?: string;
+  probabilities?: Record<string, number>;
+  confidence?: number;
+}
+
+export interface DecisionResult {
+  provider: DecisionConfig['provider'];
+  model: string;
+  reported_model?: string;
+  answers: Record<string, DecisionAnswer>;
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    cached_input_tokens?: number;
+  };
+}
+
+export declare class DecisionError extends Error {
+  readonly code: 'config' | 'input' | 'timeout' | 'aborted' | 'transport' | 'http' | 'response';
+  constructor(code: DecisionError['code'], message: string);
+}
+
+/** Structural validation never reads secrets or performs I/O. */
+export declare function validateDecisionConfig(value: unknown): asserts value is DecisionConfig;
+export declare function validateDecisionQuestions(
+  value: unknown,
+  provider?: DecisionConfig['provider']
+): asserts value is Record<string, DecisionQuestion>;
+
+export declare function decide(
+  config: DecisionConfig,
+  input: unknown,
+  questions: Record<string, DecisionQuestion>,
+  signal?: AbortSignal,
+  fallbackConfig?: false | { providers: [DecisionConfig] }
+): Promise<DecisionResult>;

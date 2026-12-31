@@ -187,6 +187,16 @@ describe('Proactive history compaction in answer()', () => {
     return agent;
   }
 
+  function captureStream(agent, text) {
+    jest.spyOn(agent, 'getSystemMessage').mockResolvedValue('Current host instructions');
+    return jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (_opts, consume) =>
+      consume({
+        steps: Promise.resolve([{ text, finishReason: 'stop', toolCalls: [] }]),
+        responseMessages: Promise.resolve([{ role: 'assistant', content: [{ type: 'text', text }] }]),
+      })
+    );
+  }
+
   it('should compact prior turn monologues before sending to model', async () => {
     const agent = createTestAgent();
 
@@ -213,30 +223,11 @@ describe('Proactive history compaction in answer()', () => {
       ]}
     ];
 
-    // Capture messages sent to streamText
-    let capturedMessages = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
-      capturedMessages = opts.messages;
-      return {
-        text: Promise.resolve('Mock response'),
-        steps: Promise.resolve([{ finishReason: 'stop', toolCalls: [] }]),
-        usage: Promise.resolve({ promptTokens: 100, completionTokens: 50 }),
-        response: Promise.resolve({ messages: [] })
-      };
-    });
-
-    try {
-      await agent.answer('Now tell me about extract');
-    } catch (e) {
-      // May throw due to mock, that's fine
-    }
-
-    expect(capturedMessages).not.toBeNull();
-
-    // The intermediate tool calls from turn 1 should be stripped
-    // We should have: system, user1, final_answer1, user2
-    const roles = capturedMessages.map(m => m.role);
-    expect(roles[0]).toBe('system');
+    const stream = captureStream(agent, 'Mock response');
+    expect(await agent.answer('Now tell me about extract')).toBe('Mock response');
+    const { messages: capturedMessages, instructions } = stream.mock.calls[0][0];
+    expect(instructions).toBe('Current host instructions');
+    expect(capturedMessages.map(m => m.role)).toEqual(['user', 'assistant', 'user']);
 
     // Count: prior turn intermediate tool messages should be removed
     const toolMessages = capturedMessages.filter(m => m.role === 'tool');
@@ -263,24 +254,11 @@ describe('Proactive history compaction in answer()', () => {
 
     agent.history = []; // Empty history = first turn
 
-    let capturedMessages = null;
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
-      capturedMessages = opts.messages;
-      return {
-        text: Promise.resolve('Mock response'),
-        steps: Promise.resolve([{ finishReason: 'stop', toolCalls: [] }]),
-        usage: Promise.resolve({ promptTokens: 100, completionTokens: 50 }),
-        response: Promise.resolve({ messages: [] })
-      };
-    });
-
-    try {
-      await agent.answer('First question');
-    } catch (e) { /* mock */ }
-
-    expect(capturedMessages).not.toBeNull();
-    // Should have system + user (no compaction needed on first turn)
-    expect(capturedMessages[0].role).toBe('system');
+    const stream = captureStream(agent, 'Mock response');
+    expect(await agent.answer('First question')).toBe('Mock response');
+    const { messages: capturedMessages, instructions } = stream.mock.calls[0][0];
+    expect(instructions).toBe('Current host instructions');
+    expect(capturedMessages.map(m => m.role)).toEqual(['user']);
     const userMsgs = capturedMessages.filter(m => m.role === 'user');
     expect(userMsgs.length).toBe(1);
     expect(userMsgs[0].content).toBe('First question');
@@ -305,18 +283,10 @@ describe('Proactive history compaction in answer()', () => {
     ];
     agent.history = [...fullHistory];
 
-    jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts) => {
-      return {
-        text: Promise.resolve('Answer 2'),
-        steps: Promise.resolve([{ finishReason: 'stop', toolCalls: [] }]),
-        usage: Promise.resolve({ promptTokens: 100, completionTokens: 50 }),
-        response: Promise.resolve({ messages: [
-          { role: 'assistant', content: [{ type: 'text', text: 'Answer 2' }] }
-        ]})
-      };
-    });
-
-    await agent.answer('Question 2');
+    captureStream(agent, 'Answer 2');
+    expect(await agent.answer('Question 2')).toBe('Answer 2');
+    expect(agent.history[0]).toEqual({ role: 'system', content: 'Current host instructions' });
+    expect(agent.history.filter(m => m.role === 'system')).toHaveLength(1);
 
     // this.history should contain the compacted history plus the new turn's messages
     // Prior turn intermediate monologue is stripped, but user messages and final answers preserved

@@ -111,7 +111,7 @@ describe('prepareStep wind-down behavior', () => {
     expect(result).toBeUndefined();
   });
 
-  test('first wind-down step injects userMessage with toolChoice none', async () => {
+  test('first wind-down step appends user message with toolChoice none', async () => {
     const { prepareStep, gracefulTimeoutState } = await extractCallbacks({ gracefulTimeoutBonusSteps: 4 });
 
     // Trigger timeout
@@ -119,9 +119,9 @@ describe('prepareStep wind-down behavior', () => {
 
     const result = prepareStep({ steps: [], stepNumber: 0 });
     expect(result.toolChoice).toBe('none');
-    expect(result.userMessage).toContain('TIME BUDGET EXHAUSTED');
-    expect(result.userMessage).toContain('3 step(s) remaining');
-    expect(result.userMessage).toContain('PROGRESS REPORT');
+    expect(result.messages?.at(-1)?.content).toContain('TIME BUDGET EXHAUSTED');
+    expect(result.messages?.at(-1)?.content).toContain('3 step(s) remaining');
+    expect(result.messages?.at(-1)?.content).toContain('PROGRESS REPORT');
     expect(gracefulTimeoutState.bonusStepsUsed).toBe(1);
   });
 
@@ -137,7 +137,7 @@ describe('prepareStep wind-down behavior', () => {
     // Second step (no message)
     const result = prepareStep({ steps: [], stepNumber: 1 });
     expect(result.toolChoice).toBe('none');
-    expect(result.userMessage).toBeUndefined();
+    expect(result.messages?.at(-1)?.content).toBeUndefined();
     expect(gracefulTimeoutState.bonusStepsUsed).toBe(2);
   });
 
@@ -367,14 +367,14 @@ describe('Full wind-down cycle simulation', () => {
     // Step 1: gets wrap-up message
     const step1 = prepareStep({ steps: [], stepNumber: 0 });
     expect(step1.toolChoice).toBe('none');
-    expect(step1.userMessage).toContain('TIME BUDGET EXHAUSTED');
-    expect(step1.userMessage).toContain('2 step(s) remaining');
+    expect(step1.messages?.at(-1)?.content).toContain('TIME BUDGET EXHAUSTED');
+    expect(step1.messages?.at(-1)?.content).toContain('2 step(s) remaining');
     expect(stopWhen({ steps: [] })).toBe(false); // 1 < 3
 
     // Step 2: no message
     const step2 = prepareStep({ steps: [], stepNumber: 1 });
     expect(step2.toolChoice).toBe('none');
-    expect(step2.userMessage).toBeUndefined();
+    expect(step2.messages?.at(-1)?.content).toBeUndefined();
     expect(stopWhen({ steps: [] })).toBe(false); // 2 < 3
 
     // Step 3: should trigger stop

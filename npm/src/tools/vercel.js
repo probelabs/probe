@@ -174,7 +174,7 @@ async function checkDelegateDedup(newQuery, previousQueries, model, { debug, con
 		const result = await generateText({
 			model,
 			abortSignal: parentAbortSignal ?? undefined,
-			maxTokens: 150,
+			maxOutputTokens: 150,
 			temperature: 0,
 			prompt: `You decide if a code search query is redundant given previous queries in the same session.
 
