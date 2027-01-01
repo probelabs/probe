@@ -362,3 +362,87 @@ test.each(['12k', '-1', '1.5', '0', '9007199254740992'])('rejects invalid respon
   expect(() => agentFor(undefined)).toThrow(/MAX_RESPONSE_TOKENS/);
   expect(fetch).not.toHaveBeenCalled();
 });
+
+test.each([[true, false], [false, false], [true, true], [false, true]])(
+  'the decision sees only the validated replacement, skip=%s, response recovery=%s',
+  async (skip, responseRecovery) => {
+    const corrected = JSON.stringify({text: draft});
+    const final = JSON.stringify({text: reviewed});
+    const schema = JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']});
+    const {chats, checks} = mockNetwork(() => verdict(skip ? pass : fail),
+      [null, '{"text":"broken "quote" here"}', corrected, final]);
+    const agent = agentFor(config);
+    const options = { schema, schemaRecovery: true };
+    if (responseRecovery) {
+      options.responseRecovery = {
+        readOnlyTools: [],
+        instruction: 'Use the prior results.',
+        validate: text => text === corrected || text === final,
+      };
+    }
+    expect(await agent.answer(expanded, [], options)).toBe(skip ? corrected : final);
+    if (!skip) expect(chats[3].tools).toBeUndefined();
+    expect(checks).toHaveLength(1);
+    expect(JSON.stringify(checks)).toContain(draft);
+    expect(JSON.stringify(checks)).not.toMatch(/broken|Private tool output/);
+    expect(chats).toHaveLength(skip ? 3 : 4);
+    expect(chats[2].tools).toBeUndefined();
+    expect(JSON.stringify(chats[2].messages)).toContain('Private tool output');
+    expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+    expect(agent.onCompletionCheck).toHaveBeenCalledTimes(1);
+  }
+);
+
+test('a multiline JSON correction still requires both schema validation and the host contract', async () => {
+  const text = 'Answer "here"\r\n\twith a literal \\n and more text.';
+  const valid = JSON.stringify({ text });
+  const multiline = valid.replace('\\r\\n\\t', '\r\n\t');
+  const schema = JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']});
+  const {chats, checks} = mockNetwork(() => verdict(pass), [null, '{"text":"unfinished', multiline]);
+  const agent = agentFor(config);
+  const result = await agent.answer(expanded, [], {
+    schema, schemaRecovery: true,
+    responseRecovery: { readOnlyTools: [], instruction: 'Return text.', validate: raw => raw === valid },
+  });
+  expect(result).toBe(valid);
+  expect(chats).toHaveLength(3);
+  expect(checks).toHaveLength(1);
+  expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['incomplete', '{"text":"two\nlines"'],
+  ['wrong field', '{"wrong":"two\nlines"}'],
+  ['host rejects', '{"text":"two\nlines"}'],
+])('multiline recovery rejects %s without another attempt', async (kind, response) => {
+  const {chats, checks} = mockNetwork(() => verdict(pass), [null, '{"text":"unfinished', response]);
+  const agent = agentFor(config);
+  const schema = JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']});
+  await expect(agent.answer(expanded, [], {
+    schema, schemaRecovery: true,
+    responseRecovery: {
+      readOnlyTools: [], instruction: 'Return text.',
+      validate(raw) {
+        try { JSON.parse(raw); return kind !== 'host rejects'; } catch { return false; }
+      },
+    },
+  })).rejects.toThrow(/Incomplete response/);
+  expect(chats).toHaveLength(3);
+  expect(checks).toHaveLength(0);
+  expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+});
+
+test('literal whitespace in a valid draft does not spend the recovery call', async () => {
+  const valid = JSON.stringify({ text: 'one\ntwo' });
+  const {chats, checks} = mockNetwork(() => verdict(pass), [null, '{"text":"one\ntwo"}']);
+  const agent = agentFor(config);
+  const result = await agent.answer(expanded, [], {
+    schema: JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']}),
+    schemaRecovery: true,
+    responseRecovery: { readOnlyTools: [], instruction: 'Return text.', validate: raw => raw === valid },
+  });
+  expect(result).toBe(valid);
+  expect(chats).toHaveLength(2);
+  expect(checks).toHaveLength(1);
+  expect(agent.toolImplementations.symbols.execute).toHaveBeenCalledTimes(1);
+});

@@ -379,6 +379,8 @@ export interface AnswerOptions {
     instruction: string;
     validate: (response: string, partial: string) => string | undefined;
   };
+  /** Validate structured output. Retry once on cutoff or malformed output after tool results, then apply the configured completion policy. */
+  schemaRecovery?: boolean;
   /** Additional context or constraints */
   context?: string;
   /** Maximum number of tool iterations */

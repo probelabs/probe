@@ -40,6 +40,29 @@ export function guardToolBatch(model) {
   });
 }
 
+// Some providers return a textual tool request with finishReason "stop".
+// Only inspect the answer, not tool results, quotes in prose or other JSON fields.
+// This is a rejection signal, never a parser for executable requests.
+export function isToolRequestText(raw) {
+  return matchesAnswer(raw, /^\s*(?:<tool_calls?\b|<[｜|]DSML[｜|]\s*(?:calls|invoke)\b)/i);
+}
+
+function matchesAnswer(raw, pattern) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  const fence = /^```(?:json|xml)?[ \t]*\r?\n([\s\S]*)\n```$/i.exec(trimmed);
+  // Unwrap one payload, never an explanation spanning multiple code blocks.
+  const text = fence && !/^ {0,3}```/m.test(fence[1]) ? fence[1] : trimmed;
+  if (pattern.test(text)) return true;
+  if (!text.startsWith('{')) return false;
+  try {
+    const { text: body, message, answer } = JSON.parse(text);
+    return [body, message, answer, answer?.text].some(value => typeof value === 'string' && pattern.test(value));
+  } catch {
+    return false;
+  }
+}
+
 // Only a caller with a concrete output contract can opt in. A terminal stream
 // error is not an invitation to replay the tool loop from its beginning.
 export function recoveryReason(error, result, policy) {
@@ -51,8 +74,9 @@ export function recoveryReason(error, result, policy) {
     throw error;
   }
   if (result?.lastStep?.finishReason === 'error') return 'stream-error';
-  if (result?.lastStep?.finishReason === 'stop' && !policy.validate(result.finalText)) {
-    return 'incomplete-output';
+  if (result?.lastStep?.finishReason === 'stop') {
+    if (isToolRequestText(result.finalText)) return 'tools-disabled';
+    if (!policy.validate(result.finalText)) return 'incomplete-output';
   }
 }
 
@@ -66,15 +90,24 @@ function relevantReads(options, policy, messages, firstRead) {
   const servers = new Set();
   for (const message of messages.slice(options.messages.length)) {
     if (message.role !== 'tool' || !Array.isArray(message.content)) continue;
-    for (const { type, toolName, output } of message.content) {
-      if (type !== 'tool-result' || !allowed.includes(toolName) ||
-          !output || output.type?.startsWith('error') || !validRead(output.value)) continue;
+    for (const part of message.content) {
+      const { toolName } = part;
+      if (!allowed.includes(toolName) || !successfulResult(part)) continue;
       used.add(toolName);
       const server = options.tools[toolName]?.mcpServerName;
       if (server) servers.add(server);
     }
   }
   return allowed.filter(name => used.has(name) || servers.has(options.tools[name]?.mcpServerName));
+}
+
+function successfulResult(part) {
+  return part.type === 'tool-result' && part.output && !part.output.type?.startsWith('error') &&
+    validRead(part.output.value);
+}
+
+export function hasCompletedResult(messages) {
+  return messages?.some(m => m.role === 'tool' && Array.isArray(m.content) && m.content.some(successfulResult));
 }
 
 function validRead(output) {
@@ -165,6 +198,10 @@ export function recoveryOptions(options, policy, messages, reason, firstRead = f
       maxRetries: 0,
     },
     accepted,
+    // The fallback sentinel can still conform to a permissive JSON schema.
+    usable(text) {
+      return !matchesAnswer(text, /^\s*INCOMPLETE\b/i) && !isToolRequestText(text) && policy.validate(text);
+    },
     finalEvidence(errorReason, starts) {
       if (rejected) return;
       if (errorReason === 'tools-disabled' && starts === 1) return readEvidence;
