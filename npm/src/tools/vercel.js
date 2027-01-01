@@ -174,7 +174,8 @@ async function checkDelegateDedup(newQuery, previousQueries, model, { debug, con
 		const result = await generateText({
 			model,
 			abortSignal: parentAbortSignal ?? undefined,
-			maxOutputTokens: 150,
+			// The one-line decision can share its output budget with reasoning.
+			maxOutputTokens: 1024,
 			temperature: 0,
 			prompt: `You decide if a code search query is redundant given previous queries in the same session.
 
@@ -210,6 +211,10 @@ Examples:
 - Prev: "search dedup" (no results) → New: "previousSearches Map" → rewrite|Searching for implementation detail instead of concept|previousSearches OR searchKey`
 		});
 
+		// Never block a search or change its query on a partial decision.
+		if (result.finishReason !== 'stop') {
+			return { action: 'allow', reason: 'incomplete dedup decision', error: 'dedup_incomplete' };
+		}
 		const line = result.text.trim().split('\n')[0];
 		const parts = line.split('|');
 		const action = (parts[0] || '').toLowerCase().trim();
