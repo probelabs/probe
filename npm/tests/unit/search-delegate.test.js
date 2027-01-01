@@ -55,6 +55,42 @@ describe('searchDelegate behavior', () => {
     jest.clearAllMocks();
   });
 
+  test('keeps code, top skipped paths and pagination without replaying the full skipped file table', async () => {
+    const code = 'File: main.go\n42  func find() {}\n\nLimits applied:\n  Max tokens: 500\n\n' +
+      'Skipped files due to limits: 1000\n\nRemaining files not shown:\n';
+    const rows = Array.from({ length: 300 }, (_, i) => `  project/path ${i}.go <3> <5>`);
+    const tail = '\n\n💡 Hint: <uniq> = unique search terms matched, <all> = total match blocks\n\n' +
+      '💡 More results may be available. Re-run with session: "s" and nextPage: true.\n';
+    const result = code + rows.join('\n') + tail;
+    mockSearch.mockResolvedValueOnce(result);
+    const tool = searchTool({ searchDelegate: false });
+    const response = await tool.execute({ query: 'find', maxTokens: 500 });
+    expect(response).toBe(code + rows.slice(0, 10).join('\n') + '\n  … 290 more skipped paths omitted.' + tail);
+    expect(mockSearch).toHaveBeenCalledWith(expect.objectContaining({ maxTokens: 500 }));
+    expect(mockDelegate).not.toHaveBeenCalled();
+
+    const shortPage = code + rows.slice(0, 3).join('\n') + tail;
+    mockSearch.mockResolvedValueOnce(shortPage);
+    expect(await tool.execute({ query: 'find', nextPage: true })).toBe(shortPage);
+
+    mockSearch.mockResolvedValueOnce(result);
+    expect(await searchTool({ outline: true }).execute({ query: 'find' })).toBe(result);
+    mockSearch.mockResolvedValueOnce(result);
+    mockDelegate.mockRejectedValueOnce(new Error('boom'));
+    expect(await searchTool({ searchDelegate: true }).execute({ query: 'find' })).toBe(response);
+  });
+
+  test('leaves unrecognized output and matching code that mentions the footer unchanged', async () => {
+    const rows = '  path.go <1> <1>\n'.repeat(40);
+    const footer = '\nRemaining files not shown:\n' + rows + '\n💡 Hint: <uniq> = unique search terms matched';
+    for (const output of ['matched source' + footer, '\nSkipped files due to limits: 40\n' +
+      footer.replace('  path.go', 'actual source'), 'No results found.']) {
+      mockSearch.mockResolvedValueOnce(output);
+      const response = await searchTool({ searchDelegate: false }).execute({ query: 'find' });
+      expect(response).toBe(output);
+    }
+  });
+
   test('records dedup failure details in span attributes instead of masking them', async () => {
     mockCreateLanguageModel.mockResolvedValue({});
     mockGenerateText.mockRejectedValue(new Error('503 model overloaded'));
