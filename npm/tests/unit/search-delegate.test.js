@@ -10,7 +10,7 @@ const mockGenerateText = jest.fn();
 const mockCreateLanguageModel = jest.fn();
 
 // Mock the 'ai' package for tool wrapper
-jest.mock('ai', () => ({
+jest.unstable_mockModule('ai', () => ({
   tool: jest.fn((config) => ({
     name: config.name,
     description: config.description,
@@ -88,6 +88,27 @@ describe('searchDelegate behavior', () => {
       mockSearch.mockResolvedValueOnce(output);
       const response = await searchTool({ searchDelegate: false }).execute({ query: 'find' });
       expect(response).toBe(output);
+    }
+  });
+
+  test.each([
+    ['length', 'block|same concept', 2],
+    ['length', 'rewrite|too broad|partial', 2],
+    ['stop', 'block|same concept', 1],
+    ['stop', 'rewrite|narrow|betterQuery', 2],
+    ['stop', 'allow|different concept', 2],
+  ])('handles dedup %s for %s without acting on incomplete advice', async (finishReason, text, calls) => {
+    mockCreateLanguageModel.mockResolvedValue({});
+    mockGenerateText.mockResolvedValueOnce({ finishReason, text });
+    mockDelegate.mockResolvedValue(JSON.stringify({ targets: ['a.js#foo'] }));
+    const tool = searchTool({ searchDelegate: true, cwd: '/workspace', allowedFolders: ['/workspace'], model: 'test', provider: 'openai' });
+    await tool.execute({ query: 'search dedup', path: '.' });
+    await tool.execute({ query: 'previousSearches Map', path: '.' });
+    expect(mockGenerateText).toHaveBeenCalledWith(expect.objectContaining({ maxOutputTokens: 1024 }));
+    expect(mockDelegate).toHaveBeenCalledTimes(calls);
+    if (calls === 2) {
+      const query = text.endsWith('betterQuery') ? 'betterQuery' : '"previousSearches" Map';
+      expect(mockDelegate.mock.calls[1][0].task).toContain(`<question>${query}</question>`);
     }
   });
 
