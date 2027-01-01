@@ -356,7 +356,17 @@ fn handle_search(params: SearchParams) -> Result<()> {
         } else {
             // Check if results are empty because all were filtered by session cache
             let cached_skipped = limited_results.cached_blocks_skipped.unwrap_or(0);
-            if cached_skipped > 0 {
+            if let (Some(skipped), Some(limits)) = (
+                limited_results.skipped_files.first(),
+                limited_results.limits_applied.as_ref(),
+            ) {
+                probe_code::search::search_output::print_omitted_match(
+                    skipped,
+                    &params.format,
+                    params.dry_run,
+                    limits,
+                );
+            } else if cached_skipped > 0 {
                 // All results were already seen - show clear exhaustion signal
                 println!(
                     "{} {}",

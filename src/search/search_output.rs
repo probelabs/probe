@@ -567,6 +567,68 @@ fn escape_xml(s: &str) -> String {
         .replace("'", "&apos;")
 }
 
+/// Limits apply to full blocks before rendering. Surface one actual match when
+/// the first block didn't fit, without repeating the search or raising its budget.
+pub fn print_omitted_match(
+    result: &SearchResult,
+    format: &str,
+    dry_run: bool,
+    limits: &probe_code::models::SearchLimits,
+) {
+    // Keep searchAll's end-of-page marker so it won't request this page again.
+    println!("Matches skipped by search limits. No matching code blocks found within budget.");
+    let Some(offsets) = &result.matched_lines else {
+        return;
+    };
+    // In a mixed query, prefer the most specific hits over the first common
+    // word. Only consider lines the search engine actually marked as matches.
+    let keywords: Vec<_> = result
+        .matched_keywords
+        .iter()
+        .flatten()
+        .map(|term| term.trim_matches('"').to_lowercase())
+        .collect();
+    let Some((offset, line)) = result
+        .code
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| offsets.binary_search(i).is_ok())
+        .max_by_key(|(i, line)| {
+            let lower = line.to_lowercase();
+            let score: usize = keywords
+                .iter()
+                .filter(|term| lower.contains(*term))
+                .map(String::len)
+                .sum();
+            (score, std::cmp::Reverse(*i))
+        })
+    else {
+        return;
+    };
+    let number = result.lines.0 + offset;
+    let location = format!("{}:{number}", result.file);
+    if !dry_run && matches!(format, "outline" | "outline-xml") {
+        let preview = if format == "outline-xml" {
+            format!(
+                "<matches>\n<file path=\"{}\">\n{number:4} {}\n</file>\n</matches>",
+                escape_xml(&result.file),
+                escape_xml(line)
+            )
+        } else {
+            format!("{location}  {line}")
+        };
+        if limits.max_bytes.is_none_or(|max| preview.len() <= max)
+            && limits
+                .max_tokens
+                .is_none_or(|max| crate::search::search_tokens::count_tokens(&preview) <= max)
+        {
+            println!("{preview}");
+            return;
+        }
+    }
+    println!("Use probe extract {location} for context.");
+}
+
 /// Format and print search results in JSON format
 fn format_and_print_json_results(
     results: &[&SearchResult],
