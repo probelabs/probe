@@ -201,16 +201,23 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
 ### How do I limit token usage?
 
-```bash
-# CLI
-probe search "auth" ./ --max-tokens 8000
+Limit how many tokens a search returns with `probe search "auth" ./ --max-tokens 8000`.
 
-# SDK
+To limit model output, set `MAX_RESPONSE_TOKENS` or pass `--max-response-tokens` to the agent CLI. In the SDK, pass the same limit as `maxResponseTokens`.
+
+```javascript
 const agent = new ProbeAgent({
   path: './src',
-  maxResponseTokens: 4096
+  maxResponseTokens: 65536
 });
 ```
+
+Supply a positive integer. The CLI or SDK option overrides the environment.
+Unset both to use the SDK adapter and provider defaults. This replaces the
+previous name-based defaults, so set an explicit value if you need a predictable ceiling.
+Each generation has its own allowance, including tool calls, delegated agents
+and completion reviews. Provider limits still apply. Tool result truncation
+uses a separate setting, `PROBE_MAX_OUTPUT_TOKENS`.
 
 ### Can Probe edit my code?
 

@@ -205,7 +205,7 @@ function parseArgs() {
     } else if (arg === '--max-iterations' && i + 1 < args.length) {
       config.maxIterations = parseInt(args[++i], 10);
     } else if (arg === '--max-response-tokens' && i + 1 < args.length) {
-      config.maxResponseTokens = parseInt(args[++i], 10);
+      config.maxResponseTokens = Number(args[++i]);
     } else if (arg === '--trace-file' && i + 1 < args.length) {
       config.traceFile = args[++i];
     } else if (arg === '--trace-remote' && i + 1 < args.length) {

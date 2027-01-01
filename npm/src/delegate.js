@@ -384,6 +384,7 @@ export async function delegate({
 	provider = null,
 	model = null,
 	providerHeaders = null,
+	maxResponseTokens,
 	enableBash = false,
 	bashConfig = null,
 	allowEdit = false,
@@ -488,6 +489,7 @@ export async function delegate({
 			disableMermaidValidation: true,  // Faster processing
 			disableJsonValidation: true,     // Simpler responses
 			maxIterations: remainingIterations,
+			maxResponseTokens,
 			debug,
 			tracer: tracer && typeof tracer.createChildTracer === 'function'
 				? tracer.createChildTracer(sessionId, { agentKind: 'delegate' })

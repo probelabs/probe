@@ -279,6 +279,7 @@ function buildLLMCall(configOptions) {
 
     return delegate({
       concurrencyLimiter: configOptions.concurrencyLimiter,
+      maxResponseTokens: configOptions.getMaxResponseTokens?.(),
       task,
       disableTools: true,
       maxIterations: 1,
