@@ -311,7 +311,15 @@ test.each([
 
 test.each(['length', 'error'])('inline review ending in %s keeps the draft without replay', async reason => {
   mockNetwork(() => verdict(fail));
-  const agent = agentFor(config);
+  const fields = {};
+  const agent = agentFor(config, { tracer: {
+    addEvent() {}, recordEvent() {},
+    async withSpan(name, run, attrs, onResult) {
+      const result = await run();
+      if (name === 'ai.request') onResult({ setAttributes: values => Object.assign(fields, attrs, values) }, result);
+      return result;
+    }
+  } });
   const onStream = jest.fn();
   const stream = jest.spyOn(agent, 'streamTextWithRetryAndFallback').mockImplementation(async (opts, consume) => {
     const steps = [{ finishReason: 'stop', text: draft, toolCalls: [] }];
@@ -326,6 +334,9 @@ test.each(['length', 'error'])('inline review ending in %s keeps the draft witho
     return consume({ steps: [...steps, partial], responseMessages: [{ role: 'assistant', content: reviewed }] });
   });
   expect(await agent.answer(expanded, [], { onStream })).toBe(draft);
+  if (reason === 'length') expect(fields).toMatchObject({
+    'ai.phase': 'inline-review', 'ai.generation_count': 2, 'ai.length_count': 1, 'ai.finish_reason': 'length',
+  });
   expect(stream).toHaveBeenCalledTimes(1);
   expect(onStream.mock.calls.flat()).toEqual([draft]);
   expect(JSON.stringify(agent.history)).not.toContain(reviewed);

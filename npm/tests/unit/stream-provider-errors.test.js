@@ -22,6 +22,33 @@ describe('SDK errors during stream consumption', () => {
   const chunk = (text, finish_reason = null) => ({ id: 't', model: 'test', created: 1,
     choices: [{ index: 0, delta: { content: text }, finish_reason }] });
 
+  function requestSpans() {
+    const spans = [];
+    agent.tracer = {
+      addEvent() {}, recordEvent() {}, recordJsonValidationEvent() {},
+      async withSpan(name, run, attrs, onResult) {
+        const result = await run();
+        if (name === 'ai.request') {
+          const fields = { ...attrs };
+          onResult({ setAttributes: values => Object.assign(fields, values) }, result);
+          spans.push(fields);
+        }
+        return result;
+      }
+    };
+    return spans;
+  }
+
+  test('reports the final SDK reason without forwarding raw finish strings or inventing a limit', async () => {
+    const spans = requestSpans();
+    fetch.mockResolvedValueOnce(sse([chunk('Done', 'private-marker')]));
+    await expect(agent.answer('question')).resolves.toBe('Done');
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({ 'ai.finish_reason': 'other', 'ai.generation_count': 1, 'ai.length_count': 0 });
+    expect(spans[0]).not.toHaveProperty('max_tokens');
+    expect(JSON.stringify(spans)).not.toContain('private-marker');
+  });
+
   test.each([412, 429])('retains HTTP %i even if the SDK throws a no-output error', async status => {
     fetch.mockImplementation(async () => new Response(JSON.stringify({
       error: { message: 'Unavailable', type: 'error', code: 'test' }
@@ -136,6 +163,8 @@ describe('SDK errors during stream consumption', () => {
       sample: tool({ description: 'Read fixture', inputSchema: jsonSchema({type: 'object', properties:{}}), execute })
     });
     const schema = JSON.stringify({type: 'object', properties: {score: {type: 'number'}}, required: ['score']});
+    const spans = requestSpans();
+    agent.maxResponseTokens = 65536;
     const passes = [];
     agent.diagnostics = {onPass: ({purpose}) => passes.push(purpose)};
     const validate = jest.fn(text => text === '{"score":1}' ? text : undefined);
@@ -155,6 +184,17 @@ describe('SDK errors during stream consumption', () => {
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(passes).toEqual(['answer','length-retry']);
+    expect(spans[0]).toMatchObject({
+      'ai.phase': 'answer', 'max_tokens': 65536, 'ai.generation_count': 2,
+      'ai.length_count': 1, 'ai.finish_reason': 'length'
+    });
+    if (mode !== 'http') {
+      expect(spans[1]).toMatchObject({
+        'ai.phase': 'length-retry', 'max_tokens': 65536, 'ai.generation_count': 1,
+        'ai.length_count': mode.endsWith('length') ? 1 : 0,
+      });
+      expect(spans[1]).not.toHaveProperty(['ai.input']);
+    }
     const original = JSON.parse(fetch.mock.calls[1][1].body);
     const retry = JSON.parse(fetch.mock.calls[2][1].body);
     expect(retry.messages.slice(0,-1)).toEqual(original.messages);
@@ -168,9 +208,18 @@ describe('SDK errors during stream consumption', () => {
   ])('keeps a validated draft if the review is truncated or invalid (%s)', async (reason, review) => {
     agent.completionPrompt = 'Double check the answer';
     const schema = JSON.stringify({type:'object', properties:{score:{type:'number'}}, required:['score']});
+    const spans = requestSpans();
     fetch.mockImplementationOnce(async () => sse([chunk('{"score":1}', 'stop')]))
-      .mockImplementationOnce(async () => sse([chunk(review, reason)]));
+      .mockImplementationOnce(async () => sse([{
+        ...chunk(review, reason), usage: { prompt_tokens: 21, completion_tokens: 13, total_tokens: 34 }
+      }]));
     await expect(agent.answer('question', [], {schema, schemaRecovery:true})).resolves.toBe('{"score":1}');
+    expect(spans).toHaveLength(2);
+    expect(spans[1]).toMatchObject({
+      'ai.phase': 'completion', 'ai.generation_count': 1, 'ai.finish_reason': reason,
+      'ai.length_count': reason === 'length' ? 1 : 0, 'ai.peak_output_tokens': 13
+    });
+    expect(spans[1]).not.toHaveProperty(['ai.output']);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 

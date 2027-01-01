@@ -5130,8 +5130,47 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             };
           }
           let recoveryRequest;
-          const executeStream = async () => {
-            this._observe('onPass', { purpose: recoveredResponse ? 'response-recovery' : recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer' });
+          // One stream may include multiple generations. Keep only bounded
+          // aggregates on the span, even if a later step succeeds after a cutoff.
+          const traceRequest = (phase, run) => {
+            if (!this.tracer) return run();
+            const primary = phase === 'answer' || phase === 'schema-repair';
+            return this.tracer.withSpan('ai.request', run, {
+              'ai.model': this.model,
+              'ai.provider': this.clientApiProvider || 'auto',
+              'ai.phase': phase,
+              ...(maxResponseTokens != null && { 'max_tokens': maxResponseTokens }),
+              ...(primary && {
+                'ai.input': truncateForSpan(message, 4096),
+                'ai.input_length': message.length,
+                'max_steps': maxIterations,
+                'temperature': this.temperature,
+                'message_count': currentMessages.length
+              })
+            }, (span, result) => {
+              const steps = result?.steps ?? [];
+              const finish = steps.at(-1)?.finishReason;
+              const text = result?.finalText || '';
+              const peak = steps.reduce((max, step) => {
+                const tokens = step.usage?.outputTokens ?? step.usage?.completionTokens;
+                return Number.isSafeInteger(tokens) ? Math.max(max, tokens) : max;
+              }, -1);
+              span.setAttributes({
+                ...(primary && beforeInlineReview && { 'ai.phase': 'inline-review' }),
+                'ai.generation_count': steps.length,
+                'ai.length_count': steps.filter(s => s.finishReason === 'length').length,
+                ...(steps.length && { 'ai.finish_reason': ['stop', 'length', 'tool-calls', 'content-filter', 'error'].includes(finish) ? finish : 'other' }),
+                ...(peak >= 0 && { 'ai.peak_output_tokens': peak }),
+                ...(primary && { 'ai.output': truncateForSpan(text), 'ai.output_length': text.length })
+              });
+            });
+          };
+          const executeStream = () => {
+            const purpose = recoveredResponse ? 'response-recovery' : recoveryRequest ? 'length-retry' : options._schemaFormatted ? 'schema-repair' : 'answer';
+            this._observe('onPass', { purpose });
+            return traceRequest(purpose, runStream);
+          };
+          const runStream = async () => {
             return await this.streamTextWithRetryAndFallback(recoveryRequest ?? streamOptions, async (result) => {
               this.events.on('toolCall', onToolCall);
 
@@ -5191,7 +5230,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 }
 
                 // onStepEnd records each call. SDK 7 result.usage sums those same steps.
-                return { finalText, result, lastStep: steps?.at(-1) };
+                return { finalText, result, steps, lastStep: steps?.at(-1) };
               } finally {
                 // Clean up graceful timeout timers
                 if (gracefulTimeoutId) clearTimeout(gracefulTimeoutId);
@@ -5275,29 +5314,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             return corrected;
           };
 
-          let aiResult;
-          if (this.tracer) {
-            const inputPreview = truncateForSpan(message, 4096);
-
-            aiResult = await this.tracer.withSpan('ai.request', executeAIRequest, {
-              'ai.model': this.model,
-              'ai.provider': this.clientApiProvider || 'auto',
-              'ai.input': inputPreview,
-              'ai.input_length': message.length,
-              'max_steps': maxIterations,
-              ...(maxResponseTokens != null && { 'max_tokens': maxResponseTokens }),
-              'temperature': this.temperature,
-              'message_count': currentMessages.length
-            }, (span, result) => {
-              const text = result?.finalText || '';
-              span.setAttributes({
-                'ai.output': truncateForSpan(text),
-                'ai.output_length': text.length
-              });
-            });
-          } else {
-            aiResult = await executeAIRequest();
-          }
+          let aiResult = await executeAIRequest();
 
           const policy = lengthPolicy;
           // A normal stop can still contain malformed JSON. Only regenerate it
@@ -5490,10 +5507,13 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
 
             try {
               this._observe('onPass', { purpose: 'completion' });
-              const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
-              const cpStep = await cpResult.finalStep;
-              const cpFinalText = cpStep?.text ?? await cpResult.text;
-              if (reviewStreamError) throw new Error('Completion review stream failed');
+              const { cpResult, cpStep, cpFinalText } = await traceRequest('completion', async () => {
+                const cpResult = await this.streamTextWithRetryAndFallback(completionStreamOptions);
+                const cpStep = await cpResult.finalStep;
+                const cpFinalText = cpStep?.text ?? await cpResult.text;
+                if (reviewStreamError) throw new Error('Completion review stream failed');
+                return { cpResult, cpStep, cpFinalText, steps: cpStep ? [cpStep] : [] };
+              });
 
               // Only commit an accepted review to the conversation.
               if (usableReview(cpFinalText, cpStep)) {
