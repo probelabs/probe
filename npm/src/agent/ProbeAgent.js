@@ -444,13 +444,12 @@ export class ProbeAgent {
     this.governedCodexTransport = options.governedCodexTransport || 'mcp-server-v1';
     this.governedCodexBin = options.codexBin ?? options.codexPath;
     this.governedCodexSha256 = options.codexSha256;
-    this.maxResponseTokens = options.maxResponseTokens || (() => {
-      const val = parseInt(process.env.MAX_RESPONSE_TOKENS || '0', 10);
-      if (isNaN(val) || val < 0 || val > 200000) {
-        return null;
-      }
-      return val || null;
-    })();
+    const responseBudget = process.env.MAX_RESPONSE_TOKENS?.trim();
+    this.maxResponseTokens = options.maxResponseTokens ?? (responseBudget ? Number(responseBudget) : undefined);
+    if (this.maxResponseTokens !== undefined &&
+        (!Number.isSafeInteger(this.maxResponseTokens) || this.maxResponseTokens <= 0)) {
+      throw new RangeError('maxResponseTokens / MAX_RESPONSE_TOKENS must be a positive integer');
+    }
     this.maxIterations = options.maxIterations || null;
     this.disableMermaidValidation = !!options.disableMermaidValidation;
     this.disableJsonValidation = !!options.disableJsonValidation;
@@ -1156,6 +1155,8 @@ export class ProbeAgent {
       providerHeaders: this.providerHeaders,
       searchDelegateProvider: this.searchDelegateProvider,
       searchDelegateModel: this.searchDelegateModel,
+      // Tools can outlive a single turn when a host reuses this session.
+      getMaxResponseTokens: () => this.maxResponseTokens,
       delegationManager: this.delegationManager,  // Per-instance delegation limits
       parentAbortSignal: this._abortController.signal,  // Propagate cancellation to delegations
       // Timeout settings for delegate subagents to inherit
@@ -2204,7 +2205,7 @@ export class ProbeAgent {
   /**
    * Build providerOptions for native thinking/reasoning based on thinkingEffort setting.
    * Maps effort levels to provider-specific parameters.
-   * @param {number} maxResponseTokens - Current max response tokens for budget calculation
+   * @param {number} [maxResponseTokens] - Current max response tokens for budget calculation
    * @param {string} [sdkProvider] - Provider identifier from the actual AI SDK model.
    * @returns {Object|undefined} providerOptions object or undefined if thinking is off
    * @private
@@ -2689,8 +2690,6 @@ export class ProbeAgent {
       provider: 'bedrock', model: modelName, apiKey, accessKeyId, secretAccessKey, sessionToken, region, baseURL, ...(this.providerHeaders && { headers: this.providerHeaders })
     });
     this.model = modelName || DEFAULT_MODELS.bedrock;
-    // Ergo's completion budget includes its reasoning tokens.
-    if (isErgoProfile(this.model)) this.maxResponseTokens ??= 8192;
     this.apiType = 'bedrock';
 
     if (this.debug) {
@@ -4351,15 +4350,8 @@ Follow these instructions carefully:
         console.log(`[DEBUG] Agent tools registered (${toolNames.length}): ${toolNames.join(', ')}`);
       }
 
-      let maxResponseTokens = this.maxResponseTokens;
-      if (!maxResponseTokens) {
-        maxResponseTokens = 4000;
-        if (this.model && this.model.includes('opus') || this.model && this.model.includes('sonnet') || this.model && this.model.startsWith('gpt-4') || this.model && this.model.startsWith('gpt-5')) {
-          maxResponseTokens = 8192;
-        } else if (this.model && this.model.startsWith('gemini')) {
-          maxResponseTokens = 32000;
-        }
-      }
+      // Leave the default to the AI SDK adapter and the selected provider.
+      const { maxResponseTokens } = this;
 
       // Track whether completionPrompt has been injected into the loop
       let completionPromptInjected = false;
@@ -5293,7 +5285,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               'ai.input': inputPreview,
               'ai.input_length': message.length,
               'max_steps': maxIterations,
-              'max_tokens': maxResponseTokens,
+              ...(maxResponseTokens != null && { 'max_tokens': maxResponseTokens }),
               'temperature': this.temperature,
               'message_count': currentMessages.length
             }, (span, result) => {

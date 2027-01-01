@@ -805,6 +805,7 @@ export const searchTool = (options = {}) => {
 				});
 
 				const runDelegation = () => delegate({
+					maxResponseTokens: options.getMaxResponseTokens?.(),
 					concurrencyLimiter: options.concurrencyLimiter,
 					task: delegateTask,
 					debug,
@@ -1271,6 +1272,7 @@ export const delegateTool = (options = {}) => {
 			}
 
 			const result = await delegate({
+				maxResponseTokens: options.getMaxResponseTokens?.(),
 				concurrencyLimiter: options.concurrencyLimiter,
 				task,
 				timeout: effectiveTimeout,
@@ -1357,6 +1359,7 @@ export const analyzeAllTool = (options = {}) => {
 				const effectiveWorkspaceRoot = workspaceRoot || options.cwd || (options.allowedFolders && options.allowedFolders[0]);
 
 				const result = await analyzeAll({
+					maxResponseTokens: options.getMaxResponseTokens?.(),
 					concurrencyLimiter: options.concurrencyLimiter,
 					question,
 					path: searchPath,

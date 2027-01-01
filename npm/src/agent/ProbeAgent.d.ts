@@ -29,6 +29,8 @@ export const ENGINE_ACTIVITY_TIMEOUT_MAX: number;
  * Configuration options for creating a ProbeAgent instance
  */
 export interface ProbeAgentOptions {
+  /** Maximum generated tokens per turn, overriding MAX_RESPONSE_TOKENS. Omit both for SDK defaults. */
+  maxResponseTokens?: number;
   /** Sampling temperature for agent turns. Defaults to 1, including on retries. */
   temperature?: number;
   /** Optional OpenAI or OpenAI-compatible chat tier. May affect pricing. */
@@ -423,6 +425,7 @@ export interface CloneOptions {
  * ProbeAgent class - AI-powered code exploration and interaction
  */
 export declare class ProbeAgent {
+  maxResponseTokens?: number;
   static readonly skillBundleVersion: 1;
   static installPlugin(options: {
     name: string;

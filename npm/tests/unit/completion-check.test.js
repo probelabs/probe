@@ -16,7 +16,7 @@ const verdict = (brief = pass) => Response.json({
 beforeEach(() => {
   jest.replaceProperty(process, 'env', {
     ...process.env, NODE_ENV: 'development', USE_MOCK_AI: 'false',
-    OPENAI_API_KEY: 'fixture', OPENAI_API_URL: 'http://127.0.0.1:1/v1', TEST_DECISION_KEY: 'test-only',
+    MAX_RESPONSE_TOKENS: '', OPENAI_API_KEY: 'fixture', OPENAI_API_URL: 'http://127.0.0.1:1/v1', TEST_DECISION_KEY: 'test-only',
   });
   jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network call'));
 });
@@ -332,6 +332,35 @@ test.each(['length', 'error'])('inline review ending in %s keeps the draft witho
   expect(agent.onCompletionCheck).toHaveBeenCalledWith(expect.objectContaining({
     review: reason === 'error' ? 'error' : 'rejected',
   }));
+});
+
+test.each([
+  ['accounts/fireworks/models/deepseek-v4p1-flash-1214', '', undefined, undefined],
+  ['accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast', '65536', undefined, 65536],
+  ['gemini-fixture', '', undefined, undefined],
+  ['gpt-4-fixture', '', undefined, undefined],
+  ['fixture', '65536', 8192, 8192],
+  ['fixture', '393216', undefined, 393216],
+])('serializes the response budget for %s (env %s, option %s)', async (model, env, maxResponseTokens, expected) => {
+  process.env.MAX_RESPONSE_TOKENS = env;
+  const { chats } = mockNetwork(() => verdict(), [null, draft, reviewed]);
+  const agent = agentFor(undefined, { model, maxResponseTokens });
+  expect(await agent.answer(expanded)).toBe(reviewed);
+  expect(chats).toHaveLength(3);
+  for (const body of chats) {
+    if (expected === undefined) {
+      expect(body).not.toHaveProperty('max_tokens');
+      expect(body).not.toHaveProperty('max_completion_tokens');
+    } else {
+      expect(body.max_tokens ?? body.max_completion_tokens).toBe(expected);
+    }
+  }
+});
+
+test.each(['12k', '-1', '1.5', '0', '9007199254740992'])('rejects invalid response budget %s', value => {
+  process.env.MAX_RESPONSE_TOKENS = value;
+  expect(() => agentFor(undefined)).toThrow(/MAX_RESPONSE_TOKENS/);
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 test.each([[true, false], [false, false], [true, true], [false, true]])(
