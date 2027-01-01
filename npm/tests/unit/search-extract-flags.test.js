@@ -47,6 +47,7 @@ jest.unstable_mockModule('util', () => ({
 
 jest.unstable_mockModule(utilsModulePath, () => ({
   getBinaryPath: mockGetBinaryPath,
+  getCleanEnv: () => ({}),
   buildCliArgs: mockBuildCliArgs,
   escapeString: (value) => value
 }));
@@ -87,6 +88,14 @@ describe('search/extract format and lsp flags', () => {
 
     const [, args] = mockExecFile.mock.calls[0];
     expect(args).toEqual(expect.arrayContaining(['--format', 'outline', '--lsp']));
+    expect(args.slice(args.indexOf('--max-tokens'), args.indexOf('--max-tokens') + 2)).toEqual(['--max-tokens', '100']);
+  });
+
+  test('the raw search library preserves the full CLI path list', async () => {
+    const stdout = 'matches\nSkipped files due to limits: 30\n\nRemaining files not shown:\n' +
+      '  source.go <1> <1>\n'.repeat(30) + '\n💡 Hint: <uniq> = unique search terms matched';
+    mockExecFile.mockResolvedValue({ stdout, stderr: '' });
+    expect(await search({ path: '/repo', query: 'needle', maxTokens: 100 })).toBe(stdout);
   });
 
   test('extract passes --format and --lsp together', async () => {

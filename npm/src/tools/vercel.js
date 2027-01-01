@@ -483,6 +483,23 @@ The "searches" field helps the caller understand what was attempted.
 </output-rules>`;
 }
 
+// The CLI budgets matching code, then appends a ranked path for every skipped file.
+// Keep a few leads for follow-up searches without replaying hundreds of paths per turn.
+function compactSearchFooter(output) {
+	if (typeof output !== 'string') return output;
+	const marker = '\nRemaining files not shown:\n';
+	const start = output.lastIndexOf(marker);
+	if (start < 0 || !/\nSkipped files due to limits: \d+\n$/.test(output.slice(0, start))) return output;
+	const end = output.indexOf('\n\n💡 Hint: <uniq>', start);
+	if (end < 0) return output;
+
+	const rows = output.slice(start + marker.length, end).split('\n');
+	const preview = 10;
+	if (rows.length <= preview || !rows.every(row => /^  .+ <\d+> <\d+>$/.test(row))) return output;
+	return output.slice(0, start + marker.length) + rows.slice(0, preview).join('\n') +
+		`\n  … ${rows.length - preview} more skipped paths omitted.` + output.slice(end);
+}
+
 /**
  * Search tool generator
  * 
@@ -608,7 +625,8 @@ export const searchTool = (options = {}) => {
 				if (debug) {
 					console.error(`Executing search with query: "${searchQuery}", path: "${searchPath}", exact: ${exact ? 'true' : 'false'}, language: ${language || 'all'}, session: ${sessionId || 'none'}`);
 				}
-				return await search(searchOptions);
+				const result = await search(searchOptions);
+				return outline ? result : compactSearchFooter(result);
 			};
 
 			if (!searchDelegate) {
