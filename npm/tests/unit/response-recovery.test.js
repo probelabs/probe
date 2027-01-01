@@ -66,8 +66,9 @@ function fixture(events, reads = [], enabled = true) {
     seen.push(file);
     return 'checked ' + file;
   };
-  const run = (overrides = {}) =>
+  const run = (overrides = {}, onStream) =>
     agent.answer('Read A.js and summarize.', [], {
+      onStream,
       schema: JSON.stringify({
         type: 'object',
         properties: { text: { type: 'string' } },
@@ -395,3 +396,117 @@ test('a transient provider failure after a write does not replay the tool loop',
   expect(execute).toHaveBeenCalledTimes(1);
   expect(requests).toHaveLength(2);
 });
+
+const markup = '\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="write">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>';
+
+test.each([markup, JSON.stringify({ text: markup }), '```json\n' + JSON.stringify({ answer: { text: markup } }) + '\n```'])(
+  'a text tool request after a receipt is rejected even by a permissive contract (%s)',
+  async text => {
+    const { agent, run, requests, seen } = fixture([first, text, valid], ['symbols']);
+    const stream = jest.fn();
+    const result = await run({ validate: () => true }, stream);
+    expect(result).toBe(valid);
+    expect(requests).toHaveLength(3);
+    expect(requests[2].tools).toBeUndefined();
+    expect(requests[2].messages.at(-1).content).toContain('rejected');
+    expect(requests[2].messages.find(m => m.role === 'tool').content).toBe('checked A.js');
+    expect(JSON.stringify([agent.history, requests[2], stream.mock.calls])).not.toContain('DSML');
+    expect(seen).toEqual(['A.js']);
+  },
+);
+
+test.each([true, false])('one final synthesis after a verified read and a textual tool request (first=%s)', async firstRead => {
+  const prior = firstRead ? [] : [first];
+  const { agent, run, requests, seen } = fixture([...prior, bad, call('symbols', 'B.js'), markup, valid], ['symbols']);
+  const execute = mockBridge(agent);
+  expect(await run()).toBe(valid);
+  expect(requests).toHaveLength(prior.length + 4);
+  expect(requests.at(-1).tools).toBeUndefined();
+  expect(JSON.stringify(requests.at(-1))).not.toContain('DSML');
+  expect(JSON.stringify(agent.history)).not.toContain('DSML');
+  expect(execute).not.toHaveBeenCalled();
+  expect(seen).toEqual(firstRead ? ['B.js'] : ['A.js', 'B.js']);
+});
+
+test.each([
+  [[markup, valid], 1],
+  [[first, markup, markup, valid], 3],
+  [[bad, first, markup, markup, valid], 4],
+])('a pseudo-call without evidence or after the final attempt fails closed', async (events, limit) => {
+  const { run, requests, seen } = fixture(events, ['symbols']);
+  await expect(run({ validate: () => true })).rejects.toThrow(/incomplete/i);
+  expect(requests).toHaveLength(limit);
+  expect(seen.length).toBeLessThanOrEqual(1);
+});
+
+test('a failed correction read followed by markup does not retry', async () => {
+  const { agent, run, requests } = fixture([bad, first, markup, valid], ['symbols']);
+  agent.toolImplementations.symbols.execute = async () => { throw Error('no receipt'); };
+  await expect(run()).rejects.toThrow();
+  expect(requests.length).toBeLessThanOrEqual(3);
+});
+
+test.each([first, markup, JSON.stringify({text: markup})])(
+  'schema-only recovery handles a disabled request using the existing evidence',
+  async blocked => {
+    const { agent, requests, seen } = fixture([first, first, blocked, valid], [], false);
+    const answer = await agent.answer('Summarize A.js', [], {
+      schemaRecovery: true,
+      schema: JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']}),
+    });
+    expect(answer).toBe(valid);
+    expect(requests).toHaveLength(4);
+    expect(requests[2].tool_choice).toBe('none');
+    expect(requests[3].tools).toBeUndefined();
+    expect(requests[3].messages.filter(m => m.role === 'tool')).toHaveLength(2);
+    expect(seen).toEqual(['A.js', 'A.js']);
+  },
+);
+
+test('a schema-valid replacement that is still a tool request is rejected', async () => {
+  const { agent, requests, seen } = fixture([first, markup, JSON.stringify({answer:{text:markup}}), valid], [], false);
+  await expect(agent.answer('Summarize A.js', [], {
+    schemaRecovery: true,
+    schema: JSON.stringify({type:'object', properties:{answer:{type:'object'}}, required:['answer']}),
+  })).rejects.toThrow(/incomplete/i);
+  expect(requests).toHaveLength(3);
+  expect(seen).toEqual(['A.js']);
+});
+
+test('a quoted example followed by prose and a second example is a valid answer', async () => {
+  const answer = '```xml\n<tool_call>example</tool_call>\n```\nThe SDK reports this as follows.\n```json\n{"value":"abc"}\n```';
+  const { agent, requests } = fixture([answer]);
+  const stream = jest.fn();
+  expect(await agent.answer('Explain the syntax', [], {
+    responseRecovery: { validate: text => text === answer },
+    onStream: stream,
+  })).toBe(answer);
+  expect(stream).toHaveBeenCalledWith(answer);
+  expect(requests).toHaveLength(1);
+});
+
+test('ordinary answers without a contract can return a standalone fenced code example', async () => {
+  const example = '```xml\n<tool_call>example</tool_call>\n```';
+  const { agent } = fixture([example]);
+  expect(await agent.answer('Show only the syntax')).toBe(example);
+});
+
+test.each([true, false])('failed results alone cannot authorize a tool-free synthesis (schema only %s)', async schemaOnly => {
+  const { agent, run, requests } = fixture([first, markup, valid]);
+  agent.toolImplementations.symbols.execute = async () => { throw Error('lookup failed'); };
+  const answer = schemaOnly ? agent.answer('Summarize A.js', [], {
+    schemaRecovery: true,
+    schema: JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']}),
+  }) : run();
+  await expect(answer).rejects.toThrow(/incomplete/i);
+  expect(requests).toHaveLength(2);
+});
+
+test.each(['INCOMPLETE', '{"text":"INCOMPLETE"}', '{"answer":{"text":"<tool_calls>"}}'])(
+  'a permissive contract cannot accept a failed correction (%s)',
+  async correction => {
+    const { run, requests } = fixture([first, markup, correction, valid]);
+    await expect(run({ validate: () => true })).rejects.toThrow(/incomplete/i);
+    expect(requests).toHaveLength(3);
+  },
+);

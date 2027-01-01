@@ -49,3 +49,17 @@ test.each(['<tool_call>{"name":"symbols"}</tool_call>', '{"text":"<tool_call>bad
     expect(history).not.toContain('<tool_call>');
   }
 );
+
+test.each(['<｜DSML｜ calls>', '{"answer":{"text":"<|DSML| invoke name=foo>"}}'])(
+  'a textual request from the reviewer cannot replace a valid draft (%s)',
+  async response => {
+    const { answer, history } = await review(response);
+    expect(answer).toBe('[SILENT]');
+    expect(history).not.toContain('DSML');
+  }
+);
+
+test('explaining a quoted marker is a valid answer', async () => {
+  const text = 'The parser rejects `<tool_call>` and `<｜DSML｜ calls>` in raw replies.';
+  expect((await review(text)).answer).toBe(text);
+});

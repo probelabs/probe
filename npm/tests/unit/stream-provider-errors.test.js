@@ -174,7 +174,11 @@ describe('SDK errors during stream consumption', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  test.each(['stop', 'length'])('reviews the corrected draft with the original tool evidence after %s', async reason => {
+  test.each([
+    ['stop', '{"text":"broken "quote" inside"}'],
+    ['length', '{"text":"broken "quote" inside"}'],
+    ['stop', '{"text":"<｜DSML｜ calls>broken</｜DSML｜ calls>"}'],
+  ])('reviews the corrected draft with the original tool evidence after %s (%s)', async (reason, draft) => {
     const execute = jest.fn(async () => 'source-receipt');
     agent._buildNativeTools = () => ({
       sample: tool({description: 'read', inputSchema: jsonSchema({type:'object', properties:{}}), execute})
@@ -185,7 +189,7 @@ describe('SDK errors during stream consumption', () => {
     fetch.mockImplementationOnce(async () => sse([
       frame({role:'assistant',tool_calls:[{index:0,id:'test',type:'function',function:{name:'sample',arguments:'{}'}}]}, null),
       frame({},'tool_calls')
-    ])).mockImplementationOnce(async () => sse([chunk('{"text":"broken "quote" inside"}',reason)]))
+    ])).mockImplementationOnce(async () => sse([chunk(draft,reason)]))
       .mockImplementationOnce(async () => sse([chunk('{"text":"corrected"}','stop')]))
       .mockImplementationOnce(async () => sse([chunk('{"text":"reviewed"}','stop')]));
     await expect(agent.answer('question', [], {schema, schemaRecovery:true})).resolves.toBe('{"text":"reviewed"}');

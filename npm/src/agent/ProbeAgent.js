@@ -28,7 +28,7 @@ const REQUEST_TIMEOUT_MIN = 1000;
 const REQUEST_TIMEOUT_MAX = 3600000;
 
 import { createCompletionCheck } from './completionCheck.js';
-import { guardToolBatch, recoveryReason, recoveryOptions } from './responseRecovery.js';
+import { guardToolBatch, hasCompletedResult, isToolRequestText, recoveryReason, recoveryOptions } from './responseRecovery.js';
 import { createProviderInstance, DEFAULT_MODELS, resolveAgentTarget, isErgoProfile } from '../utils/provider.js';
 import { streamText, generateText, tool, isStepCount, jsonSchema, Output } from 'ai';
 import { createHash, randomUUID } from 'crypto';
@@ -225,21 +225,6 @@ const MAX_HISTORY_MESSAGES = 100;
 const MAX_IMAGE_FILE_SIZE = 20 * 1024 * 1024;
 // Maximum document file size (32MB) — Claude's limit is 32MB, OpenAI 50MB, Gemini 50MB
 const MAX_DOCUMENT_FILE_SIZE = 32 * 1024 * 1024;
-
-// Some providers emit a pseudo-call as text even with toolChoice: none.
-// A review may correct prose, but it cannot perform a missing action.
-function isReviewToolCall(text) {
-  if (typeof text !== 'string') return false;
-  if (/^\s*<tool_call(?:\s|>)/i.test(text)) return true;
-  if (!text.trimStart().startsWith('{')) return false;
-  try {
-    const parsed = JSON.parse(text);
-    return [parsed.text, parsed.message].some(value =>
-      typeof value === 'string' && /^\s*<tool_call(?:\s|>)/i.test(value));
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Truncate a string for debug logging, showing first and last portion.
@@ -4141,8 +4126,9 @@ Follow these instructions carefully:
       } : options.lengthRecovery;
       let recoveredLength = false;
       let recoveredResponse = false;
-      const recovery = !options._schemaFormatted && !options._disableTools && !this.fallbackManager
-        ? options.responseRecovery : undefined;
+      const allowRecovery = !options._schemaFormatted && !options._disableTools && !this.fallbackManager;
+      const recovery = allowRecovery ? options.responseRecovery : undefined;
+      const checkToolText = text => (recovery || structuredRecovery || this.completionPrompt) && isToolRequestText(text);
       const canRecover = () => !recovery?.canRecover || recovery.canRecover() === true;
       let currentIteration = 0;
       let finalResult = null; // Will be set to a descriptive failure message if max iterations reached
@@ -4385,12 +4371,12 @@ Follow these instructions carefully:
       let reviewStatus;
       let beforeInlineReview;
       const usableReview = (text, step) => (step?.finishReason == null || step.finishReason === 'stop') &&
-        !step?.toolCalls?.length && text?.trim() && !isReviewToolCall(text) &&
+        !step?.toolCalls?.length && text?.trim() && !isToolRequestText(text) &&
         (!structuredRecovery || validatedJson(text)) && (!recovery || recovery.validate(text));
       // Timeout summaries can contain raw tool output. Never dispatch partial
       // work, multimodal requests or pseudo-tool calls to a decision provider.
       const checkDraft = (draft, step) => check?.check(draft,
-        gracefulTimeoutState.triggered || !!images?.length || isReviewToolCall(draft) ||
+        gracefulTimeoutState.triggered || !!images?.length || isToolRequestText(draft) ||
         !!step?.toolCalls?.length || (step?.finishReason != null && step.finishReason !== 'stop'));
       const startReview = resultToReview => {
         completionPromptInjected = true;
@@ -5079,7 +5065,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               }
 
               // Review text is released only after the stream closes cleanly.
-              if (!beforeInlineReview && options.onStream && text) {
+              if (!beforeInlineReview && options.onStream && text && !checkToolText(text)) {
                 options.onStream(text);
               }
 
@@ -5137,12 +5123,15 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             streamOptions.providerOptions = providerOpts;
           }
 
-          if (recovery || this.completionPrompt) {
+          const recoverDisabledTool = allowRecovery && structuredRecovery;
+          if (recovery || recoverDisabledTool || this.completionPrompt) {
             streamOptions.canReplay = () => !beforeInlineReview && canRecover();
+          }
+          if (recovery || recoverDisabledTool) {
+            streamOptions.onToolExecutionStart = () => { toolStarts++; };
           }
           if (recovery) {
             streamOptions.model = guardToolBatch(streamOptions.model);
-            streamOptions.onToolExecutionStart = () => { toolStarts++; };
             // A valid sibling can still be waiting for validation when a batch fails.
             streamOptions.onChunk = ({ chunk }) => {
               if (chunk.type === 'tool-input-start' || chunk.type === 'tool-call') sawToolInput = true;
@@ -5229,18 +5218,23 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           };
 
           const executeAIRequest = async () => {
-            if (!recovery || recoveryRequest) return executeStream();
+            if (recoveryRequest || (!recovery && !recoverDisabledTool)) return executeStream();
             let result, failure;
             try {
               result = await executeStream();
             } catch (error) {
               failure = error;
             }
-            if (beforeInlineReview) {
+            // Schema-only callers also handle disabled tools here. Ordinary
+            // malformed JSON and length failures use the existing repair below.
+            const disabledTool = failure?.name === 'AI_ToolChoiceViolationError' ||
+              (result?.lastStep?.finishReason === 'stop' && isToolRequestText(result.finalText));
+            if (beforeInlineReview || (!recovery && !disabledTool)) {
               if (failure) throw failure;
               return result;
             }
-            const reason = recoveryReason(failure, result, recovery);
+            const contract = recovery ?? lengthPolicy;
+            const reason = recoveryReason(failure, result, contract);
             if (!reason) return result;
             const incomplete = () => new Error('Incomplete response: unable to recover a verified final answer.');
             recoveredResponse = true;
@@ -5248,25 +5242,32 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             // The only exception to requiring a receipt is an undispatched first read.
             const firstRead = reason === 'missing-name' && firstStep && !sawToolInput &&
               currentIteration === 0 && toolStarts === 0;
-            const hasEvidence = stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool');
+            const results = stepInput?.slice(messagesForAI.length);
+            const hasEvidence = reason === 'tools-disabled'
+              ? hasCompletedResult(results) : results?.some(m => m.role === 'tool');
             if (!canRecover() || recoveredLength || toolStarts !== checkpointStarts || (!hasEvidence && !firstRead) ||
                 this._abortController.signal.aborted || gracefulTimeoutState.triggered || currentIteration >= maxIterations) {
               throw failure ?? incomplete();
             }
-            const policy = currentIteration + 2 <= maxIterations ? recovery : { ...recovery, readOnlyTools: [] };
+            const policy = currentIteration + 2 <= maxIterations ? contract : { ...contract, readOnlyTools: [] };
             let evidence = stepInput;
             let plan = recoveryOptions(streamOptions, policy, evidence, reason, firstRead);
             if (!plan) throw failure ?? incomplete();
             recoveryRequest = plan.options;
             this.tracer?.addEvent?.('response.recovery', { reason, firstRead });
-            let corrected;
+            let corrected, correctionError;
             try {
               corrected = await executeStream();
             } catch (error) {
-              const correctionReason = recoveryReason(error);
+              correctionError = error;
+            }
+            // A successful read may be followed by a textual pseudo-call instead
+            // of a native tool-choice error. Both use the same one-shot policy.
+            if (correctionError || (corrected.lastStep?.finishReason === 'stop' && isToolRequestText(corrected.finalText))) {
+              const correctionReason = correctionError ? recoveryReason(correctionError) : 'tools-disabled';
               const receipts = plan.finalEvidence(correctionReason, toolStarts - checkpointStarts);
               if (!receipts || this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
-                  currentIteration >= maxIterations || !canRecover()) throw error;
+                  currentIteration >= maxIterations || !canRecover()) throw correctionError ?? incomplete();
               evidence = receipts;
               plan = recoveryOptions(streamOptions, { ...policy, readOnlyTools: [] }, evidence, correctionReason);
               recoveryRequest = plan.options;
@@ -5275,8 +5276,8 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             }
             const last = corrected.lastStep;
             if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
-                last?.finishReason !== 'stop' || last.toolCalls?.length || isReviewToolCall(corrected.finalText) ||
-                !plan.accepted(await corrected.result.steps) || !recovery.validate(corrected.finalText)) throw incomplete();
+                last?.finishReason !== 'stop' || last.toolCalls?.length ||
+                !plan.accepted(await corrected.result.steps) || !plan.usable(corrected.finalText)) throw incomplete();
             // Keep the exact preceding tool results, including the optional missing read.
             currentMessages = [prefix, ...evidence];
             return corrected;
@@ -5312,7 +5313,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           const draftStep = aiResult.lastStep;
           const malformedDraft = structuredRecovery && !beforeInlineReview && !recoveredResponse &&
             draftStep?.finishReason === 'stop' && draftStep.text?.trim() &&
-            !draftStep.toolCalls?.length && !isReviewToolCall(draftStep.text) &&
+            !draftStep.toolCalls?.length && !isToolRequestText(aiResult.finalText) &&
             stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool') &&
             !validatedJson(draftStep.text);
           if (!beforeInlineReview && policy && (draftStep?.finishReason === 'length' || malformedDraft)) {
@@ -5337,7 +5338,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               if (this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
                   last?.finishReason !== 'stop' || !last.text?.trim() || last.toolCalls?.length) throw incomplete();
               finalResult = policy.validate(last.text, partial);
-              if (typeof finalResult !== 'string' || !finalResult.trim()) throw incomplete();
+              if (typeof finalResult !== 'string' || !finalResult.trim() || isToolRequestText(finalResult)) throw incomplete();
               currentMessages = [prefix, ...evidence, {role: 'assistant', content: finalResult}];
               // Keep the normal completion policy for the validated replacement.
               // Legacy custom validators own their final output.
@@ -5376,6 +5377,10 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           // string and would otherwise throw "not a string".
           if (finalResult === null || finalResult === undefined) {
             finalResult = '';
+          }
+
+          if (!beforeInlineReview && !completionPromptInjected && checkToolText(finalResult)) {
+            throw new Error('Incomplete response: received a tool request instead of an answer.');
           }
 
           // Graceful timeout handling: ensure the response clearly indicates
@@ -5522,8 +5527,8 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             }
           }
 
-          if (completionPromptInjected && isReviewToolCall(finalResult)) {
-            if (!preCompletionResult || isReviewToolCall(preCompletionResult)) {
+          if (completionPromptInjected && isToolRequestText(finalResult)) {
+            if (!preCompletionResult || isToolRequestText(preCompletionResult)) {
               throw new Error('Incomplete response: no usable answer after review');
             }
             finalResult = preCompletionResult;
@@ -5534,7 +5539,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           break; // Success
 
         } catch (error) {
-          if (beforeInlineReview && preCompletionResult && !isReviewToolCall(preCompletionResult) &&
+          if (beforeInlineReview && preCompletionResult && !isToolRequestText(preCompletionResult) &&
               !this._abortController.signal.aborted && error?.name !== 'AbortError') {
             // A failed inline review must never replay the original tool loop.
             currentMessages = [prefix, ...beforeInlineReview];
