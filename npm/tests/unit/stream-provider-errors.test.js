@@ -130,7 +130,7 @@ describe('SDK errors during stream consumption', () => {
     expect(event.input.file).toBe('original');
   });
 
-  test.each(['ok', 'length', 'invalid', 'empty', 'http'])('length recovery preserves evidence once and fails closed (%s)', async mode => {
+  test.each(['ok', 'length', 'invalid', 'empty', 'http', 'schema', 'schema-invalid', 'schema-length'])('length recovery preserves evidence once and fails closed (%s)', async mode => {
     const execute = jest.fn(async () => 'unique-tool-result');
     agent._buildNativeTools = () => ({
       sample: tool({ description: 'Read fixture', inputSchema: jsonSchema({type: 'object', properties:{}}), execute })
@@ -145,9 +145,12 @@ describe('SDK errors during stream consumption', () => {
       frame({},'tool_calls')
     ])).mockImplementationOnce(async () => sse([chunk('', 'length')]))
       .mockImplementationOnce(async () => mode === 'http' ? new Response('failed',{status:503})
-        : sse([chunk(mode === 'invalid' ? '{}' : mode === 'empty' ? '' : '{"score":1}', mode === 'length' ? 'length':'stop')]));
-    const result = agent.answer('unique-original-diff', [], {schema, lengthRecovery: {instruction:'finish once',validate}});
-    if (mode === 'ok') await expect(result).resolves.toBe('{"score":1}');
+        : sse([chunk(mode.endsWith('invalid') ? '{}' : mode === 'empty' ? '' : '{"score":1}', mode.endsWith('length') ? 'length':'stop')]));
+    const recovery = mode.startsWith('schema')
+      ? {schemaRecovery: true}
+      : {lengthRecovery: {instruction:'finish once', validate}};
+    const result = agent.answer('unique-original-diff', [], {schema, ...recovery});
+    if (mode === 'ok' || mode === 'schema') await expect(result).resolves.toBe('{"score":1}');
     else await expect(result).rejects.toThrow('Incomplete response');
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(execute).toHaveBeenCalledTimes(1);
@@ -157,5 +160,76 @@ describe('SDK errors during stream consumption', () => {
     expect(retry.messages.slice(0,-1)).toEqual(original.messages);
     expect(JSON.stringify(retry.messages)).toContain('unique-tool-result');
     expect(retry.tools).toBeUndefined();
+  });
+
+  test.each([
+    ['length', '{"score":2}'],
+    ['stop', '{"placeholder":true}'],
+  ])('keeps a validated draft if the review is truncated or invalid (%s)', async (reason, review) => {
+    agent.completionPrompt = 'Double check the answer';
+    const schema = JSON.stringify({type:'object', properties:{score:{type:'number'}}, required:['score']});
+    fetch.mockImplementationOnce(async () => sse([chunk('{"score":1}', 'stop')]))
+      .mockImplementationOnce(async () => sse([chunk(review, reason)]));
+    await expect(agent.answer('question', [], {schema, schemaRecovery:true})).resolves.toBe('{"score":1}');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test.each(['stop', 'length'])('reviews the corrected draft with the original tool evidence after %s', async reason => {
+    const execute = jest.fn(async () => 'source-receipt');
+    agent._buildNativeTools = () => ({
+      sample: tool({description: 'read', inputSchema: jsonSchema({type:'object', properties:{}}), execute})
+    });
+    agent.completionPrompt = 'Check the facts';
+    const schema = JSON.stringify({type:'object', properties:{text:{type:'string'}}, required:['text']});
+    const frame = (delta, finish_reason) => ({...chunk('',finish_reason), choices:[{index:0,delta,finish_reason}]});
+    fetch.mockImplementationOnce(async () => sse([
+      frame({role:'assistant',tool_calls:[{index:0,id:'test',type:'function',function:{name:'sample',arguments:'{}'}}]}, null),
+      frame({},'tool_calls')
+    ])).mockImplementationOnce(async () => sse([chunk('{"text":"broken "quote" inside"}',reason)]))
+      .mockImplementationOnce(async () => sse([chunk('{"text":"corrected"}','stop')]))
+      .mockImplementationOnce(async () => sse([chunk('{"text":"reviewed"}','stop')]));
+    await expect(agent.answer('question', [], {schema, schemaRecovery:true})).resolves.toBe('{"text":"reviewed"}');
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    for (const [,opt] of fetch.mock.calls.slice(2)) {
+      const body = JSON.parse(opt.body);
+      if (body.tools) expect(body.tool_choice).toBe('none');
+      expect(opt.body).toContain('source-receipt');
+      expect(opt.body).not.toContain('broken');
+    }
+    expect(fetch.mock.calls[3][1].body).toContain('corrected');
+    expect(JSON.stringify(agent.history)).not.toContain('broken');
+  });
+
+  test('a schema violation must not trigger an evidence-free repair turn', async () => {
+    const schema = JSON.stringify({type:'object', properties:{text:{type:'string', pattern:'^(?!placeholder$).+'}}, required:['text']});
+    fetch.mockImplementationOnce(async () => sse([chunk('{"text":"placeholder"}', 'stop')]));
+    await expect(agent.answer('question', [], {schema, schemaRecovery:true})).rejects.toThrow(/incomplete response/i);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('an aborted generation uses the last complete tool exchange in the structured summary', async () => {
+    const schema = JSON.stringify({type:'object', properties:{score:{type:'number'}}, required:['score']});
+    const execute = jest.fn(async () => 'unique-tool-result');
+    agent._buildNativeTools = () => ({
+      sample: tool({description:'Read fixture', inputSchema:jsonSchema({type:'object', properties:{}}), execute})
+    });
+    const frame = (delta, reason) => ({...chunk('',reason), choices:[{index:0,delta,finish_reason:reason}]});
+    fetch.mockImplementationOnce(async () => sse([
+      frame({role:'assistant',tool_calls:[{index:0,id:'fixture',type:'function',function:{name:'sample',arguments:'{}'}}]},null),
+      frame({},'tool_calls')
+    ])).mockImplementationOnce(async () => {
+      agent._gracefulTimeoutState.triggered = true;
+      throw Object.assign(new Error('Timed out'), {name: 'AbortError'});
+    }).mockImplementationOnce(async () => new Response(JSON.stringify({
+      id:'t', model:'test', created:1,
+      choices:[{index:0, message:{role:'assistant',content:'{"score":1}'},finish_reason:'stop'}]
+    }), {headers:{'content-type':'application/json'}}));
+    await expect(agent.answer('read the receipt', [], {schema, schemaRecovery:true})).resolves.toBe('{"score":1}');
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const summary = JSON.parse(fetch.mock.calls[2][1].body);
+    expect(JSON.stringify(summary.messages)).toContain('unique-tool-result');
+    expect(summary.tools).toBeUndefined();
   });
 });

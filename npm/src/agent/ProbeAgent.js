@@ -4114,6 +4114,31 @@ Follow these instructions carefully:
         }
       }
 
+      // For schema-based recovery use the host's contract, without starting a
+      // new answer turn (which would lose the previous tool messages).
+      const structuredRecovery = options.schemaRecovery === true;
+      if (structuredRecovery && !options.schema) throw new Error('schemaRecovery requires a schema');
+      const finishWithEvidence = 'Investigation budget reached. Answer the original question using only verified evidence above. State any missing findings and lower confidence. Return the requested JSON schema. Do not invent a result or describe plans.';
+      // Model output can contain literal line breaks in JSON string values.
+      // Escape whitespace only, never guess a quote or complete a fragment.
+      const escapeJsonWhitespace = text => {
+        let inString = false;
+        return text.replace(/\\[\s\S]|"|[\r\n\t]/g, part => {
+          if (part === '"') inString = !inString;
+          if (!inString || part.length > 1 || part === '"') return part;
+          return JSON.stringify(part).slice(1, -1);
+        });
+      };
+      const validatedJson = text => {
+        if (!text?.trim()) return;
+        const result = validateJsonResponse(escapeJsonWhitespace(cleanSchemaResponse(text)), { schema: options.schema });
+        // A wrapper or Markdown escape may have been removed during validation.
+        if (result.isValid) return JSON.stringify(result.parsed);
+      };
+      const lengthPolicy = structuredRecovery ? {
+        instruction: 'The previous output was incomplete or invalid. Return one concise, complete JSON answer matching the requested schema, using only the evidence above. Escape quotes in strings. Include uncertainties. No tools or placeholders.',
+        validate: validatedJson,
+      } : options.lengthRecovery;
       let recoveredLength = false;
       let recoveredResponse = false;
       const recovery = !options._schemaFormatted && !options._disableTools && !this.fallbackManager
@@ -4361,7 +4386,7 @@ Follow these instructions carefully:
       let beforeInlineReview;
       const usableReview = (text, step) => (step?.finishReason == null || step.finishReason === 'stop') &&
         !step?.toolCalls?.length && text?.trim() && !isReviewToolCall(text) &&
-        (!recovery || recovery.validate(text));
+        (!structuredRecovery || validatedJson(text)) && (!recovery || recovery.validate(text));
       // Timeout summaries can contain raw tool output. Never dispatch partial
       // work, multimodal requests or pseudo-tool calls to a decision provider.
       const checkDraft = (draft, step) => check?.check(draft,
@@ -4719,10 +4744,10 @@ or
       // Context compaction retry loop
       let compactionAttempted = false;
       while (true) {
+        let stepInput;
         try {
           const messagesForAI = sdkMessages(currentMessages);
 
-          let stepInput;
           let firstStep = false;
           let sawToolInput = false;
           let toolStarts = 0;
@@ -4811,7 +4836,7 @@ or
               const appendUser = content => [...messages, { role: 'user', content }];
               // The SDK passes the full context here, before the next generation.
               // A new answer() turn would compact away tool evidence.
-              if (options.lengthRecovery || recovery) stepInput = messages;
+              stepInput = messages;
               checkpointStarts = toolStarts;
               firstStep = stepNumber === 0;
               // Negotiated timeout: if the observer granted an extension while the main
@@ -4844,7 +4869,7 @@ or
                   }
                   return {
                     toolChoice: 'none',
-                    messages: appendUser(`⚠️ TIME BUDGET EXHAUSTED. Your allocated time for this task has run out. You have ${remaining} step(s) remaining to provide your answer.\n\nIMPORTANT: This is a time budget constraint, NOT a system shutdown or error. The system is working perfectly — you simply used all your allocated time.\n\nDo NOT say things like "the system is shutting down" or "try again later" — the user submitted a request and is waiting for YOUR answer right now.\n\nYou MUST now produce a detailed PROGRESS REPORT so that a follow-up agent can continue your work without starting over. Structure your response as follows:\n\n## Task\nWhat was the original request / goal.\n\n## Completed Work\nWhat you successfully accomplished — include ALL findings, code snippets, file paths, data, and conclusions gathered. Be specific and include actual content, not just descriptions.\n\n## Key Findings\nConcrete facts, answers, or data points you discovered. Include file paths with line numbers, code snippets, configuration values, etc.\n\n## Attempted but Inconclusive\nWhat you tried that did not yield clear results — include the approach and why it was inconclusive, so the next agent does not repeat it.\n\n## Not Started / Remaining\nWhat parts of the task you did not get to, and any recommendations for how to approach them.\n\n## Suggested Next Steps\nSpecific, actionable steps for a follow-up agent to continue this work efficiently.\n\nIMPORTANT: Include ALL useful data you gathered inline — do not just say "I found X", actually include X. The next agent will only see this report, not your tool call history.`)
+                    messages: appendUser(structuredRecovery ? finishWithEvidence : `⚠️ TIME BUDGET EXHAUSTED. Your allocated time for this task has run out. You have ${remaining} step(s) remaining to provide your answer.\n\nIMPORTANT: This is a time budget constraint, NOT a system shutdown or error. The system is working perfectly — you simply used all your allocated time.\n\nDo NOT say things like "the system is shutting down" or "try again later" — the user submitted a request and is waiting for YOUR answer right now.\n\nYou MUST now produce a detailed PROGRESS REPORT so that a follow-up agent can continue your work without starting over. Structure your response as follows:\n\n## Task\nWhat was the original request / goal.\n\n## Completed Work\nWhat you successfully accomplished — include ALL findings, code snippets, file paths, data, and conclusions gathered. Be specific and include actual content, not just descriptions.\n\n## Key Findings\nConcrete facts, answers, or data points you discovered. Include file paths with line numbers, code snippets, configuration values, etc.\n\n## Attempted but Inconclusive\nWhat you tried that did not yield clear results — include the approach and why it was inconclusive, so the next agent does not repeat it.\n\n## Not Started / Remaining\nWhat parts of the task you did not get to, and any recommendations for how to approach them.\n\n## Suggested Next Steps\nSpecific, actionable steps for a follow-up agent to continue this work efficiently.\n\nIMPORTANT: Include ALL useful data you gathered inline — do not just say "I found X", actually include X. The next agent will only see this report, not your tool call history.`)
                   };
                 }
 
@@ -4856,6 +4881,9 @@ or
 
               // Last-iteration warning — force text-only and request a structured progress report
               if (stepNumber === maxIterations - 1) {
+                if (structuredRecovery) {
+                  return { toolChoice: 'none', messages: appendUser(finishWithEvidence) };
+                }
                 // Build a detailed activity log so the model can produce an accurate handoff report
                 const toolActivity = _toolCallLog
                   .filter(tc => tc.name !== '_assistant_text')
@@ -5162,7 +5190,10 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               try {
                 // Never promote intermediate planning text to the final answer.
                 const steps = await result.steps;
-                const finalText = steps?.at(-1)?.text ?? await result.text;
+                const rawText = steps?.at(-1)?.text ?? await result.text;
+                // Normalize before deciding whether to spend the single retry.
+                const finalText = structuredRecovery && /^\s*(?:```(?:json)?\s*)?[{\[]/i.test(rawText)
+                  ? escapeJsonWhitespace(rawText) : rawText;
 
                 // Native schema responses can legitimately carry their payload in result.output
                 // while text and steps stay empty. Plain text answers with no steps and no
@@ -5275,9 +5306,17 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             aiResult = await executeAIRequest();
           }
 
-          const policy = options.lengthRecovery;
-          if (!beforeInlineReview && policy && aiResult.lastStep?.finishReason === 'length') {
-            const incomplete = () => new Error('Incomplete response: output limit reached and no complete validated answer was available.');
+          const policy = lengthPolicy;
+          // A normal stop can still contain malformed JSON. Only regenerate it
+          // from actual tool evidence, never from the broken assistant text.
+          const draftStep = aiResult.lastStep;
+          const malformedDraft = structuredRecovery && !beforeInlineReview && !recoveredResponse &&
+            draftStep?.finishReason === 'stop' && draftStep.text?.trim() &&
+            !draftStep.toolCalls?.length && !isReviewToolCall(draftStep.text) &&
+            stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool') &&
+            !validatedJson(draftStep.text);
+          if (!beforeInlineReview && policy && (draftStep?.finishReason === 'length' || malformedDraft)) {
+            const incomplete = () => new Error('Incomplete response: no complete validated answer was available.');
             if (recoveredLength || options._schemaFormatted || !stepInput?.length ||
                 this._abortController.signal.aborted || gracefulTimeoutState.triggered ||
                 this.fallbackManager || aiResult.lastStep.toolCalls?.length) throw incomplete();
@@ -5300,7 +5339,9 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               finalResult = policy.validate(last.text, partial);
               if (typeof finalResult !== 'string' || !finalResult.trim()) throw incomplete();
               currentMessages = [prefix, ...evidence, {role: 'assistant', content: finalResult}];
-              break;
+              // Keep the normal completion policy for the validated replacement.
+              // Legacy custom validators own their final output.
+              if (!structuredRecovery) break;
             } catch (error) {
               if (this._abortController.signal.aborted) throw error;
               throw incomplete();
@@ -5308,7 +5349,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           }
 
           // Try native JSON schema output first — Output.object() is set when no tools are active
-          if (options.schema && streamOptions.output) {
+          if (!recoveredLength && options.schema && streamOptions.output) {
             try {
               const outputObject = await aiResult.result.output;
               if (outputObject) {
@@ -5325,7 +5366,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 finalResult = aiResult.finalText;
               }
             }
-          } else if (aiResult.finalText) {
+          } else if (!recoveredLength && aiResult.finalText) {
             finalResult = aiResult.finalText;
           }
 
@@ -5384,7 +5425,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 }
                 finalResult = 'The operation timed out before enough information could be gathered to provide an answer. Please try again with a simpler query or increase the timeout.';
               }
-            } else {
+            } else if (!structuredRecovery) {
               // Model produced text during wind-down — prepend the timeout notice
               finalResult = timeoutNotice + finalResult;
             }
@@ -5400,7 +5441,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             currentMessages = [prefix, ...beforeInlineReview];
             finalResult = preCompletionResult;
             reviewStatus = 'rejected';
-          } else if (resultMessages) {
+          } else if (!recoveredLength && resultMessages) {
             // Append the AI-generated messages to our message list
             for (const msg of resultMessages) {
               currentMessages.push(msg);
@@ -5412,7 +5453,10 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
           // If the model answered without tool calls (or its final step had none),
           // stopWhen never gets a chance to force continuation. In that case, run
           // a second streamText pass with the completion prompt injected.
-          const needsReview = !recoveredResponse && this.completionPrompt && !options._completionPromptProcessed &&
+          // Opt-in structured recovery must not bypass the completion policy.
+          // Custom response-only recovery retains its original single-pass semantics.
+          const needsReview = (!recoveredResponse || (structuredRecovery && validatedJson(finalResult))) &&
+            this.completionPrompt && !options._completionPromptProcessed &&
             !completionPromptInjected && !abortSummaryTaken && finalResult;
           if (needsReview && (!check || !(await checkDraft(finalResult, aiResult.lastStep)))) {
             const completionPromptMessage = startReview(finalResult);
@@ -5424,8 +5468,9 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
               model: this.provider ? this.provider(this.model) : this.model,
               instructions: systemMessage,
               messages: sdkMessages(currentMessages),
-              tools,
-              toolChoice: 'none', // Force text-only response — no tool calls during review
+              // A repair has already consumed the one allowed retry. Do not
+              // expose any executable tools to its follow-up, even on a bad stream.
+              ...(recoveredResponse || recoveredLength ? {} : { tools, toolChoice: 'none' }),
               maxOutputTokens: maxResponseTokens,
               temperature: this.temperature,
               // SDK 7 can resolve finalStep with partial text after an in-band error.
@@ -5537,7 +5582,9 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 } catch {}
               }
 
-              const summaryPrompt = `Your allocated time budget for this task has been exhausted. ` +
+              const summaryPrompt = structuredRecovery
+                ? finishWithEvidence + schemaContext
+                : `Your allocated time budget for this task has been exhausted. ` +
                 `Some of your tool calls were cancelled mid-execution because the timeout observer determined the time limit was reached.\n\n` +
                 `IMPORTANT: This is a time budget constraint, NOT a system shutdown or error. The system is working perfectly — you simply used all your allocated time. ` +
                 `Do NOT say things like "the system is shutting down" or "try again later." The user is waiting for your answer RIGHT NOW.\n\n` +
@@ -5552,8 +5599,10 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 `${taskContext}${schemaContext}\n\n` +
                 `IMPORTANT: Include ALL useful data you gathered inline — do not just say "I found X", actually include X. The next agent will only see this report, not your tool call history.`;
 
+              // currentMessages only receives SDK tool results after a successful
+              // stream. On abort use the last complete pre-generation snapshot.
               const summaryMessages = [
-                ...currentMessages,
+                ...(stepInput?.length ? stepInput : sdkMessages(currentMessages)),
                 { role: 'user', content: summaryPrompt },
               ];
 
@@ -5563,8 +5612,8 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 const summaryResult = await generateText({
                   model: modelInstance,
                   instructions: systemMessage,
-                  messages: sdkMessages(summaryMessages),
-                  maxOutputTokens: 4000,
+                  messages: summaryMessages,
+                  maxOutputTokens: structuredRecovery ? maxResponseTokens : 4000,
                 });
 
                 if (this.tracer) {
@@ -5580,6 +5629,9 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                   this.tokenCounter.recordUsage(summaryResult.usage);
                 }
 
+                if (structuredRecovery && summaryResult.finishReason !== 'stop') {
+                  throw new Error('Incomplete timeout summary');
+                }
                 return summaryResult.text;
               };
 
@@ -5809,9 +5861,15 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
         });
       }
 
+      if (structuredRecovery && !options._schemaFormatted) {
+        const verified = validatedJson(finalResult);
+        if (!verified) throw new Error('Incomplete response: expected a complete answer matching the requested schema.');
+        finalResult = verified;
+      }
+
       // Schema handling - validate and fix response according to provided schema
       // Skip if already formatted or in a recursive correction call
-      if (options.schema && !options._schemaFormatted && !options._skipValidation && !recoveredLength) {
+      if (options.schema && !structuredRecovery && !options._schemaFormatted && !options._skipValidation && !recoveredLength) {
         try {
           // Step 1: Validate and fix Mermaid diagrams BEFORE cleaning schema
           if (!this.disableMermaidValidation) {
