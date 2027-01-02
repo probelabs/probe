@@ -93,6 +93,28 @@ jobs:
         echo "Debug: Files in npm/bin after build:"
         ls -la bin/
 
+    - name: Test search and extraction through the SDK and agent tools
+      if: runner.os == 'Linux'
+      working-directory: npm
+      run: >-
+        npm test -- --runInBand --runTestsByPath
+        tests/unit/agent-literal-read.test.js
+        tests/unit/execute-plan-retrieval-errors.test.js
+        tests/unit/mcp-extract-format.test.js
+        tests/unit/quoted-paths.test.js
+        tests/unit/search-all-pagination.test.js
+        tests/unit/search-delegate.test.js
+        tests/unit/search-extract-flags.test.js
+        tests/unit/vercel-extract.test.js
+
+    - name: Test Windows path separators and quotes in agent tools
+      if: runner.os == 'Windows'
+      working-directory: npm
+      shell: bash
+      run: >-
+        npm test -- --runInBand --runTestsByPath tests/unit/quoted-paths.test.js
+        --testNamePattern='query and delegated search paths'
+
     - name: Smoke test the packed Probe CLI, SDK and MCP server
       working-directory: npm
       shell: bash

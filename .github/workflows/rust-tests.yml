@@ -121,5 +121,14 @@ jobs:
       - name: Test query exclusions, symbol extraction and zero-result handling
         run: cargo test --test query_ignore_patterns --test nested_symbol_extraction_tests --test zero_limit
 
+      - name: Test multi-root search, follow-up reads and query output
+        if: runner.os == 'Linux'
+        run: >-
+          cargo test --locked
+          --test multi_root_search --test definition_context_tests
+          --test cli_recovery_hints --test graph_file_input
+          --test bounded_extract --test bounded_keep_going --test bounded_missing
+          --test extract_token_budget --test range_repair --test query_command_xml_tests
+
       - name: Run CLI tests (Sequential on CI)
         run: cargo test --test cli_tests -- --test-threads=1
