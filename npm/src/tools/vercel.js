@@ -1114,7 +1114,7 @@ export const extractTool = (options = {}) => {
 				}
 				return results;
 			} catch (error) {
-				if (debug || !(exact_lines || bounded_lines) || !(error instanceof ParameterError)) {
+				if (debug || !(error instanceof ParameterError)) {
 					console.error('Error executing extract command:', error);
 				}
 				return formatErrorForAI(error);

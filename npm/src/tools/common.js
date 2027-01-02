@@ -228,13 +228,14 @@ export function areBothStuckResponses(response1, response2) {
  * Splits on commas and/or whitespace outside of quotes.
  *
  * @param {string} input - The string to tokenize
+ * @param {boolean} [fileTargets] - Keep literal file name characters in extract targets
  * @returns {string[]} Array of tokens with quotes stripped
  *
  * @example
  * splitQuotedString('"path with spaces/file.md" other.rs')
  * // Returns: ["path with spaces/file.md", "other.rs"]
  */
-export function splitQuotedString(input) {
+export function splitQuotedString(input, fileTargets = false) {
 	const tokens = [];
 	let current = '';
 	let inQuote = null; // null, '"', or "'"
@@ -244,14 +245,14 @@ export function splitQuotedString(input) {
 		const ch = input[i];
 
 		if (inQuote) {
-			if (ch === '\\' && i + 1 < input.length) {
+			if (ch === '\\' && i + 1 < input.length && (!fileTargets || input[i + 1] === inQuote)) {
 				// Escaped character inside quotes — keep the literal character
 				current += input[i + 1];
 				i += 2;
 				continue;
 			}
 			if (ch === inQuote) {
-				// Closing quote
+				if (fileTargets && !current) throw new ParameterError('Empty quoted extract target. Specify a file path.');
 				inQuote = null;
 				i++;
 				continue;
@@ -259,7 +260,8 @@ export function splitQuotedString(input) {
 			current += ch;
 			i++;
 		} else {
-			if (ch === '"' || ch === "'") {
+			// An apostrophe in a name such as user's.ts is part of the path.
+			if ((!fileTargets || !current) && (ch === '"' || ch === "'")) {
 				inQuote = ch;
 				i++;
 				continue;
@@ -278,6 +280,7 @@ export function splitQuotedString(input) {
 		}
 	}
 
+	if (fileTargets && inQuote) throw new ParameterError('Unclosed quote in extract targets. Quote each path containing spaces or commas.');
 	if (current.length > 0) {
 		tokens.push(current);
 	}
@@ -313,7 +316,7 @@ export function parseTargets(targets, literal = false) {
 		return [];
 	}
 
-	return splitQuotedString(targets);
+	return splitQuotedString(targets, true);
 }
 
 /**

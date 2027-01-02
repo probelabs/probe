@@ -219,8 +219,16 @@ function buildToolImplementations(configOptions, planSessionId) {
           return 'ERROR: Extract error: no file path provided. Usage: extract("path/to/file.md")';
         }
         const literal = params.exact_lines || params.bounded_lines;
+        // An unquoted plan argument can be one file with spaces. Honor explicit
+        // quoting and range lists without splitting that existing call form.
+        let files;
+        if (params.targets) {
+          files = literal || /^\s*["']/.test(params.targets)
+            ? parseTargets(params.targets, literal)
+            : [params.targets];
+        }
         return await extract({
-          files: params.targets ? (literal ? parseTargets(params.targets, true) : [params.targets]) : undefined,
+          files,
           exactLines: params.exact_lines,
           boundedLines: params.bounded_lines,
           content: literal ? params.input_content : params.input_content || undefined,

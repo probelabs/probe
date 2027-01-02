@@ -155,3 +155,16 @@ describe('literal range targets', () => {
 		input => expect(() => parseTargets(input, true)).toThrow('file:start-end')
 	);
 });
+
+describe('ordinary extract target names', () => {
+	test('preserves backslashes, apostrophes and escaped quotes without changing the selector', () => {
+		const file = "C:\\Work Files\\user's project\\lib.rs";
+		expect(parseTargets('"' + file + '"#run ' + "user's.js:20")).toEqual([file + '#run', "user's.js:20"]);
+		expect(parseTargets('"a\\"b":1')).toEqual(['a"b:1']);
+	});
+
+	test('rejects an empty or unclosed path before attempting an unrelated file', () => {
+		expect(() => parseTargets('other.ts:1 ""')).toThrow('Empty quoted');
+		expect(() => parseTargets('"other.ts:1-2')).toThrow('Unclosed quote');
+	});
+});

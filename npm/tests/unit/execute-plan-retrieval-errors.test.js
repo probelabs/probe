@@ -60,3 +60,12 @@ test('listFiles still returns a sorted array of paths', async () => {
   glob.mockResolvedValue(['z.js', 'a.js']);
   expect(await run('const files = listFiles("*.js"); return files.join(",");')).toBe('Result:\na.js,z.js');
 });
+
+test.each([
+  ['folder with spaces/main.ts', ['folder with spaces/main.ts']],
+  ['"folder with spaces/main.ts":1-5 "a,b.ts"#run', ['folder with spaces/main.ts:1-5', 'a,b.ts#run']],
+])('plan extract preserves the requested paths in %s', async (targets, files) => {
+  extract.mockResolvedValue('source');
+  await run('return extract(' + JSON.stringify({ targets }) + ');');
+  expect(extract).toHaveBeenCalledWith(expect.objectContaining({ files }));
+});

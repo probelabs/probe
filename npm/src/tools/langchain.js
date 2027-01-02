@@ -6,6 +6,7 @@
 import { search } from '../search.js';
 import { query } from '../query.js';
 import { extract } from '../extract.js';
+import { ParameterError } from '../utils/error-types.js';
 import { searchSchema, querySchema, extractSchema, searchDescription, queryDescription, extractDescription, parseTargets } from './common.js';
 
 // LangChain tool for searching code
@@ -97,7 +98,7 @@ export function createExtractTool(options = {}) {
 
 				return results;
 			} catch (error) {
-				console.error('Error executing extract command:', error);
+				if (!(error instanceof ParameterError)) console.error('Error executing extract command:', error);
 				return `Error executing extract command: ${error.message}`;
 			}
 		}
