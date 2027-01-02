@@ -317,14 +317,7 @@ pub fn rank_search_results(
     }
 
     // Sort by boosted score in descending order
-    updated_results.sort_by(|a, b| {
-        let score_a = a.score.unwrap_or(0.0); // Use boosted score
-        let score_b = b.score.unwrap_or(0.0); // Use boosted score
-                                              // Sort in descending order (higher score is better)
-        score_b
-            .partial_cmp(&score_a)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    updated_results.sort_by(compare_ranked_results);
 
     // Reassign ranks based on the sorted order
     for (rank, result) in updated_results.iter_mut().enumerate() {
@@ -568,13 +561,7 @@ fn fallback_to_bm25_ranking(
     }
 
     // Sort by boosted score in descending order
-    updated_results.sort_by(|a, b| {
-        let score_a = a.score.unwrap_or(0.0);
-        let score_b = b.score.unwrap_or(0.0);
-        score_b
-            .partial_cmp(&score_a)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    updated_results.sort_by(compare_ranked_results);
 
     // Reassign ranks based on the sorted order
     for (rank, result) in updated_results.iter_mut().enumerate() {
@@ -607,4 +594,13 @@ fn fallback_to_bm25_ranking(
             format_duration(total_duration)
         );
     }
+}
+
+fn compare_ranked_results(a: &SearchResult, b: &SearchResult) -> std::cmp::Ordering {
+    b.score
+        .unwrap_or(0.0)
+        .partial_cmp(&a.score.unwrap_or(0.0))
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.file.cmp(&b.file))
+        .then_with(|| a.lines.cmp(&b.lines))
 }
