@@ -135,30 +135,14 @@ describe('JSON Trailing Content Fix (Issue #447)', () => {
   });
 
   describe('Correction calls should not inherit inflated iteration budget', () => {
-    test('should strip schema from correction options in attempt_completion path', () => {
-      const probeAgentPath = join(__dirname, '../../src/agent/ProbeAgent.js');
-      const sourceCode = readFileSync(probeAgentPath, 'utf-8');
-
-      // The correction calls in the attempt_completion path should NOT spread schema.
-      // Look for the correction call pattern - it should destructure schema out
-      // or use _maxIterationsOverride
-
-      // Find the schema validation correction call blocks
-      const schemaValidationBlock = sourceCode.substring(
-        sourceCode.indexOf('options.schema && !options._schemaFormatted && !options._skipValidation'),
-        sourceCode.indexOf('options.schema && !options._schemaFormatted && !options._skipValidation') + 5000
-      );
-      const attemptCompletionBlock = schemaValidationBlock;
-
-      // Verify that correction calls either:
-      // 1. Don't spread full options (to avoid inheriting schema), OR
-      // 2. Have _maxIterationsOverride to limit iterations
-      const hasCorrectionLimiter =
-        attemptCompletionBlock.includes('_maxIterationsOverride') ||
-        attemptCompletionBlock.includes('schema, ...correctionOptions') ||
-        attemptCompletionBlock.includes('schema: undefined');
-
-      expect(hasCorrectionLimiter).toBe(true);
+    test.each(['schemaDefinitionPrompt', 'correctionPrompt'])('caps iterations for %s', prompt => {
+      const source = readFileSync(join(__dirname, '../../src/agent/ProbeAgent.js'), 'utf-8');
+      // Check each correction call directly, independent of the outer validation guard.
+      const start = source.indexOf(`this.answer(${prompt}, [], {`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const end = source.indexOf('});', start);
+      expect(end).toBeGreaterThan(start);
+      expect(source.slice(start, end)).toMatch(/_maxIterationsOverride:\s*3\b/);
     });
 
     test('should support _maxIterationsOverride option in answer()', () => {

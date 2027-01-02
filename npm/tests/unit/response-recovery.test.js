@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, test } from '@jest/globals';
+import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import { MCPClientManager } from '../../src/agent/mcp/client.js';
 import { guardToolBatch } from '../../src/agent/responseRecovery.js';
 import { ProbeAgent } from '../../src/agent/ProbeAgent.js';
@@ -510,3 +510,37 @@ test.each(['INCOMPLETE', '{"text":"INCOMPLETE"}', '{"answer":{"text":"<tool_call
     expect(requests).toHaveLength(3);
   },
 );
+
+describe('schema answers with a response recovery policy', () => {
+  const body = 'Result\n```\nhello\n```\nThe value is "ok".\tDone.';
+  const broken = '```json\n' + JSON.stringify({ text: body }).replaceAll('\\n', '\n').replaceAll('\\t', '\t') + '\n```';
+  const options = {
+    schema: JSON.stringify({ type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }),
+    responseRecovery: {
+      instruction: 'Use text',
+      validate(raw) {
+        try {
+          return JSON.parse(raw.trim().replace(/^```json\s*/, '').replace(/\s*```$/, '')).text === body;
+        } catch {
+          return false;
+        }
+      },
+    },
+  };
+
+  test.each([false, true])('literal whitespace and nested fence, schemaRecovery=%s', async schemaRecovery => {
+    const { agent, requests, seen } = fixture([first, broken, valid]);
+    const result = await agent.answer('Read A.js and summarize.', [], { ...options, schemaRecovery });
+    expect(JSON.parse(result).text).toBe(body);
+    expect(requests).toHaveLength(2);
+    expect(seen).toEqual(['A.js']);
+  });
+
+  test('repair literal whitespace in the one allowed retry', async () => {
+    const { agent, requests, seen } = fixture([first, '{"text":"bad "quotes" inside"}', broken]);
+    const result = await agent.answer('Read A.js and summarize.', [], options);
+    expect(JSON.parse(result).text).toBe(body);
+    expect(requests).toHaveLength(3);
+    expect(seen).toEqual(['A.js']);
+  });
+});

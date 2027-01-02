@@ -5212,7 +5212,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
                 const steps = await result.steps;
                 const rawText = steps?.at(-1)?.text ?? await result.text;
                 // Normalize before deciding whether to spend the single retry.
-                const finalText = structuredRecovery && /^\s*(?:```(?:json)?\s*)?[{\[]/i.test(rawText)
+                const finalText = (structuredRecovery || (options.schema && recovery)) && /^\s*(?:```(?:json)?\s*)?[{\[]/i.test(rawText)
                   ? escapeJsonWhitespace(rawText) : rawText;
 
                 // Native schema responses can legitimately carry their payload in result.output
@@ -5324,7 +5324,7 @@ IMPORTANT: Include ALL useful data you gathered inline — do not just say "I fo
             draftStep?.finishReason === 'stop' && draftStep.text?.trim() &&
             !draftStep.toolCalls?.length && !isToolRequestText(aiResult.finalText) &&
             stepInput?.slice(messagesForAI.length).some(m => m.role === 'tool') &&
-            !validatedJson(draftStep.text);
+            !validatedJson(aiResult.finalText);
           if (!beforeInlineReview && policy && (draftStep?.finishReason === 'length' || malformedDraft)) {
             const incomplete = () => new Error('Incomplete response: no complete validated answer was available.');
             if (recoveredLength || options._schemaFormatted || !stepInput?.length ||
