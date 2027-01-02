@@ -24,6 +24,7 @@ use tree_sitter::{Node, Tree};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const PREVIEW_LINES: usize = 80;
+const MAX_DECLARATION_LINES: usize = 400;
 const DEADLINE: Duration = Duration::from_secs(3);
 
 struct Workspace<'a> {
@@ -418,8 +419,8 @@ pub async fn run(
     );
 
     // Long docstrings and comments can push even a small body past 80 rows.
-    // Keep a complete declaration when it fits the normal range and token
-    // budgets. Only oversized declarations use a marked preview.
+    // Keep a complete declaration when it fits the definition preview policy.
+    // Explicit source ranges have their own byte and token budgets.
     let limit = limit.unwrap_or_else(|| NonZeroUsize::new(5_000).unwrap());
     let excerpt = |start, end| {
         target
@@ -438,7 +439,7 @@ pub async fn run(
                 || check_text_budget(std::iter::once(code), limit).is_ok())
     };
     let complete = |(start, end): (usize, usize)| {
-        (end - start < super::ranges::MAX_LINES)
+        (end - start < MAX_DECLARATION_LINES)
             .then(|| excerpt(start, end))
             .filter(|code| fits(code))
             .map(|code| (start, end, code))

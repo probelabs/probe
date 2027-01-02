@@ -278,10 +278,7 @@ pub fn handle_extract_with_budget(
     // syntax expansion or nested-block deduplication. Validate the entire
     // batch before writing anything and retain the caller's target order.
     if mode != ExtractMode::Syntax {
-        let batch = ranges::read(&options, mode, policy)?;
-        if let Some(limit) = limit {
-            formatter::check_source_budget(&batch.results, limit)?;
-        }
+        let batch = ranges::read(&options, mode, policy, limit)?;
         // Agents need the omission receipt at the very start, before any source.
         if show_version && (policy != ranges::Policy::KeepGoing || batch.issues.is_empty()) {
             println!("Probe version: {}", crate::version::get_version());

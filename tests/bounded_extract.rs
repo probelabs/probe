@@ -332,20 +332,122 @@ fn bounded_reads_require_unambiguous_ranges_and_a_single_input_mode() {
 }
 
 #[test]
-fn eof_never_relaxes_line_byte_or_prefix_limits() {
+fn byte_limit_applies_to_each_raw_range_including_crlf() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("{}\r\n", "x".repeat(254)).repeat(1024);
+    assert_eq!(source.len(), 256 * 1024);
+    // One more byte exceeds the limit even though normalized output would fit.
+    fs::write(dir.path().join("data.txt"), format!("{source}z")).unwrap();
+    let normalized = source.lines().collect::<Vec<_>>().join("\n");
+    for mode in ["--bounded-lines", "--exact-lines"] {
+        let rows = results(&dir, &[mode, "data.txt:1025-1025", "data.txt:1-1024"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["code"], "z");
+        assert_eq!(rows[1]["lines"], json!([1, 1024]));
+        assert_eq!(rows[1]["code"], normalized);
+        let err = rejected(&dir, &[mode, "data.txt:1025-1025", "data.txt:1-1025"]);
+        assert!(
+            err.contains("Target 2 (1-1025)") && err.contains("256 KiB"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Read 1-1024 first") && err.contains("line 1025"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn at_the_byte_limit_an_overshoot_is_still_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("{}\n", "x".repeat(255)).repeat(1024);
+    fs::write(dir.path().join("data.txt"), &source).unwrap();
+    let target = "data.txt:1-2000";
+    let rows = results(&dir, &["--bounded-lines", target]);
+    assert_eq!(rows[0]["eof"], true);
+    assert_eq!(rows[0]["code"], source.trim_end());
+    let err = rejected(&dir, &["--exact-lines", target]);
+    assert!(err.contains("last line 1024"), "{err}");
+}
+
+#[test]
+fn report_a_single_oversized_line_without_a_futile_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("data.txt"),
+        format!("first\n{}", "x".repeat(256 * 1024 + 1)),
+    )
+    .unwrap();
+    for mode in ["--bounded-lines", "--exact-lines"] {
+        let err = rejected(&dir, &[mode, "data.txt:1-1", "data.txt:2-2"]);
+        assert!(
+            err.contains("Target 2 (2-2)") && err.contains("line 2 alone exceeds 256 KiB"),
+            "{err}"
+        );
+        assert!(!err.contains("continue"), "{err}");
+    }
+}
+
+#[test]
+fn mixed_line_endings_preserve_blank_rows_and_lone_carriage_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "abc\r\r\n\n\r\n".repeat(201) + "last\r";
+    fs::write(dir.path().join("data.txt"), &source).unwrap();
+    for mode in ["--bounded-lines", "--exact-lines"] {
+        let rows = results(&dir, &[mode, "data.txt:1-603", "data.txt:1-604"]);
+        let lines = source.lines().collect::<Vec<_>>();
+        assert_eq!(rows[0]["code"], lines[..603].join("\n"));
+        assert_eq!(rows[1]["code"], lines.join("\n"));
+    }
+}
+
+#[test]
+fn bounded_overshoot_never_relaxes_byte_or_prefix_limits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data.txt");
-    fs::write(&path, "x\n").unwrap();
-    let row = results(&dir, &["--bounded-lines", "data.txt:1-400"]);
-    assert_eq!(row[0]["lines"], json!([1, 1]));
-    rejected(&dir, &["--bounded-lines", "data.txt:1-401"]);
     fs::write(&path, vec![b'x'; 256 * 1024 + 1]).unwrap();
-    rejected(&dir, &["--bounded-lines", "data.txt:1-2"]);
+    let err = rejected(&dir, &["--bounded-lines", "data.txt:1-999"]);
+    assert!(err.contains("256 KiB"), "{err}");
     let mut large = fs::File::create(&path).unwrap();
     large.seek(SeekFrom::Start(16 * 1024 * 1024)).unwrap();
     large.write_all(b"\nshort\n").unwrap();
     drop(large);
-    rejected(&dir, &["--bounded-lines", "data.txt:2-3"]);
+    for policy in [
+        vec!["--bounded-lines"],
+        vec!["--bounded-lines", "--keep-going"],
+    ] {
+        let mut args = policy;
+        args.push("data.txt:2-999");
+        let err = rejected(&dir, &args);
+        assert!(err.contains("Range starts beyond 16 MiB"), "{err}");
+    }
+}
+
+#[test]
+fn byte_limit_only_suggests_a_continuation_within_the_prefix_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.txt");
+    for delta in [0, 1] {
+        let mut file = fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(16 * 1024 * 1024 - 256 * 1024 - 1 + delta))
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(&vec![b'x'; 256 * 1024 - 1]).unwrap();
+        file.write_all(b"\nz").unwrap();
+        drop(file);
+        let err = rejected(&dir, &["--bounded-lines", "data.txt:2-3"]);
+        let next = ["--bounded-lines", "data.txt:3-3"];
+        if delta == 0 {
+            assert!(err.contains("continue at line 3"), "{err}");
+            assert_eq!(results(&dir, &next)[0]["code"], "z");
+        } else {
+            assert!(
+                err.contains("Line 3 starts beyond") && !err.contains("continue"),
+                "{err}"
+            );
+            assert!(rejected(&dir, &next).contains("Range starts beyond 16 MiB"));
+        }
+    }
 }
 
 #[test]

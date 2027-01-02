@@ -13,7 +13,7 @@ use std::path::PathBuf;
     probe search 'NAME OTHER' --graph Trace relationships in one directory or file.\n\
     probe extract FILE#SYMBOL         Read the enclosing definition.\n\
     probe extract --bounded-lines --keep-going FILE:START-END ...\n\
-    Read independent ranges of up to 400 lines each. Check omissions. Omit --keep-going when every range is required."
+    Read independent ranges up to 256 KiB each. Check omissions. Omit --keep-going when every range is required."
 )]
 pub struct Args {
     /// Search pattern (used when no subcommand is provided)
@@ -428,7 +428,7 @@ pub enum Commands {
     /// For more matches, start with --session new and repeat with the returned ID.
     ///
     /// For independent gaps, use probe extract --bounded-lines --keep-going a.rs:10-40 b.rs:5-20.
-    /// Read up to 400 lines per range, stopping at EOF. Check reported omissions.
+    /// Read up to 256 KiB per range, stopping at EOF. Check reported omissions.
     /// Omit --keep-going when every target must succeed. Use --exact-lines alone
     /// when even a shortened range would be invalid.
     ///
@@ -593,7 +593,7 @@ pub enum Commands {
     ///
     /// Read a whole file, a definition (file.rs#symbol), or the enclosing block at file.rs:10.
     /// For independent ranges, use probe extract --bounded-lines --keep-going a.rs:10-40 b.rs:5-20.
-    /// Request up to 400 lines per range and check reported omissions.
+    /// Literal ranges allow 256 KiB per target. Check reported omissions.
     /// Omit --keep-going when every target must succeed. Use --exact-lines alone
     /// when even a shortened range at EOF would be invalid.
     Extract {
@@ -622,11 +622,11 @@ pub enum Commands {
         #[arg(long = "no-gitignore")]
         no_gitignore: bool,
 
-        /// Read file:start-end literally, up to 400 lines and 256 KiB per target.
+        /// Read file:start-end literally, up to 256 KiB per target.
         #[arg(long, conflicts_with_all = ["diff", "from_clipboard", "input_file"])]
         exact_lines: bool,
 
-        /// Read file:start-end through end or EOF. Start must exist. Up to 400 lines and 256 KiB per target.
+        /// Read file:start-end through end or EOF. Start must exist. Up to 256 KiB per target.
         #[arg(long, conflicts_with_all = ["exact_lines", "diff", "from_clipboard", "input_file"])]
         bounded_lines: bool,
 
@@ -635,9 +635,9 @@ pub enum Commands {
         #[arg(long, requires = "bounded_lines", conflicts_with_all = ["exact_lines", "diff", "from_clipboard", "input_file"])]
         skip_missing: bool,
 
-        /// With --bounded-lines, keep valid ranges when files are missing, starts are past
-        /// EOF or requests exceed 400 lines. Report omissions by target number. At least
-        /// one target must succeed. Malformed ranges, filters and read errors still fail.
+        /// With --bounded-lines, keep valid ranges when files are missing or starts are past
+        /// EOF. Report omissions by target number. At least one target must succeed.
+        /// Malformed ranges, filters, read errors and budget overruns still fail.
         #[arg(long, requires = "bounded_lines", conflicts_with_all = ["skip_missing", "exact_lines", "diff", "from_clipboard", "input_file"])]
         keep_going: bool,
 

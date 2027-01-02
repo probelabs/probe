@@ -501,9 +501,9 @@ fn write_row(out: &mut String, files: &[File], (fi, n): Coordinate, last: &mut O
     *last = Some((fi, n + 1));
 }
 
-const GRAPH_HEADING: &str = "Ranked excerpts (root-relative). Use probe extract --bounded-lines file:start-end (max 400 lines each).";
+const GRAPH_HEADING: &str = "Ranked excerpts (root-relative). Use probe extract --bounded-lines file:start-end (256 KiB per target).";
 const SINGLE_HEADING: &str =
-    "One file. Use probe extract --bounded-lines file:start-end (400 lines max each).";
+    "One file. Use probe extract --bounded-lines file:start-end (256 KiB per target).";
 // alternatives-v1 clients compare the entire second line before decoding rows.
 const V1_HEADING: &str = "Ranked excerpts, paths relative to the search root. Read gaps with probe extract --bounded-lines file:start-end.";
 const V1_SINGLE_HEADING: &str =

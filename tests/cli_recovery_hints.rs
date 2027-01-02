@@ -345,18 +345,19 @@ fn help_distinguishes_literal_uses_and_independent_range_reads() {
     }
     for page in [&menu, &search, &extract] {
         assert!(page.contains("--bounded-lines --keep-going"));
-        assert!(page.contains("400 lines") && page.contains("Omit --keep-going"));
+        assert!(page.contains("256 KiB") && page.contains("Omit --keep-going"));
+        assert!(!page.contains("400 lines"), "{page}");
     }
 
     let root = dir.path();
     fs::write(root.join("a.rs"), "fn first() {}\nfn second() {}\n").unwrap();
     assert!(search.contains("stopping at EOF") && search.contains("--exact-lines alone"));
-    let estimated = run(root, &["extract", "--bounded-lines", "a.rs:2-40"]);
+    let estimated = run(root, &["extract", "--bounded-lines", "a.rs:2-900"]);
     assert!(estimated.status.success(), "{estimated:?}");
     assert!(String::from_utf8(estimated.stdout)
         .unwrap()
         .contains("fn second()"));
-    let exact = run(root, &["extract", "--exact-lines", "a.rs:2-40"]);
+    let exact = run(root, &["extract", "--exact-lines", "a.rs:2-900"]);
     assert!(!exact.status.success() && exact.stdout.is_empty());
     let mut args = vec!["extract", "--bounded-lines", "a.rs:1-2", "missing.rs:1-2"];
     let strict = run(root, &args);

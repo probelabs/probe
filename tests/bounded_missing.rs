@@ -47,7 +47,7 @@ fn one_missing_path_in_sixteen_preserves_order_duplicates_and_eof() {
         .rev()
         .map(|n| format!("keep.txt:{n}-{n}"))
         .collect::<Vec<_>>();
-    targets.insert(6, "lost #1.txt:7-18".into());
+    targets.insert(6, "lost #1.txt:7-907".into());
     targets.push("keep.txt:14-14".into());
     let mut args = vec!["--bounded-lines"];
     args.extend(targets.iter().map(String::as_str));
@@ -68,7 +68,7 @@ fn one_missing_path_in_sixteen_preserves_order_duplicates_and_eof() {
     assert_eq!(issues[0]["kind"], "missing_file");
     assert_eq!(issues[0]["file"], "lost #1.txt");
     assert_eq!(issues[0]["start"], 7);
-    assert_eq!(issues[0]["end"], 18);
+    assert_eq!(issues[0]["end"], 907);
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn skipped_targets_are_visible_before_source_and_in_dry_runs() {
         "--bounded-lines",
         "--skip-missing",
         "absent & gone.py:1-3",
-        "keep.py:2-90",
+        "keep.py:2-900",
         "missing/other.py:4-7",
         "--dry-run",
     ];
@@ -168,7 +168,8 @@ fn other_errors_still_reject_the_entire_batch() {
         "keep.go:1-1:bad",
         "absent.go:0-1",
         "absent.go:2-1",
-        "absent.go:1-401",
+        "absent.go:1-401x",
+        "keep.go:2-902",
         "absent.go",
     ] {
         rejected(

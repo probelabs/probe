@@ -27,7 +27,8 @@ pub enum Policy {
     KeepGoing,
 }
 
-pub(super) const MAX_LINES: usize = 400;
+// Bound the bytes actually read, even when a requested end is far past EOF.
+const MAX_RANGE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Line range {start}-{end} exceeds the file (last line {last}). Search again for a current location.")]
@@ -36,10 +37,6 @@ struct OutsideFile {
     end: usize,
     last: usize,
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("Range exceeds {MAX_LINES} lines")]
-struct TooLong;
 
 pub(super) struct Batch<'a> {
     pub results: Vec<SearchResult>,
@@ -51,6 +48,7 @@ pub(super) fn read(
     options: &ExtractOptions,
     mode: ExtractMode,
     policy: Policy,
+    limit: Option<std::num::NonZeroUsize>,
 ) -> Result<Batch<'_>> {
     let flag = match mode {
         ExtractMode::Bounded => "--bounded-lines",
@@ -70,6 +68,7 @@ pub(super) fn read(
     let mut issues = Vec::new();
     let keep_going = policy == Policy::KeepGoing;
     let mut rules = RuleCache::for_batch(options.files.len());
+    let mut tokens = super::formatter::SourceTokens::default();
     for (index, target) in options.files.iter().enumerate() {
         let (path, start, end) = parse(target)
             .with_context(|| format!("{flag} requires file:start-end targets, got {target:?}"))?;
@@ -77,46 +76,13 @@ pub(super) fn read(
             start > 0 && start <= end,
             "Invalid line range {start}-{end}"
         );
-        if !keep_going && end - start >= MAX_LINES {
-            // The first chunk necessarily fits in usize because it ends
-            // before the supplied end. Never inspect or echo the path here.
-            let next = start + MAX_LINES;
-            let last = end.min(next.saturating_add(MAX_LINES - 1));
-            let first_end = next - 1;
-            let mut plan = if mode == ExtractMode::Bounded {
-                format!(
-                    "Read {start}-{first_end} first. Unless at EOF, continue with {next}-{last}."
-                )
-            } else {
-                format!("Use {start}-{first_end} and {next}-{last}.")
-            };
-            if last < end {
-                if mode == ExtractMode::Bounded {
-                    plan.push_str(&format!(" Repeat one span at a time until EOF or {end}."));
-                } else {
-                    plan.push_str(&format!(
-                        " Repeat in spans of up to {MAX_LINES} lines until {end}."
-                    ));
-                }
-            }
-            if options.files.len() > 1 {
-                plan.push_str(" Check all targets before retrying.");
-            }
-            bail!(
-                "{flag} accepts up to {MAX_LINES} lines per target. No ranges returned. \
-                 Target {} requested {start}-{end}. Repeat file:start-end per span. {plan}",
-                index + 1
-            );
-        }
-        let (hit, at_end) = match read_one(path, start, end, options, mode, &mut rules) {
+        let (hit, at_end) = match read_one(path, start, end, options, mode, &mut rules, index + 1) {
             Ok(result) => result,
             Err(e) => {
                 let kind = if policy != Policy::Strict && e.is::<MissingFile>() && absent(path) {
                     Kind::MissingFile
                 } else if keep_going && e.is::<OutsideFile>() {
                     Kind::OutsideFile
-                } else if keep_going && e.is::<TooLong>() {
-                    Kind::RangeTooLong
                 } else {
                     bail!("Error processing file {path:?}: {e}");
                 };
@@ -136,10 +102,25 @@ pub(super) fn read(
                 continue;
             }
         };
+        if let Some(limit) = limit {
+            tokens.add(&hit.code);
+            // Once the batch cannot be printed, release its source. Still validate
+            // later targets and count every copy for an accurate retry budget.
+            if tokens.exceeds(limit) {
+                if !results.is_empty() {
+                    results.clear();
+                    eof.clear();
+                }
+                continue;
+            }
+        }
         results.push(hit);
         if mode == ExtractMode::Bounded {
             eof.push(at_end);
         }
+    }
+    if let Some(limit) = limit {
+        tokens.check(limit)?;
     }
     if results.is_empty() && keep_going {
         let details = issues
@@ -470,6 +451,7 @@ fn read_one(
     options: &ExtractOptions,
     mode: ExtractMode,
     cache: &mut RuleCache,
+    target: usize,
 ) -> Result<(SearchResult, bool)> {
     let real = checked_path_in_batch(
         path,
@@ -480,9 +462,6 @@ fn read_one(
     )?;
     let file = fs::File::open(&real)?;
     ensure!(file.metadata()?.is_file(), "Expected a regular file");
-    // A recoverable length error must not mask a denied or non-file target.
-    // Check the limit before reading any bytes.
-    ensure!(end - start < MAX_LINES, TooLong);
     let mut reader = BufReader::new(file);
     // Bound the skipped prefix as well as the returned rows. Never treat
     // exhaustion of either work limit as the end of the source.
@@ -494,14 +473,23 @@ fn read_one(
         }
         ensure!(prefix.limit() > 0, "Range starts beyond 16 MiB");
     }
-    const LIMIT: usize = 256 * 1024;
+    // The extra byte distinguishes a start exactly at the limit from one beyond it.
+    let remaining_prefix = prefix.limit() - 1;
     let mut code = Vec::new();
     let mut last = start - 1;
     for n in start..=end {
         let bytes = (&mut reader)
-            .take((LIMIT + 1 - code.len()) as u64)
+            .take((MAX_RANGE_BYTES + 1 - code.len()) as u64)
             .read_until(b'\n', &mut code)?;
-        ensure!(code.len() <= LIMIT, "Range exceeds 256 KiB");
+        if code.len() > MAX_RANGE_BYTES {
+            if n == start {
+                bail!("Target {target} ({start}-{end}): line {start} alone exceeds 256 KiB. A line range cannot return that line.");
+            }
+            if (code.len() - bytes) as u64 > remaining_prefix {
+                bail!("Target {target} ({start}-{end}) exceeds 256 KiB. Lines {start}-{last} fit. Line {n} starts beyond the 16 MiB prefix limit.");
+            }
+            bail!("Target {target} ({start}-{end}) exceeds 256 KiB. Read {start}-{last} first, then continue at line {n}.");
+        }
         if bytes == 0 {
             if n == start {
                 return Err(stale(last));
@@ -513,13 +501,20 @@ fn read_one(
         }
         last = n;
     }
-    let code = std::str::from_utf8(&code).context("Invalid UTF-8 in requested source lines")?;
+    // Preserve str::lines().join("\n") semantics without a pointer per row.
+    let mut code = String::from_utf8(code).context("Invalid UTF-8 in requested source lines")?;
+    if code.contains("\r\n") {
+        code = code.replace("\r\n", "\n");
+    }
+    if code.ends_with('\n') {
+        code.pop();
+    }
     let eof = mode == ExtractMode::Bounded && reader.fill_buf()?.is_empty();
     Ok((
         SearchResult {
             file: path.to_string_lossy().into_owned(),
             lines: (start, last),
-            code: code.lines().collect::<Vec<_>>().join("\n"),
+            code,
             node_type: "range".to_owned(),
             ..Default::default()
         },

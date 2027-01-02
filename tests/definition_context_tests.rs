@@ -786,7 +786,7 @@ fn question_alternatives_without_missing_terms_do_not_trigger_an_extract() {
 }
 
 #[test]
-fn literal_follow_ups_obey_file_scope_and_reject_unbounded_reads() {
+fn literal_follow_ups_obey_file_scope_and_byte_limits() {
     let dir = project(&[
         ("read_test.go", "package read\nfunc example() {}\n"),
         ("data.txt", &"x\n".repeat(500)),
@@ -803,7 +803,10 @@ fn literal_follow_ups_obey_file_scope_and_reject_unbounded_reads() {
     assert!(read("read_test.go:1-2", &["--allow-tests"])
         .status
         .success());
-    assert!(!read("data.txt:1-401", &[]).status.success());
+    assert!(read("data.txt:1-401", &[]).status.success());
+    let overshoot = read("data.txt:1-501", &[]);
+    assert!(!overshoot.status.success() && overshoot.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&overshoot.stderr).contains("last line 500"));
     let mut large = std::fs::File::create(dir.path().join("large.txt")).unwrap();
     use std::io::{Seek, SeekFrom, Write};
     large.seek(SeekFrom::Start(16 * 1024 * 1024)).unwrap();

@@ -273,9 +273,9 @@ fn graph_read_hint_matches_the_bounded_extract_limit_and_keeps_sdk_v1() {
         let page = read(root, &args);
         let heading = page.lines().nth(1).unwrap();
         let expected = if target == "." {
-            "Ranked excerpts (root-relative). Use probe extract --bounded-lines file:start-end (max 400 lines each)."
+            "Ranked excerpts (root-relative). Use probe extract --bounded-lines file:start-end (256 KiB per target)."
         } else {
-            "One file. Use probe extract --bounded-lines file:start-end (400 lines max each)."
+            "One file. Use probe extract --bounded-lines file:start-end (256 KiB per target)."
         };
         assert_eq!(heading, expected);
         let legacy = Command::new(env!("CARGO_BIN_EXE_probe"))
@@ -308,8 +308,7 @@ fn graph_read_hint_matches_the_bounded_extract_limit_and_keeps_sdk_v1() {
             .skip(2)
             .eq(layouts.last().unwrap().lines().skip(2)));
     }
-    assert!(
-        read(root, &["extract", "--bounded-lines", "router.py:1-400"]).contains("class Router")
-    );
-    reject(root, &["extract", "--bounded-lines", "router.py:1-401"]);
+    let excerpt = read(root, &["extract", "--bounded-lines", "router.py:1-901"]);
+    assert!(excerpt.contains("class Router") && excerpt.contains("EOF"));
+    reject(root, &["extract", "--bounded-lines", "router.py:901-902"]);
 }

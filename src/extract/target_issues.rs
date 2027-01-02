@@ -15,7 +15,6 @@ pub(super) enum Kind {
     MissingFile,
     Clamped,
     OutsideFile,
-    RangeTooLong,
 }
 
 impl Kind {
@@ -29,7 +28,6 @@ impl Kind {
             Self::MissingFile => "Skipped missing file. Search for its current location.",
             Self::Clamped => "Location adjusted to fit the file. Check the returned lines.",
             Self::OutsideFile => "Start outside the file. Search for a current location.",
-            Self::RangeTooLong => "Range too long. Split into at most 400 lines per target.",
         }
     }
 }

@@ -1,9 +1,11 @@
-use std::process::Command;
+//! A literal end may be arbitrarily far past EOF. Only an existing start is repairable.
+use serde_json::{json, Value};
+use std::fs;
+use std::process::{Command, Output};
+use tempfile::TempDir;
 
-fn reject(mode: &str, range: &str) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("file with spaces.go"), "package keep\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_probe"))
+fn run(dir: &TempDir, mode: &str, target: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_probe"))
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .env("NO_COLOR", "1")
@@ -11,90 +13,105 @@ fn reject(mode: &str, range: &str) -> String {
         .args([
             "extract",
             mode,
+            "--format",
+            "json",
             "--",
-            "file with spaces.go:1-1",
-            &format!("do-not-echo:private.go:{range}"),
-            "later.go:3-905",
+            "file with spaces.txt:1-1",
+            target,
         ])
         .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+        .unwrap()
+}
+
+fn read(dir: &TempDir, mode: &str, target: &str) -> Value {
+    let out = run(dir, mode, target);
+    assert!(out.status.success(), "{mode} {target}: {out:?}");
+    let page: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(page["results"].as_array().unwrap().len(), 2);
+    assert_eq!(page["results"][0]["code"], "private preface");
+    assert!(page.get("target_issues").is_none());
+    page["results"][1].clone()
+}
+
+fn reject(dir: &TempDir, mode: &str, target: &str) -> String {
+    let out = run(dir, mode, target);
+    assert!(
+        !out.status.success() && out.stdout.is_empty(),
+        "{mode} {target}"
+    );
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(
-        !err.contains("do-not-echo") && !err.contains("package keep"),
+        !err.contains("private preface") && !err.contains("panicked"),
         "{err}"
     );
-    assert!(
-        err.contains("No ranges returned. Target 2 requested"),
-        "{err}"
-    );
-    assert!(err.contains("Check all targets before retrying."));
-    assert!(!err.contains("later.go") && !err.contains("3-905"));
     err
 }
 
 #[test]
-fn bounded_reports_the_exact_position_and_stops_at_eof() {
-    let err = reject("--bounded-lines", "00154-638");
-    assert!(
-        err.contains("154-553 first.") && err.contains("Unless at EOF, continue with 554-638."),
-        "{err}"
-    );
-}
-
-#[test]
-fn exact_repair_never_suggests_skipping_required_rows() {
-    let err = reject("--exact-lines", "1-401");
-    assert!(err.contains("Use 1-400 and 401-401."), "{err}");
-    assert!(!err.contains("EOF") && !err.contains("keep-going"));
-}
-
-#[test]
-fn long_requests_are_bounded_and_do_not_wrap() {
-    let end = usize::MAX;
-    let near = reject("--bounded-lines", &format!("{}-{end}", end - 400));
-    assert!(near.contains(&format!("{end}-{end}.")), "{near}");
-    let wide = reject("--exact-lines", &format!("1-{end}"));
-    assert!(
-        wide.contains("401-800. Repeat in spans of up to 400 lines until") && wide.len() < 350,
-        "{wide}"
-    );
-}
-
-#[test]
-fn bounded_long_request_stops_at_eof_even_after_the_second_chunk() {
-    let err = reject("--bounded-lines", "1-801");
-    assert!(err.contains("Repeat file:start-end per span."), "{err}");
-    assert!(
-        err.contains("401-800. Repeat one span at a time until EOF or 801."),
-        "{err}"
-    );
-    let exact_two = reject("--bounded-lines", "1-800");
-    assert!(!exact_two.contains("Repeat one span"), "{exact_two}");
-}
-
-#[test]
-fn bounded_first_chunk_reports_eof_on_its_exact_boundary() {
+fn both_modes_preserve_a_401_line_interior_range() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("edge.txt"), "x\n".repeat(553)).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_probe"))
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env_remove("PROBE_DEBUG")
-        .args([
-            "extract",
-            "--bounded-lines",
-            "--format",
-            "json",
-            "--",
-            "edge.txt:154-553",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let result = &reply["results"][0];
-    assert_eq!(result["lines"], serde_json::json!([154, 553]));
-    assert_eq!(result["eof"], true);
+    let body = (2..=402).map(|n| format!("row {n}\n")).collect::<String>();
+    fs::write(
+        dir.path().join("file with spaces.txt"),
+        format!("private preface\n{body}after\n"),
+    )
+    .unwrap();
+    for mode in ["--bounded-lines", "--exact-lines"] {
+        let row = read(&dir, mode, "file with spaces.txt:0002-402");
+        assert_eq!(row["lines"], json!([2, 402]));
+        assert_eq!(row["code"], body.trim_end());
+        if mode == "--bounded-lines" {
+            assert_eq!(row["eof"], false);
+        } else {
+            assert!(row.get("eof").is_none());
+        }
+    }
+}
+
+#[test]
+fn huge_end_clamps_to_eof_or_gives_a_reusable_exact_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!("{}last", "x\n".repeat(800));
+    fs::write(
+        dir.path().join("file with spaces.txt"),
+        format!("private preface\n{body}"),
+    )
+    .unwrap();
+    let target = format!("file with spaces.txt:2-{}", usize::MAX);
+    let retry = "file with spaces.txt:2-802";
+    let err = reject(&dir, "--exact-lines", &target);
+    assert!(
+        err.contains("last line 802") && err.contains(retry),
+        "{err}"
+    );
+    let exact = read(&dir, "--exact-lines", retry);
+    assert_eq!(exact["lines"], json!([2, 802]));
+    assert_eq!(exact["code"], body);
+    for end in [retry, &target] {
+        let bounded = read(&dir, "--bounded-lines", end);
+        assert_eq!(bounded["lines"], exact["lines"]);
+        assert_eq!(bounded["code"], exact["code"]);
+        assert_eq!(bounded["eof"], true);
+    }
+}
+
+#[test]
+fn absent_start_and_out_of_range_numbers_fail_the_batch_without_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("file with spaces.txt"), "private preface\n").unwrap();
+    let max = usize::MAX;
+    let stale = format!("file with spaces.txt:{}-{max}", max - 1024);
+    let overflow = format!("file with spaces.txt:1-{max}0");
+    for mode in ["--bounded-lines", "--exact-lines"] {
+        let err = reject(&dir, mode, &stale);
+        assert!(
+            err.contains("last line 1") && !err.contains("Retry with"),
+            "{err}"
+        );
+        let err = reject(&dir, mode, &overflow);
+        assert!(
+            err.contains("requires file:start-end") && !err.contains("Retry with"),
+            "{err}"
+        );
+    }
 }

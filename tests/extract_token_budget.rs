@@ -93,6 +93,25 @@ fn count_after_syntax_dedup_but_charge_each_literal_copy() {
 }
 
 #[test]
+fn long_literal_ranges_share_one_source_token_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("rows.txt"),
+        "alpha\n".repeat(401) + &"beta\n".repeat(401),
+    )
+    .unwrap();
+    for mode in ["--exact-lines", "--bounded-lines"] {
+        let page = check_boundary(
+            &dir,
+            &["-o", "json", mode, "rows.txt:1-401", "rows.txt:402-802"],
+        );
+        assert_eq!(page["summary"]["count"], 2);
+        assert_eq!(page["results"][0]["code"], "alpha\n".repeat(401).trim_end());
+        assert_eq!(page["results"][1]["code"], "beta\n".repeat(401).trim_end());
+    }
+}
+
+#[test]
 fn source_guard_precedes_headers_clipboard_and_formatting() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("task.rs"), "fn some_private_source() {}\n").unwrap();
@@ -265,4 +284,23 @@ fn mixed_token_estimate_stays_within_the_admitted_bound() {
     .unwrap();
     assert_eq!(page["summary"]["tokens_estimated"], true);
     assert_eq!(page["summary"]["total_tokens"], 13000);
+}
+
+#[test]
+fn over_budget_still_counts_later_copies_and_checks_other_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("chunk.txt"), "x".repeat(256 * 1024)).unwrap();
+    for mode in ["--exact-lines", "--bounded-lines"] {
+        let mut args = vec![mode, "--max-tokens", "1"];
+        args.extend(["chunk.txt:1-1"; 65]);
+        let message = failure(&dir, &args);
+        let required = 65 * 256 * 1024;
+        assert!(
+            message.contains(&format!("--max-tokens {required}")),
+            "{message}"
+        );
+        args.push("chunk.txt:3-4");
+        let message = failure(&dir, &args);
+        assert!(message.contains("last line 1"), "{message}");
+    }
 }

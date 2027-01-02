@@ -90,7 +90,7 @@ fn disambiguation(results: &[SearchResult]) -> Option<&'static str> {
         ambiguous |= owners.len() > 1;
     }
     if repeated {
-        Some("For repeated names, use --exact-lines file:start-end with the listed range (up to 400 lines per target).")
+        Some("For repeated names, use --exact-lines file:start-end with the listed range (up to 256 KiB per target).")
     } else if ambiguous {
         Some("Use file#Owner.name with the listed qualified name to select one match.")
     } else {
@@ -149,19 +149,40 @@ pub(super) fn check_text_budget<'a>(
     blocks: impl Iterator<Item = &'a str>,
     limit: std::num::NonZeroUsize,
 ) -> Result<()> {
-    let mut conservative = false;
-    let mut required = 0usize;
+    let mut tokens = SourceTokens::default();
     for block in blocks {
+        tokens.add(block);
+    }
+    tokens.check(limit)
+}
+
+#[derive(Default)]
+pub(super) struct SourceTokens {
+    required: usize,
+    conservative: bool,
+}
+
+impl SourceTokens {
+    pub(super) fn add(&mut self, block: &str) {
         for (exact, long) in token_spans(block) {
-            conservative |= !long.is_empty();
+            self.conservative |= !long.is_empty();
             if !exact.is_empty() {
-                required = required.saturating_add(count_block_tokens(exact));
+                self.required = self.required.saturating_add(count_block_tokens(exact));
             }
-            required = required.saturating_add(long.len());
+            self.required = self.required.saturating_add(long.len());
         }
     }
-    if required > limit.get() {
-        let reason = if conservative {
+
+    pub(super) fn exceeds(&self, limit: std::num::NonZeroUsize) -> bool {
+        self.required > limit.get()
+    }
+
+    pub(super) fn check(&self, limit: std::num::NonZeroUsize) -> Result<()> {
+        if !self.exceeds(limit) {
+            return Ok(());
+        }
+        let required = self.required;
+        let reason = if self.conservative {
             "Cannot verify the source token limit for long lines. Conservative upper bound"
         } else {
             "Extracted source tokens"
@@ -171,7 +192,6 @@ pub(super) fn check_text_budget<'a>(
              Use --max-tokens {required}, split the batch or request a smaller range with probe extract --bounded-lines FILE:START-END."
         );
     }
-    Ok(())
 }
 
 // The tokenizer's merge step can take quadratic time on one very long
