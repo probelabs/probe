@@ -223,7 +223,7 @@ function buildToolImplementations(configOptions, planSessionId) {
         // quoting and range lists without splitting that existing call form.
         let files;
         if (params.targets) {
-          files = literal || /^\s*["']/.test(params.targets)
+          files = literal || /(?:^\s*|[\\/])["']/.test(params.targets)
             ? parseTargets(params.targets, literal)
             : [params.targets];
         }

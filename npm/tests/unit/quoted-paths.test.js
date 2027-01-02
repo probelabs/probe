@@ -163,6 +163,11 @@ describe('ordinary extract target names', () => {
 		expect(parseTargets('"a\\"b":1')).toEqual(['a"b:1']);
 	});
 
+	test('preserves a quoted component in an ordinary path', () => {
+		expect(parseTargets(`edge/"region, one/client's policy.py":4-4`)).toEqual(["edge/region, one/client's policy.py:4-4"]);
+		expect(parseTargets("src/'file name.rs'#run")).toEqual(['src/file name.rs#run']);
+	});
+
 	test('rejects an empty or unclosed path before attempting an unrelated file', () => {
 		expect(() => parseTargets('other.ts:1 ""')).toThrow('Empty quoted');
 		expect(() => parseTargets('"other.ts:1-2')).toThrow('Unclosed quote');

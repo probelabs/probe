@@ -63,6 +63,7 @@ test('listFiles still returns a sorted array of paths', async () => {
 
 test.each([
   ['folder with spaces/main.ts', ['folder with spaces/main.ts']],
+  ['src/"folder, name/main.ts":1-5', ['src/folder, name/main.ts:1-5']],
   ['"folder with spaces/main.ts":1-5 "a,b.ts"#run', ['folder with spaces/main.ts:1-5', 'a,b.ts#run']],
 ])('plan extract preserves the requested paths in %s', async (targets, files) => {
   extract.mockResolvedValue('source');

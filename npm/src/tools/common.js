@@ -261,7 +261,8 @@ export function splitQuotedString(input, fileTargets = false) {
 			i++;
 		} else {
 			// An apostrophe in a name such as user's.ts is part of the path.
-			if ((!fileTargets || !current) && (ch === '"' || ch === "'")) {
+			// Keep existing component quotes such as src/"my file.ts":1.
+			if (ch === '"' || (ch === "'" && (!fileTargets || !current || /[\\/]$/.test(current)))) {
 				inQuote = ch;
 				i++;
 				continue;
