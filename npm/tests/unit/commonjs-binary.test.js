@@ -17,6 +17,18 @@ test('a relocated CommonJS package prefers its installed binary over the fallbac
       // A declaration before the strict directive disables it for the bundle.
       expect(readFileSync(join(tmp, 'cjs', entry), 'utf8')).toMatch(/^["']use strict["'];/);
     }
+    // A downstream bundler (e.g. ncc) wraps modules without a local
+    // __dirname parameter. It must resolve to the outer Node module.
+    for (const entry of ['index.cjs', 'agent/ProbeAgent.cjs']) {
+      const bundled = join(tmp, 'cjs', entry + '.bundled.cjs');
+      const source = readFileSync(join(tmp, 'cjs', entry), 'utf8');
+      writeFileSync(bundled, `(function (module, exports, require) {\n${source}\n})(module, exports, require);`);
+      const output = execFileSync(process.execPath, ['-e',
+        'const sdk = require(process.argv[1]); process.stdout.write(typeof sdk.ProbeAgent);',
+        bundled,
+      ], { cwd: tmp, encoding: 'utf8' });
+      expect(output).toBe('function');
+    }
     const binary = process.platform === 'win32' ? 'probe.exe' : 'probe-binary';
     const installed = join(tmp, 'installed');
     mkdirSync(installed);
