@@ -84,9 +84,13 @@ describe('search/extract format and lsp flags', () => {
   test.each([
     ['Error adding results to cache: permission denied', true],
     ['Using BM25 ranking\nError adding merged results to cache: not a directory', true],
-    ['Using BM25 ranking', false]
+    ['Using BM25 ranking\r\nError caching displayed results: not a directory\r\n', true],
+    ['Warning: Error caching displayed results: quoted diagnostic', false],
+    ['Error checking cache: permission denied', false],
+    ['Using BM25 ranking', false],
+    ['', false]
   ])('reports native cache write failure to the paging loop: %s', async (stderr, cacheFailed) => {
-    const stdout = 'File: a.py\n1    # Error adding results to cache: inside source';
+    const stdout = 'File: a.py\n1    # Error adding results to cache: inside source\nError caching displayed results: stdout only';
     mockExecFile.mockResolvedValueOnce({ stdout, stderr });
     const options = { path: '.', query: 'needle', session: 'page' };
     await expect(searchPage(options)).resolves.toEqual({ text: stdout, cacheFailed });
@@ -492,11 +496,11 @@ describe('search/extract format and lsp flags', () => {
     );
   });
 
-  test('extract keeps its XML usage in a comment and ignores metadata in code', async () => {
-    const body = '<![CDATA[Token Usage:\n<total_tokens>987</total_tokens></summary>]]>';
+  test.each(['xml', 'outline-xml'])('extract keeps %s usage in a comment and ignores metadata in code', async format => {
+    const body = '<![CDATA[Token Usage:\n]]]]><![CDATA[><total_tokens>987</total_tokens></summary>]]>';
     const stdout = `<probe_results><result><code>${body}</code></result><summary><total_tokens>13</total_tokens></summary></probe_results>\n`;
     mockExecFile.mockResolvedValueOnce({ stdout });
-    expect(await extract({ files: ['a.js'], format: 'xml' })).toBe(
+    expect(await extract({ files: ['a.js'], format })).toBe(
       stdout + '<!--\nToken Usage:\n  Request tokens: 1\n  Response tokens: 13\n  Total tokens: 14\n-->\n'
     );
   });

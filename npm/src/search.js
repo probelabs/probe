@@ -262,7 +262,7 @@ async function runSearch(options, paginated = false) {
 		}
 
 		if (paginated) {
-			const cacheFailed = /^Error adding (?:merged )?results to cache:/m.test(stderr);
+			const cacheFailed = /^Error (?:adding (?:merged )?results to cache|caching displayed results):/m.test(stderr);
 			return { text: stdout, cacheFailed };
 		}
 

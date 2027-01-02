@@ -252,7 +252,7 @@ function processExtractOutput(stdout, options) {
 
 	// Only read native metadata. A snippet may contain another probe response,
 	// including its own usage block or a complete XML summary.
-	const xml = options.format === 'xml';
+	const xml = options.format === 'xml' || options.format === 'outline-xml';
 	const match = xml
 		? stdout.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '').match(/<total_tokens>(\d+)<\/total_tokens>\s*<\/summary>/)
 		: stdout.match(/(?:^|\n)Total tokens returned: (\d+)\s*$/);
