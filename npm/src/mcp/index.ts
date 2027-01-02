@@ -155,6 +155,10 @@ interface ExtractCodeArgs {
   files: string[];
   allowTests?: boolean;
   contextLines?: number;
+  exactLines?: boolean;
+  exact_lines?: boolean;
+  boundedLines?: boolean;
+  bounded_lines?: boolean;
   format?: 'markdown' | 'plain' | 'json' | 'xml';
   timeout?: number;
   lsp?: boolean;
@@ -259,7 +263,7 @@ class ProbeServer {
         },
         {
           name: 'extract_code',
-          description: "Extract code blocks from files using tree-sitter AST parsing. Typically used after search_code to expand on search results and see complete code blocks. Each file path can include optional line numbers or symbol names to extract specific code blocks.",
+          description: "Read code after search_code. By default, expand locations to enclosing code blocks. For literal ranges, choose exactLines or boundedLines and omit contextLines.",
           inputSchema: {
             type: 'object',
             properties: {
@@ -270,7 +274,15 @@ class ProbeServer {
               files: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Paths relative to the project root or absolute paths. Use file.rs:10 for a line or file.rs#func_name for a definition.',
+                description: 'Relative or absolute paths. Use file.rs:10 for a location or file.rs#name for a definition. Pass each search read_option range as a separate file.rs:10-20 string with exactLines enabled.',
+              },
+              exactLines: {
+                type: 'boolean',
+                description: 'Read each file:start-end literally. Every requested line must exist. Up to 256 KiB per range.',
+              },
+              boundedLines: {
+                type: 'boolean',
+                description: 'Read each file:start-end through the end or EOF. The first line must exist. Up to 256 KiB per range.',
               },
               allowTests: {
                 type: 'boolean',
@@ -446,6 +458,20 @@ class ProbeServer {
     if (!args.files || !Array.isArray(args.files) || args.files.length === 0) {
       throw new Error("Files array is required and must not be empty");
     }
+    // The published MCP names are camelCase. Accept native search hints too.
+    for (const [name, alias] of [['exactLines', 'exact_lines'], ['boundedLines', 'bounded_lines']] as const) {
+      if (args[name] !== undefined && args[alias] !== undefined && args[name] !== args[alias]) {
+        throw new Error(`${name} and ${alias} must agree`);
+      }
+    }
+    const exactLines = args.exactLines !== undefined ? args.exactLines : args.exact_lines;
+    const boundedLines = args.boundedLines !== undefined ? args.boundedLines : args.bounded_lines;
+    if (exactLines && boundedLines) {
+      throw new Error('Choose either exactLines or boundedLines');
+    }
+    if ((exactLines || boundedLines) && args.contextLines !== undefined && args.contextLines !== 0) {
+      throw new Error('Omit contextLines or set it to zero for literal ranges');
+    }
 
     // Build options with smart defaults
     // Use 'cwd' instead of 'path' - the extract function uses cwd for resolving relative file paths
@@ -458,6 +484,8 @@ class ProbeServer {
       contextLines: args.contextLines ?? 0,
       timeout: args.timeout,
     };
+    if (exactLines !== undefined) options.exactLines = exactLines;
+    if (boundedLines !== undefined) options.boundedLines = boundedLines;
 
     // Pass LSP flag if enabled globally or per-request
     if (args.lsp !== undefined) {

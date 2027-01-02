@@ -629,6 +629,8 @@ export declare class ProbeAgent {
  * Search tool configuration options
  */
 export interface SearchOptions {
+  /** Working directory for relative paths */
+  cwd?: string;
   /** Session identifier */
   sessionId?: string;
   /** Debug mode */
@@ -783,6 +785,11 @@ export type QueryTool = (options?: SearchOptions) => {
  * Extract tool function type
  */
 export type ExtractTool = (options?: SearchOptions) => {
+  /** Follow a search hint with space-separated targets. Quote paths containing spaces or commas. */
+  execute(params: { targets: string; allow_tests?: boolean } & (
+    { exact_lines?: boolean; bounded_lines?: false } |
+    { exact_lines?: false; bounded_lines?: boolean }
+  )): Promise<string>;
   execute(params: ExtractParams): Promise<ToolResult>;
 };
 
@@ -829,10 +836,24 @@ export interface DirectQueryOptions extends DirectOptions {
   maxResults?: number;
 }
 
+type LiteralRead = (
+  /** Require every line of each explicit file:start-end range. */
+  { exactLines: boolean; boundedLines?: false } |
+  /** Allow an estimated end past EOF if the first line exists. */
+  { boundedLines: boolean; exactLines?: false }
+) & {
+  contextLines?: 0;
+  format?: Exclude<ExtractParams['format'], 'outline-diff'>;
+};
+
+type OrdinaryRead = Pick<ExtractParams, 'contextLines' | 'format'> & { exactLines?: false; boundedLines?: false };
+
 export type DirectExtractOptions = DirectOptions &
-  Pick<ExtractParams, 'allowTests' | 'contextLines' | 'format' | 'timeout' | 'files' | 'inputFile' | 'content'> &
-  { lsp?: boolean } &
-  ({ files: string[] } | { inputFile: string } | { content: string | Buffer });
+  Pick<ExtractParams, 'allowTests' | 'timeout'> & { lsp?: boolean } & (
+    (LiteralRead & { files: string[]; inputFile?: never; content?: never }) |
+    (OrdinaryRead & Pick<ExtractParams, 'files' | 'inputFile' | 'content'> &
+      ({ files: string[] } | { inputFile: string } | { content: string | Buffer }))
+  );
 
 /** JSON requests can return raw text if the binary replies with invalid JSON. */
 export interface ProbeResponse {
@@ -921,7 +942,7 @@ export declare function grep(options: {
  */
 export declare function symbols(options: SymbolsParams): Promise<FileSymbols[]>;
 
-type ExtractSettings = Pick<ExtractParams, 'contextLines' | 'format'>;
+type ExtractSettings = LiteralRead | OrdinaryRead;
 
 /** Extract selectors relative to cwd (the second argument in positional calls). */
 export declare function extract(options: TextOnly<DirectExtractOptions>): Promise<string>;

@@ -6,7 +6,7 @@
  */
 
 import { tool } from 'ai';
-import { executePlanSchema, cleanupExecutePlanSchema, parseAndResolvePaths } from './common.js';
+import { executePlanSchema, cleanupExecutePlanSchema, parseTargets, parseAndResolvePaths } from './common.js';
 import { createDSLRuntime } from '../agent/dsl/runtime.js';
 import { search, searchPage } from '../search.js';
 import { query } from '../query.js';
@@ -227,9 +227,12 @@ function buildToolImplementations(configOptions, planSessionId) {
         if (!params.targets && !params.input_content) {
           return 'ERROR: Extract error: no file path provided. Usage: extract("path/to/file.md")';
         }
+        const literal = params.exact_lines || params.bounded_lines;
         return await extract({
-          files: params.targets ? [params.targets] : undefined,
-          content: params.input_content || undefined,
+          files: params.targets ? (literal ? parseTargets(params.targets) : [params.targets]) : undefined,
+          exactLines: params.exact_lines,
+          boundedLines: params.bounded_lines,
+          content: literal ? params.input_content : params.input_content || undefined,
           cwd,
           allowTests: params.allow_tests ?? true,
         });

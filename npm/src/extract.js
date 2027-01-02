@@ -7,6 +7,7 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { getBinaryPath, buildCliArgs, getCleanEnv } from './utils.js';
 import { validateCwdPath } from './utils/path-validation.js';
+import { ParameterError } from './utils/error-types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,10 +18,41 @@ const execFileAsync = promisify(execFile);
 const EXTRACT_FLAG_MAP = {
 	allowTests: '--allow-tests',
 	contextLines: '--context',
+	exactLines: '--exact-lines',
+	boundedLines: '--bounded-lines',
 	format: '--format',
 	inputFile: '--input-file',
 	lsp: '--lsp'
 };
+
+function rangeError(message) {
+	return new ParameterError(message, {
+		suggestion: 'Retry with the corrected file:start-end range and include all other targets from the original request.'
+	});
+}
+
+function nativeRangeDiagnostic(error) {
+	// Only inspect native validation failures. execFile's message also contains
+	// the command, where an arbitrary target can look like a diagnostic.
+	if (error.code !== 1 || error.signal || error.killed) return;
+	const diagnostic = String(error.stderr ?? '').trim();
+	if (/^Error: Invalid line range \d+-\d+$/u.test(diagnostic)) {
+		return diagnostic.slice('Error: '.length);
+	}
+	if (/^Error: --(?:exact|bounded)-lines requires file:start-end targets, got /u.test(diagnostic)) {
+		return 'Invalid file:start-end target. Use positive line numbers with start <= end.';
+	}
+	// Match the complete debug-quoted path before interpreting native range advice.
+	const match = /^Error: Error processing file ("(?:[^"\\\r\n]|\\.)*"): (.+)$/u.exec(diagnostic);
+	if (!match) return;
+	const [, file, detail] = match;
+	if (/^Line range \d+-\d+ exceeds the file \(last line \d+\)\. Retry with .+:\d+-\d+$/u.test(detail)) return detail;
+	if (/^Line range \d+-\d+ exceeds the file \(last line \d+\)\. Search again for a current location\.$/u.test(detail) ||
+		/^Target \d+ \(\d+-\d+\)(?: exceeds 256 KiB\.|: line \d+ alone exceeds 256 KiB\.)/u.test(detail) ||
+		detail === 'Range starts beyond 16 MiB') {
+		return file + ': ' + detail;
+	}
+}
 
 /**
  * Extract code blocks from files
@@ -32,6 +64,8 @@ const EXTRACT_FLAG_MAP = {
  * @param {string} [options.cwd] - Working directory for resolving relative file paths
  * @param {boolean} [options.allowTests] - Include test files
  * @param {number} [options.contextLines] - Number of context lines to include
+ * @param {boolean} [options.exactLines] - Read file:start-end selectors literally. All requested lines must exist.
+ * @param {boolean} [options.boundedLines] - Read file:start-end through end or EOF. Start must exist.
  * @param {number} [options.timeout] - Native execution deadline in seconds. Omit or set zero for none.
  * @param {boolean} [options.suppressNativeDebug] - Keep native diagnostics out of text replies (used by MCP)
  * @param {string} [options.format] - Output format ('markdown', 'plain', 'json', 'xml')
@@ -46,8 +80,8 @@ const EXTRACT_FLAG_MAP = {
 export async function extract(options, path = '.', settings = {}) {
 	if (Array.isArray(options)) {
 		if (typeof path !== 'string' || !path) throw new Error('Path is required');
-		const { contextLines, format } = settings;
-		options = { files: options, cwd: path, contextLines, format };
+		const { contextLines, exactLines, boundedLines, format } = settings;
+		options = { files: options, cwd: path, contextLines, exactLines, boundedLines, format };
 	}
 	if (!options) {
 		throw new Error('Options object is required');
@@ -57,6 +91,29 @@ export async function extract(options, path = '.', settings = {}) {
 	const hasFiles = options.files && Array.isArray(options.files) && options.files.length > 0;
 	const hasInputFile = !!options.inputFile;
 	const hasContent = options.content !== undefined && options.content !== null;
+
+	for (const flag of ['exactLines', 'boundedLines']) {
+		if (options[flag] !== undefined && typeof options[flag] !== 'boolean') {
+			throw new TypeError(flag + ' must be a boolean');
+		}
+	}
+	if (options.exactLines && options.boundedLines) {
+		throw new ParameterError('Choose either exactLines or boundedLines.');
+	}
+	const literal = options.exactLines || options.boundedLines;
+	if (literal) {
+		const mode = options.exactLines ? 'exactLines' : 'boundedLines';
+		if (!hasFiles || hasInputFile || hasContent) {
+			throw rangeError(mode + ' requires explicit file:start-end selectors in files without inputFile or content');
+		}
+		if (!options.files.every(file => typeof file === 'string' && /^.+:\d+-\d+$/u.test(file))) {
+			throw rangeError(mode + ' requires file:start-end targets. Use file:42-42 for one line.');
+		}
+		if (options.contextLines != null && options.contextLines !== 0) {
+			throw new ParameterError(mode + ' cannot include additional contextLines');
+		}
+		if (options.format === 'outline-diff') throw new ParameterError(mode + ' cannot use outline-diff');
+	}
 
 	if (!hasFiles && !hasInputFile && !hasContent) {
 		throw new Error('Extract requires one of: "files" (array of file paths), "inputFile" (path to input file), or "content" (string/buffer for stdin)');
@@ -83,6 +140,8 @@ export async function extract(options, path = '.', settings = {}) {
 
 	// Both execFile and spawn pass each selector directly as one argument.
 	if (hasFiles) {
+		// A literal range may start with a dash.
+		if (literal) cliArgs.push('--');
 		for (const file of options.files) {
 			cliArgs.push(file);
 		}
@@ -111,7 +170,7 @@ export async function extract(options, path = '.', settings = {}) {
 	// Symbol extraction can print native debug messages before the response.
 	// Keep them out of structured output for both launch paths.
 	const env = getCleanEnv();
-	if (options.suppressNativeDebug || (options.format ? ['json', 'xml', 'outline-xml'].includes(options.format) : options.json)) {
+	if (literal || options.suppressNativeDebug || (options.format ? ['json', 'xml', 'outline-xml'].includes(options.format) : options.json)) {
 		delete env.DEBUG;
 	}
 
@@ -138,6 +197,16 @@ export async function extract(options, path = '.', settings = {}) {
 			throw new Error(`Extract timed out after ${seconds}s`, { cause: error });
 		}
 		if (hasContent) throw error;
+		if (literal) {
+			const diagnostic = nativeRangeDiagnostic(error);
+			if (diagnostic) {
+				if (diagnostic.includes('Search again for a current location.') ||
+					diagnostic.includes('alone exceeds 256 KiB') || diagnostic.includes('beyond 16 MiB')) {
+					throw new ParameterError(diagnostic);
+				}
+				throw rangeError(diagnostic);
+			}
+		}
 		const command = [binaryPath, ...args].join(' ');
 		const errorMessage = `Error executing extract command: ${error.message}\nCommand: ${command}\nCwd: ${cwd}`;
 		throw new Error(errorMessage);

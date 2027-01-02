@@ -38,9 +38,11 @@ export const querySchema = z.object({
 });
 
 export const extractSchema = z.object({
-	targets: z.string().optional().describe('File paths or symbols to extract from. Formats: "file.js" (whole file), "file.js:42" (line 42), "file.js:10-20" (lines 10-20), "file.js#funcName" (symbol). Multiple targets separated by spaces.'),
+	targets: z.string().optional().describe('Space-separated files, file#symbol, file:line or file:start-end. By default read enclosing code blocks. For mixed targets omit both line flags. Double-quote paths containing spaces or commas.'),
 	input_content: z.string().optional().describe('Text content to extract file paths from (alternative to targets)'),
-	allow_tests: z.boolean().optional().default(true).describe('Include test files in extraction results')
+	allow_tests: z.boolean().optional().default(true).describe('Include test files in extraction results'),
+	exact_lines: z.boolean().optional().describe('Only if ALL targets are file:start-end. Use for precise ranges from search. Every line must exist (256 KiB per range).'),
+	bounded_lines: z.boolean().optional().describe('Only if ALL targets are file:start-end with estimated ends. Stops at EOF. Each start must exist. Omit exact_lines.')
 });
 
 export const delegateSchema = z.object({

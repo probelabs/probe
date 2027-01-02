@@ -12,7 +12,7 @@ import { delegate } from '../delegate.js';
 import { analyzeAll } from './analyzeAll.js';
 import { searchSchema, searchDelegateSchema, querySchema, extractSchema, symbolsSchema, delegateSchema, analyzeAllSchema, searchDescription, searchDelegateDescription, queryDescription, extractDescription, delegateDescription, analyzeAllDescription, parseTargets, parseAndResolvePaths, resolveTargetPath } from './common.js';
 import { existsSync } from 'fs';
-import { formatErrorForAI } from '../utils/error-types.js';
+import { formatErrorForAI, ParameterError } from '../utils/error-types.js';
 import { annotateOutputWithHashes } from './hashline.js';
 import { createLanguageModel } from '../utils/provider.js';
 import { truncateForSpan } from '../agent/simpleTelemetry.js';
@@ -959,8 +959,14 @@ export const extractTool = (options = {}) => {
 		name: 'extract',
 		description: extractDescription,
 		inputSchema: extractSchema,
-		execute: async ({ targets, input_content, line, end_line, allow_tests, context_lines, format, workingDirectory }) => {
+		execute: async ({ targets, input_content, line, end_line, allow_tests, exact_lines, bounded_lines, context_lines, format, workingDirectory }) => {
 			try {
+				const literal = exact_lines || bounded_lines;
+				if (literal && (input_content != null || !targets?.trim())) {
+					throw new ParameterError((exact_lines ? 'exact_lines' : 'bounded_lines') + ' requires explicit targets without input_content', {
+						suggestion: 'Retry with all file:start-end targets and omit input_content.'
+					});
+				}
 				// Use workingDirectory (injected by _buildNativeTools at runtime) > cwd from config > fallback
 				const effectiveCwd = workingDirectory || options.cwd || '.';
 
@@ -1018,7 +1024,8 @@ export const extractTool = (options = {}) => {
 					// Handles when search returns relative paths (e.g., "gateway/file.go") and
 					// model constructs wrong absolute paths (e.g., /workspace/gateway/file.go
 					// instead of /workspace/tyk/gateway/file.go)
-					if (options.allowedFolders && options.allowedFolders.length > 0) {
+					// A literal read may not silently substitute another workspace's file.
+					if (!literal && options.allowedFolders && options.allowedFolders.length > 0) {
 						const { join: pathJoin, sep: pathSep } = await import('path');
 						extractFiles = extractFiles.map(target => {
 							const { filePart, suffix } = splitTargetSuffix(target);
@@ -1069,6 +1076,8 @@ export const extractTool = (options = {}) => {
 					// Set up extract options with files
 					extractOptions = {
 						files: extractFiles,
+						exactLines: exact_lines,
+						boundedLines: bounded_lines,
 						cwd: effectiveCwd,
 						allowTests: allow_tests ?? true,
 						contextLines: context_lines,
@@ -1104,7 +1113,9 @@ export const extractTool = (options = {}) => {
 				}
 				return results;
 			} catch (error) {
-				console.error('Error executing extract command:', error);
+				if (debug || !(exact_lines || bounded_lines) || !(error instanceof ParameterError)) {
+					console.error('Error executing extract command:', error);
+				}
 				return formatErrorForAI(error);
 			}
 		}

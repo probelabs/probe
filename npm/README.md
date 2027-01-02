@@ -831,6 +831,25 @@ const results = await extract({
 });
 ```
 
+#### Reading line ranges
+
+Ordinary extraction returns the enclosing code block. To follow a range suggested
+by search, use `exactLines`. When you only know the start, use `boundedLines`
+with an estimated end. Each start must exist. The latter mode stops at EOF.
+
+```javascript
+const exact = await extract({ files: ['src/main.js:42-61'], exactLines: true });
+const nearby = await extract(['src/main.js:42-600'], '.', { boundedLines: true });
+```
+
+Choose one mode and omit extra context. Each range can contain up to 256 KiB of
+source. Probe can skip up to 16 MiB to reach its first line. Invalid ranges fail
+the batch before returning any code.
+
+The agent tool accepts `{ targets: 'src/main.js:42-61', exact_lines: true }` or
+`{ targets: 'src/main.js:42-600', bounded_lines: true }`. The standalone MCP
+`extract_code` tool takes `path`, a `files` array and the camelCase options shown above.
+
 #### Parameters
 
 - `files` (required): Files to extract from (can include line numbers with colon, e.g., "/path/to/file.rs:10")

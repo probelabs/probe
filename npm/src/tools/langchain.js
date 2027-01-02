@@ -77,13 +77,18 @@ export function createExtractTool(options = {}) {
 		name: 'extract',
 		description: extractDescription,
 		schema: extractSchema,
-		func: async ({ targets, line, end_line, allow_tests, context_lines, format }) => {
+		func: async ({ targets, input_content, line, end_line, allow_tests, exact_lines, bounded_lines, context_lines, format }) => {
 			try {
+				if ((exact_lines || bounded_lines) && (input_content != null || !targets?.trim())) {
+					return 'Literal ranges require explicit file:start-end targets without input_content.';
+				}
 				// Split targets on whitespace to support multiple targets in one call
 				const files = parseTargets(targets);
 
 				const results = await extract({
 					files,
+					exactLines: exact_lines,
+					boundedLines: bounded_lines,
 					cwd, // Working directory for resolving relative paths
 					allowTests: allow_tests ?? true,
 					contextLines: context_lines,

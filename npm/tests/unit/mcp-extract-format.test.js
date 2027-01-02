@@ -47,6 +47,12 @@ test('extract_code advertises the supported formats and default', async () => {
   const { inputSchema } = tools.find(tool => tool.name === 'extract_code');
   expect(inputSchema.properties.allowTests.default).toBe(true);
   expect(inputSchema.properties.contextLines.default).toBe(0);
+  expect(inputSchema.properties).not.toHaveProperty('exact_lines');
+  expect(inputSchema.properties).not.toHaveProperty('bounded_lines');
+  for (const field of ['exactLines', 'boundedLines']) {
+    expect(inputSchema.properties[field].type).toBe('boolean');
+    expect(inputSchema.properties[field]).not.toHaveProperty('default');
+  }
   expect(inputSchema.properties.format).toMatchObject({
     default: 'xml', enum: expect.arrayContaining(['markdown', 'plain', 'json', 'xml']),
     description: expect.stringMatching(/xml.*footer.*json/i)
@@ -60,6 +66,9 @@ test.each([undefined, 'plain', 'markdown', 'json'])('extract_code preserves %s o
   expect(extract).toHaveBeenLastCalledWith(expect.objectContaining({
     files, cwd: 'project root', format: format ?? 'xml', suppressNativeDebug: true
   }));
+  const options = extract.mock.calls.at(-1)[0];
+  expect(options).not.toHaveProperty('exactLines');
+  expect(options).not.toHaveProperty('boundedLines');
   expect(response.isError).toBeFalsy();
   expect(response.content).toEqual([{ type: 'text', text: format === 'json' ? JSON.stringify(result) : result }]);
 });
@@ -95,6 +104,52 @@ test.each(['extract_code', 'extract'])('%s passes explicit test and context opti
     await handlers.get('call')({ params: { name, arguments: { path: 'project root', files, ...options } } });
     expect(extract).toHaveBeenLastCalledWith(expect.objectContaining({ format: 'xml', ...expected }));
   }
+});
+
+const ranges = ['order details.py:1-501', 'lib.py:77-77'];
+const readRanges = (args, name = 'extract_code') => handlers.get('call')({
+  params: { name, arguments: { path: 'project root', files: ranges, timeout: 3, ...args } }
+});
+
+test.each(['extract_code', 'extract'])('%s forwards literal ranges without changing the selectors or XML defaults', async name => {
+  extract.mockResolvedValue('ok');
+  for (const [args, expected] of [
+    [{ exactLines: true }, { exactLines: true }],
+    [{ exact_lines: true }, { exactLines: true }],
+    [{ exactLines: true, exact_lines: true }, { exactLines: true }],
+    [{ bounded_lines: true }, { boundedLines: true }],
+    [{ boundedLines: true, contextLines: 0 }, { boundedLines: true }],
+    [{ exact_lines: false, boundedLines: false }, { exactLines: false, boundedLines: false }],
+  ]) {
+    const response = await readRanges(args, name);
+    expect(response.isError).toBeFalsy();
+    const options = extract.mock.calls.at(-1)[0];
+    expect(options).toMatchObject({
+      cwd: 'project root', files: ranges, contextLines: 0, format: 'xml', timeout: 3, ...expected
+    });
+    expect(options).not.toHaveProperty('exact_lines');
+    expect(options).not.toHaveProperty('bounded_lines');
+    for (const flag of ['exactLines', 'boundedLines']) {
+      if (!(flag in expected)) expect(options).not.toHaveProperty(flag);
+    }
+  }
+});
+
+test.each([
+  [{ boundedLines: true, bounded_lines: false }, 'bounded_lines'],
+  [{ exactLines: true, bounded_lines: true }, 'boundedLines'],
+  [{ exactLines: true, exact_lines: false }, 'exact_lines'],
+  [{ exactLines: false, exact_lines: true }, 'exact_lines'],
+  [{ exactLines: true, boundedLines: true }, 'boundedLines'],
+  [{ exact_lines: true, boundedLines: true }, 'boundedLines'],
+  [{ exactLines: true, contextLines: 1 }, 'contextLines'],
+  [{ boundedLines: true, contextLines: 1 }, 'contextLines'],
+])('extract_code rejects conflicting options %j before extraction', async (args, field) => {
+  extract.mockClear();
+  const response = await readRanges(args);
+  expect(response.isError).toBe(true);
+  expect(response.content[0].text).toContain(field);
+  expect(extract).not.toHaveBeenCalled();
 });
 
 test('extract forwards a deadline and surfaces the original error for a known tool', async () => {

@@ -4,6 +4,7 @@ import { format, stripVTControlCharacters } from 'node:util';
 import { jest, describe, test, expect, beforeEach } from '@jest/globals';
 import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
+import { ParameterError, formatErrorForAI } from '../../src/utils/error-types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -383,6 +384,78 @@ describe('search/extract format and lsp flags', () => {
     expect(env).toEqual(debug ? { DEBUG: '1', PATH: '/bin' } : { PATH: '/bin' });
   });
 
+  test('exactLines protects each selector and leaves ordinary arguments unchanged', async () => {
+    const files = ['-draft.js:2-2', 'task & queue.py:8-94'];
+    mockExecFile.mockResolvedValue({ stdout: 'code', stderr: '' });
+    await extract({ files, exactLines: true });
+    await extract(files, '.', { exactLines: true });
+    await extract({ files, exactLines: false });
+    await extract({ files });
+    const exact = ['extract', '--exact-lines', '--', ...files];
+    const ordinary = ['extract', ...files];
+    expect(mockExecFile.mock.calls.map(([, args]) => args)).toEqual([exact, exact, ordinary, ordinary]);
+  });
+
+  test('a strict batch past EOF returns only the native correction and retry advice', async () => {
+    const files = ['/repo/a & b.js:1-105', '/repo/other.js:1-5'];
+    const hint = 'Line range 1-105 exceeds the file (last line 65). Retry with /repo/a & b.js:1-65';
+    mockExecFile.mockRejectedValueOnce(Object.assign(new Error('Command failed: /mock/probe extract ' + files.join(' ')), {
+      code: 1, stderr: 'Error: Error processing file "/repo/a & b.js": ' + hint + '\n', stdout: 'partial source'
+    }));
+    const failure = await extract({ files, exactLines: true }).catch(error => error);
+    expect(failure).toBeInstanceOf(ParameterError);
+    expect(failure.message).toBe(hint);
+    const xml = formatErrorForAI(failure);
+    expect(xml).toContain('<error type="parameter_error" recoverable="true">');
+    expect(xml).toContain('Retry with /repo/a &amp; b.js:1-65');
+    expect(xml).toMatch(/<suggestion>Retry .*corrected .*all other targets/);
+    expect(xml).not.toMatch(/Command|Cwd|\/mock\/probe|other\.js|partial source/);
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    'Error processing file "a.js": Line range 90-105 exceeds the file (last line 65). Search again for a current location.',
+    'Invalid line range 7-2',
+    'Error processing file "a.js": Target 1 (1-500) exceeds 256 KiB. Read 1-436 first, then continue at line 437.',
+    'Error processing file "a.js": Target 1 (1-1): line 1 alone exceeds 256 KiB. A line range cannot return that line.',
+    'Error processing file "a.js": Range starts beyond 16 MiB',
+    '--exact-lines requires file:start-end targets, got "a.js:1-9999999999999999999999"'
+  ])('classifies native validation without inventing a replacement selector: %s', async diagnostic => {
+    mockExecFile.mockRejectedValueOnce({ code: 1, stderr: 'Error: ' + diagnostic + '\n' });
+    const failure = await extract({ files: ['a.js:90-105'], exactLines: true }).catch(error => error);
+    expect(failure).toBeInstanceOf(ParameterError);
+    expect(failure.message).not.toMatch(/Retry with|Command:|Cwd:/);
+    if (diagnostic.includes('Search again')) expect(failure.message).toContain('Search again for a current location.');
+    if (diagnostic.includes('Read 1-436')) expect(failure.message).toContain('continue at line 437');
+  });
+
+  test.each([
+    [false, 1, 'Error: Invalid line range 7-2'],
+    [true, 'ENOENT', 'Error: Invalid line range 7-2'],
+    [true, 1, 'Error: Error processing file "a.js": File not found. Search again for a current location.'],
+    [true, 1, 'Error: Error processing file "a\\": Line range 1-105 exceeds the file (last line 65). Retry with a:1-65": Permission denied'],
+    [true, 1, 'Error: unrelated\nError: Invalid line range 7-2']
+  ])('ignores lookalikes and unrelated failures (%s, %s, %s)', async (exactLines, code, stderr) => {
+    mockExecFile.mockRejectedValueOnce({ code, message: 'Error: Invalid line range 7-2', stderr });
+    const failure = await extract({ files: ['Error: Invalid line range 7-2:1-2'], exactLines }).catch(error => error);
+    expect(failure).not.toBeInstanceOf(ParameterError);
+    expect(failure.message).toContain('Error executing extract command:');
+  });
+
+  test('invalid exact selectors are recoverable without spawning a process', async () => {
+    await expect(extract({ files: ['a.js:3'], exactLines: true })).rejects.toBeInstanceOf(ParameterError);
+    expect(mockGetBinaryPath).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { exactLines: 'false' }, { content: 'a.js:1-2' }, { inputFile: 'list.txt' },
+    { contextLines: 2 }, { format: 'outline-diff' }, { files: [] },
+    { files: ['a.js'] }, { files: ['a.js:3'] }, { files: ['a.js:3-4', 'a.js#f'] }
+  ])('rejects incompatible literal reads before resolving the binary: %j', async params => {
+    await expect(extract({ files: ['a.js:1-2'], exactLines: true, ...params })).rejects.toThrow('exactLines');
+    expect(mockGetBinaryPath).not.toHaveBeenCalled();
+  });
+
   test.each([0, 1])('decodes UTF-8 split across stdin response buffers on exit %i', async code => {
     const child = new EventEmitter();
     child.stdout = new PassThrough();
@@ -535,4 +608,17 @@ describe('search/extract format and lsp flags', () => {
       'extract', '--allow-tests', '--context', '2', '--input-file', inputFile
     ]);
   });
+});
+
+test('bounded ranges reach both direct signatures and cannot be combined with exact ranges', async () => {
+  const files = ['-draft.js:1-900', 'folder with spaces/a.py:42-500'];
+  mockExecFile.mockResolvedValue({ stdout: 'code', stderr: '' });
+  await extract({ files, boundedLines: true });
+  await extract(files, '.', { boundedLines: true });
+  for (const call of mockExecFile.mock.calls.slice(-2)) {
+    expect(call[1]).toEqual(['extract', '--bounded-lines', '--', ...files]);
+  }
+  await expect(extract({ files, boundedLines: true, exactLines: true })).rejects.toThrow('either');
+  await expect(extract({ files, boundedLines: 'false' })).rejects.toThrow('boolean');
+  await expect(extract({ files, boundedLines: true, contextLines: 1 })).rejects.toThrow('contextLines');
 });
