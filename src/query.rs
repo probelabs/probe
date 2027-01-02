@@ -5,7 +5,9 @@ use crate::extract::symbols::{
 use crate::language::extensions::{JAVASCRIPT, PYTHON, TYPESCRIPT};
 use anyhow::Result;
 use ast_grep_core::language::{Language, TSLanguage};
-use ast_grep_core::AstGrep;
+use ast_grep_core::matcher::PatternNode;
+use ast_grep_core::meta_var::MetaVariable;
+use ast_grep_core::{AstGrep, Pattern, PatternError};
 use ast_grep_language::SupportLang;
 use colored::*;
 use ignore::WalkBuilder;
@@ -273,8 +275,79 @@ fn should_ignore_file(file_path: &Path, allow_tests: bool, substrings: &[&str]) 
     false
 }
 
+// A complete C/C++ type definition has two top-level nodes, the specifier
+// and its terminator. Accept exactly that pair, never the first statement
+// of an arbitrary multi-statement pattern.
+fn terminated_type(pattern: &str, lang: ProbeQueryLang) -> Option<Pattern<ProbeQueryLang>> {
+    let source = lang.pre_process_pattern(pattern);
+    let doc = AstGrep::new(&source, lang);
+    let root = doc.root();
+    let mut children = root.children();
+    let decl = children.next()?;
+    let terminator = children.next()?;
+    if children.next().is_some()
+        || terminator.kind() != ";"
+        || !matches!(
+            decl.kind().as_ref(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        )
+    {
+        return None;
+    }
+    let body = decl.field("body")?;
+    if root.get_ts_node().has_error() {
+        // A sole variadic placeholder is not a legal C++ field. Validate
+        // the declaration with an empty body, then match the original AST.
+        let fields = source
+            .get(body.range())?
+            .strip_prefix('{')?
+            .strip_suffix('}')?;
+        if !matches!(
+            lang.extract_meta_var(fields.trim()),
+            Some(MetaVariable::Multiple | MetaVariable::MultiCapture(_))
+        ) {
+            return None;
+        }
+        let mut empty = source.into_owned();
+        empty.replace_range(body.range(), "{}");
+        if AstGrep::new(empty, lang).root().get_ts_node().has_error() {
+            return None;
+        }
+    }
+    Some(Pattern::from(decl))
+}
+
+fn compile_query(pattern: &str, lang: ProbeQueryLang) -> Option<Pattern<ProbeQueryLang>> {
+    // The string matcher unwraps parse failures. A release build aborts on
+    // panic, so catch_unwind cannot protect a mixed-language search.
+    let parsed = match Pattern::try_new(pattern, lang) {
+        Ok(p) => p,
+        Err(PatternError::MultipleNode(_))
+            if matches!(
+                lang,
+                ProbeQueryLang::Builtin(SupportLang::C | SupportLang::Cpp)
+            ) =>
+        {
+            terminated_type(pattern, lang)?
+        }
+        Err(_) => return None,
+    };
+    // An anonymous ellipsis requires a parent.
+    if let PatternNode::MetaVar {
+        meta_var: MetaVariable::Multiple,
+    } = parsed.node
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Perform an ast-grep query on a single file
-fn query_file(file_path: &Path, options: &QueryOptions) -> Result<Vec<AstMatch>> {
+fn query_file(
+    file_path: &Path,
+    options: &QueryOptions,
+    explicit_pattern: &std::sync::OnceLock<Option<Pattern<ProbeQueryLang>>>,
+) -> Result<Vec<AstMatch>> {
     // Get the file extension
     let file_ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let user_text_extension = matches_text_extension(file_ext, options.text_extensions);
@@ -345,26 +418,27 @@ fn query_file(file_path: &Path, options: &QueryOptions) -> Result<Vec<AstMatch>>
         }
     };
 
-    // Create the document and grep instance
-    let grep = AstGrep::new(&content, lang);
-
-    // Create the pattern and find all matches
-    let matches = match std::panic::catch_unwind(|| {
-        grep.root().find_all(options.pattern).collect::<Vec<_>>()
-    }) {
-        Ok(matches) => matches,
-        Err(_) => {
-            // Only print error if language is explicitly specified
-            // This suppresses errors during auto-detection
-            if options.language.is_some() {
-                eprintln!(
-                    "Error parsing pattern: '{}' is not a valid ast-grep pattern",
-                    options.pattern
-                );
+    // Text overrides have already returned. For a fixed language compile
+    // once and issue at most one diagnostic across all worker threads.
+    let inferred;
+    let pattern = if let Some(language) = options.language {
+        explicit_pattern.get_or_init(|| {
+            let pattern = compile_query(options.pattern, lang);
+            if pattern.is_none() {
+                eprintln!("Error parsing pattern for {language}. Supply one AST node per query.");
             }
-            return Ok(vec![]);
-        }
+            pattern
+        })
+    } else {
+        inferred = compile_query(options.pattern, lang);
+        &inferred
     };
+    let Some(pattern) = pattern else {
+        return Ok(vec![]);
+    };
+    let grep = AstGrep::new(&content, lang);
+    let root = grep.root();
+    let matches = root.find_all(pattern);
 
     // Convert matches to AstMatch structs
     let mut ast_matches = Vec::new();
@@ -720,20 +794,6 @@ fn byte_to_line_column(content: &str, byte: usize) -> (usize, usize) {
 }
 
 pub fn perform_query(options: &QueryOptions) -> Result<Vec<AstMatch>> {
-    // Suppress panic output if language is not specified
-    let suppress_output = options.language.is_none();
-
-    // Set a custom panic hook to suppress panic messages if needed
-    let original_hook = if suppress_output {
-        let original_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {
-            // Do nothing, effectively suppressing the panic message
-        }));
-        Some(original_hook)
-    } else {
-        None
-    };
-
     // Resolve the path if it's a special format (e.g., "go:github.com/user/repo")
     let resolved_path = if let Some(path_str) = options.path.to_str() {
         match resolve_path(path_str) {
@@ -799,26 +859,11 @@ pub fn perform_query(options: &QueryOptions) -> Result<Vec<AstMatch>> {
             && !matches_query_glob(path, ignore_root, &ignores.globs)
     });
 
-    // Process files in parallel
+    let explicit_pattern = std::sync::OnceLock::new();
     let all_matches: Vec<AstMatch> = file_paths
         .par_iter()
-        .flat_map(|path| {
-            std::panic::catch_unwind(|| query_file(path, options))
-                .unwrap_or_else(|_| {
-                    // Panic was caught, return empty results
-                    Ok(vec![])
-                })
-                .unwrap_or_else(|_| {
-                    // Error was caught, return empty results
-                    vec![]
-                })
-        })
+        .flat_map(|path| query_file(path, options, &explicit_pattern).unwrap_or_default())
         .collect();
-
-    // Restore the original panic hook if we changed it
-    if let Some(hook) = original_hook {
-        std::panic::set_hook(hook);
-    }
 
     // Apply max_results limit
     let mut all_matches = all_matches;
