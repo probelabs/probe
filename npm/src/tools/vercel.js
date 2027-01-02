@@ -12,6 +12,7 @@ import { delegate } from '../delegate.js';
 import { analyzeAll } from './analyzeAll.js';
 import { rawSearchSchema, searchDelegateSchema, querySchema, extractSchema, symbolsSchema, delegateSchema, analyzeAllSchema, searchDescription, searchDelegateDescription, queryDescription, extractDescription, delegateDescription, analyzeAllDescription, parseTargets, parseAndResolvePaths, parseSearchRoots, resolveTargetPath } from './common.js';
 import { existsSync } from 'fs';
+import { resolve } from 'node:path';
 import { formatErrorForAI, ParameterError } from '../utils/error-types.js';
 import { annotateOutputWithHashes } from './hashline.js';
 import { createLanguageModel } from '../utils/provider.js';
@@ -575,8 +576,10 @@ export const searchTool = (options = {}) => {
 			if (!searchDelegate) {
 				// Block duplicate non-paginated searches (models sometimes repeat the exact same call)
 				// Allow pagination: only nextPage=true is a legitimate repeat of the same query
-				// Include path in dedup key so same query across different repos is allowed (#520)
-				const searchKey = JSON.stringify([searchPaths, searchQuery, exact || false, language || '']);
+				// Dependency roots (e.g. js:pkg) resolve differently in each workspace.
+				const scope = [resolve(effectiveSearchCwd), searchPaths];
+				const searchKey = JSON.stringify([scope, searchQuery, exact || false, language || '']);
+				const normalizedKey = JSON.stringify([scope, normalizeQueryConcept(searchQuery)]);
 				let circuitBreakerWarning = '';
 				if (!nextPage) {
 					if (previousSearches.has(searchKey)) {
@@ -602,7 +605,6 @@ export const searchTool = (options = {}) => {
 
 					// Fuzzy concept dedup: catch quote/syntax variations of the same failed concept
 					// e.g., "func ctxGetData", "ctxGetData", "ctx.GetData" all normalize to "ctxgetdata"
-					const normalizedKey = JSON.stringify([searchPaths, normalizeQueryConcept(searchQuery)]);
 					if (failedConcepts.has(normalizedKey) && failedConcepts.get(normalizedKey) >= 2) {
 						const conceptCount = failedConcepts.get(normalizedKey) + 1;
 						failedConcepts.set(normalizedKey, conceptCount);
@@ -649,7 +651,6 @@ export const searchTool = (options = {}) => {
 					if (typeof result === 'string' && result.includes('No results found')) {
 						// Track consecutive no-results and failed concepts for circuit breaker
 						consecutiveNoResults++;
-						const normalizedKey = JSON.stringify([searchPaths, normalizeQueryConcept(searchQuery)]);
 						failedConcepts.set(normalizedKey, (failedConcepts.get(normalizedKey) || 0) + 1);
 						if (debug) {
 							console.error(`[NO-RESULTS] consecutiveNoResults=${consecutiveNoResults}, concept "${normalizeQueryConcept(searchQuery)}" failed ${failedConcepts.get(normalizedKey)}x`);

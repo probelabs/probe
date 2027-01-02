@@ -168,3 +168,10 @@ describe('ordinary extract target names', () => {
 		expect(() => parseTargets('"other.ts:1-2')).toThrow('Unclosed quote');
 	});
 });
+
+test('partial quotes cannot silently split one path into two roots or two ranges', () => {
+	expect(() => parseSearchRoots('src/"a,b"')).toThrow('entire path');
+	expect(() => parseSearchRoots("src/'a,b'")).toThrow('entire path');
+	expect(() => parseTargets('src/"a:1-2 b":3-4', true)).toThrow('file:start-end');
+	expect(() => parseSearchRoots(null)).toThrow('comma-separated paths');
+});

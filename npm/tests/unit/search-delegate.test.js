@@ -925,3 +925,15 @@ describe('searchDelegate behavior', () => {
     expect(schema.shape.nextPage).toBeUndefined();
   });
 });
+
+test('dependency deduplication uses the current workspace and blocks true repeats', async () => {
+  const tool = searchTool({ searchDelegate: false });
+  mockSearch.mockReset().mockResolvedValue('Found 1 search results');
+  const request = workingDirectory => tool.execute({ query: 'needle', path: 'js:pkg', workingDirectory });
+  await request('first');
+  await request('second');
+  expect(await request('./first')).toContain('DUPLICATE SEARCH BLOCKED');
+  expect(mockSearch.mock.calls.map(([{ cwd, path }]) => [cwd, path])).toEqual([
+    ['first', 'js:pkg'], ['second', 'js:pkg']
+  ]);
+});

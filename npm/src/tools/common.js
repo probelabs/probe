@@ -370,7 +370,7 @@ export function parseAndResolvePaths(pathStr, cwd) {
 function explicitPaths(input, ranges) {
 	const invalid = () => new ParameterError(ranges
 		? 'Use space-separated file:start-end targets. Quote each target containing spaces or commas.'
-		: 'Use a path or comma-separated paths. Quote paths containing commas. Use "." for the current directory.');
+		: 'Use a path or comma-separated paths. Quote the entire path if it contains a comma. Use "." for the current directory.');
 	if (typeof input !== 'string') throw invalid();
 	const paths = [];
 	let rest = input.trimStart();
@@ -391,6 +391,9 @@ function explicitPaths(input, ranges) {
 			const end = rest.search(ranges ? /[\s,]/ : /,/);
 			path = (end < 0 ? rest : rest.slice(0, end)).trimEnd();
 			rest = end < 0 ? '' : rest.slice(end);
+			// A partially quoted component could silently split a single
+			// path at a comma or space. Require quoting the whole target.
+			if (path.includes('"') || /[\\/]'/.test(path)) throw invalid();
 		}
 		if (!path) throw invalid();
 		paths.push(path);
