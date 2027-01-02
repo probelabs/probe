@@ -737,6 +737,8 @@ export interface ExtractParams {
   content?: string | Buffer;
   /** Path to search in */
   path?: string;
+  /** Native execution timeout in seconds. Omit or set zero for no deadline. */
+  timeout?: number;
   /** Number of context lines */
   contextLines?: number;
   /** Output format */
@@ -784,30 +786,90 @@ export type ExtractTool = (options?: SearchOptions) => {
   execute(params: ExtractParams): Promise<ToolResult>;
 };
 
-/**
- * Main probe search function
- */
+/** Options shared by the direct functions, independent of agent tool settings. */
+interface DirectOptions {
+  cwd?: string;
+  json?: boolean;
+  binaryOptions?: { forceDownload?: boolean; version?: string };
+}
+
+export interface DirectSearchOptions extends DirectOptions {
+  /** For compatibility with tool clients, an array uses only its first query. */
+  query: string | string[];
+  path: string;
+  format?: 'terminal' | 'markdown' | 'plain' | 'json' | 'xml' | 'color' | 'outline' | 'outline-xml';
+  /** Use 'new' to start pagination. Reuse the returned ID for the next page. */
+  session?: string;
+  maxTokens?: number | null;
+  maxBytes?: number;
+  maxResults?: number;
+  timeout?: number;
+  allowTests?: boolean;
+  language?: string;
+  lsp?: boolean;
+  exact?: boolean;
+  strictElasticSyntax?: boolean;
+  filesOnly?: boolean;
+  ignore?: string | string[];
+  excludeFilenames?: boolean;
+  reranker?: string;
+  frequencySearch?: boolean;
+  noMerge?: boolean;
+  mergeThreshold?: number;
+}
+
+export interface DirectQueryOptions extends DirectOptions {
+  pattern: string;
+  path: string;
+  format?: 'markdown' | 'plain' | 'json' | 'xml' | 'color' | 'outline-xml';
+  language?: string;
+  allowTests?: boolean;
+  withContext?: boolean;
+  ignore?: string | string[];
+  maxResults?: number;
+}
+
+export type DirectExtractOptions = DirectOptions &
+  Pick<ExtractParams, 'allowTests' | 'contextLines' | 'format' | 'timeout' | 'files' | 'inputFile' | 'content'> &
+  { lsp?: boolean } &
+  ({ files: string[] } | { inputFile: string } | { content: string | Buffer });
+
+/** JSON requests can return raw text if the binary replies with invalid JSON. */
+export interface ProbeResponse {
+  results: Array<{
+    file: string;
+    lines: [number, number];
+    code?: string;
+    content?: string;
+    [field: string]: unknown;
+  }>;
+  summary: { count: number; total_bytes: number; total_tokens: number };
+  session?: string;
+  [field: string]: unknown;
+}
+
+type TextOnly<T extends { format?: string }> = T & {
+  json?: false;
+  format?: Exclude<T['format'], 'json'>;
+};
+
+/** Search a project. In positional calls, path defaults to the current directory. */
+export declare function search(options: TextOnly<DirectSearchOptions>): Promise<string>;
+export declare function search(options: DirectSearchOptions): Promise<string | ProbeResponse>;
 export declare function search(
   query: string,
   path?: string,
-  options?: {
-    maxResults?: number;
-    timeout?: number;
-    allowTests?: boolean;
-  }
-): Promise<any>;
+  options?: Pick<DirectSearchOptions, 'maxResults' | 'timeout' | 'allowTests'>
+): Promise<string>;
 
-/**
- * Structural code query using ast-grep
- */
+/** Run a structural query. The CLI detects the language when omitted. */
+export declare function query(options: TextOnly<DirectQueryOptions>): Promise<string>;
+export declare function query(options: DirectQueryOptions): Promise<string | ProbeResponse>;
 export declare function query(
   pattern: string,
   path?: string,
-  options?: {
-    language?: string;
-    maxResults?: number;
-  }
-): Promise<any>;
+  options?: Pick<DirectQueryOptions, 'language' | 'maxResults'>
+): Promise<string>;
 
 /**
  * Standard grep-style search that works across multiple operating systems
@@ -859,17 +921,13 @@ export declare function grep(options: {
  */
 export declare function symbols(options: SymbolsParams): Promise<FileSymbols[]>;
 
-/**
- * Extract code blocks from files
- */
-export declare function extract(
-  files: string[],
-  path?: string,
-  options?: {
-    contextLines?: number;
-    format?: 'plain' | 'markdown' | 'json' | 'xml' | 'color' | 'outline-xml' | 'outline-diff';
-  }
-): Promise<any>;
+type ExtractSettings = Pick<ExtractParams, 'contextLines' | 'format'>;
+
+/** Extract selectors relative to cwd (the second argument in positional calls). */
+export declare function extract(options: TextOnly<DirectExtractOptions>): Promise<string>;
+export declare function extract(options: DirectExtractOptions): Promise<string | ProbeResponse>;
+export declare function extract(files: string[], path?: string, options?: TextOnly<ExtractSettings>): Promise<string>;
+export declare function extract(files: string[], path?: string, options?: ExtractSettings): Promise<string | ProbeResponse>;
 
 /**
  * Create search tool instance

@@ -106,7 +106,12 @@ fn test_query_xml_output_rust_functions() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -253,7 +258,12 @@ fn test_query_xml_output_javascript_functions() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -311,7 +321,12 @@ fn test_query_xml_output_with_special_characters() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -393,6 +408,51 @@ fn test_query_xml_output_with_special_characters() {
 }
 
 #[test]
+fn query_xml_round_trips_cdata_terminators() {
+    let dir = TempDir::new().unwrap();
+    let source = r#"print("left]]>middle]]>right")"#;
+    create_test_file(&dir, "message.py", source);
+    let output = Command::new(env!("CARGO_BIN_EXE_probe"))
+        .current_dir(dir.path())
+        .args([
+            "query",
+            "print($VALUE)",
+            ".",
+            "-l",
+            "python",
+            "--format",
+            "xml",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let doc = Document::parse(&stdout).expect("query should produce well-formed XML");
+    let code = doc.descendants().find(|n| n.has_tag_name("code")).unwrap();
+    let decoded: String = code.children().filter_map(|n| n.text()).collect();
+    assert_eq!(decoded, source);
+
+    let summary = doc
+        .descendants()
+        .find(|n| n.has_tag_name("summary"))
+        .unwrap();
+    let total = |name: &str| {
+        summary
+            .children()
+            .find(|n| n.has_tag_name(name))
+            .unwrap()
+            .text()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(total("count"), 1);
+    assert_eq!(total("total_bytes"), source.len());
+    assert!(total("total_tokens") > 0);
+}
+
+#[test]
 fn test_query_xml_output_with_multiple_languages() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     create_test_directory_structure(&temp_dir);
@@ -412,7 +472,12 @@ fn test_query_xml_output_with_multiple_languages() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -484,7 +549,12 @@ fn test_query_xml_output_with_no_results() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);

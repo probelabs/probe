@@ -183,7 +183,7 @@ class User extends BaseModel implements SearchableInterface
     let ctx = TestContext::new();
     let output = ctx.run_probe(&[
         "search",
-        "Cacheable OR SearchableInterface OR BaseModel OR __construct OR App\\Core",
+        r#""namespace" OR "trait" OR "interface" OR "class" OR "function""#,
         test_file.to_str().unwrap(),
         "--format",
         "outline",
@@ -191,27 +191,27 @@ class User extends BaseModel implements SearchableInterface
         "20",
     ])?;
 
-    // Should extract PHP-specific constructs
+    // Check declarations so the echoed search pattern cannot satisfy the assertions.
     assert!(
-        output.contains("trait") || output.contains("Cacheable"),
+        output.contains("trait Cacheable"),
         "Should extract traits - output: {}",
         output
     );
 
     assert!(
-        output.contains("namespace") || output.contains("App\\Core"),
+        output.contains("namespace App\\Core;"),
         "Should show namespace - output: {}",
         output
     );
 
     assert!(
-        output.contains("interface") || output.contains("SearchableInterface"),
+        output.contains("interface SearchableInterface"),
         "Should extract interfaces - output: {}",
         output
     );
 
     assert!(
-        output.contains("abstract") || output.contains("BaseModel"),
+        output.contains("abstract class BaseModel"),
         "Should extract abstract classes - output: {}",
         output
     );
@@ -467,7 +467,7 @@ function validateCalculatorBehavior(): bool
     let ctx = TestContext::new();
     let output = ctx.run_probe(&[
         "search",
-        "CalculatorTest OR it_can_add_two_numbers OR testMultiplication OR testSimpleAddition",
+        "Calculator",
         test_file.to_str().unwrap(),
         "--format",
         "outline",

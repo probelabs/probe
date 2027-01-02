@@ -205,7 +205,10 @@ impl LanguageDetector {
             (Regex::new(r"^#!/.*\bphp").unwrap(), Language::Php),
             (Regex::new(r"^#!/.*\blua").unwrap(), Language::Lua),
             (Regex::new(r"^#!/.*\belixir").unwrap(), Language::Elixir),
-            (Regex::new(r"^#!/.*\b(?:ba|z)?sh\b").unwrap(), Language::Bash),
+            (
+                Regex::new(r"^#!/.*\b(?:ba|z)?sh\b").unwrap(),
+                Language::Bash,
+            ),
         ];
 
         Self {

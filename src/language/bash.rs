@@ -77,7 +77,7 @@ impl LanguageImpl for BashLanguage {
                 let name = name_node.utf8_text(source).unwrap_or("");
                 if name.contains("test") || name.contains("Test") {
                     if debug_mode {
-                        println!("DEBUG: Test node detected (Bash): test function '{name}'");
+                        eprintln!("DEBUG: Test node detected (Bash): test function '{name}'");
                     }
                     return true;
                 }
@@ -91,7 +91,7 @@ impl LanguageImpl for BashLanguage {
                 let name = self.get_node_text(&name_node, source);
                 if name.trim().starts_with("@test") {
                     if debug_mode {
-                        println!("DEBUG: Test node detected (Bash): bats @test block");
+                        eprintln!("DEBUG: Test node detected (Bash): bats @test block");
                     }
                     return true;
                 }
@@ -126,22 +126,34 @@ impl LanguageImpl for BashLanguage {
                 // Show the condition line
                 let text = self.get_node_text(node, source);
                 let first_line = text.lines().next().unwrap_or("");
-                Some(format!("{} ... fi", self.truncate_signature(first_line, 60)))
+                Some(format!(
+                    "{} ... fi",
+                    self.truncate_signature(first_line, 60)
+                ))
             }
             "case_statement" => {
                 let text = self.get_node_text(node, source);
                 let first_line = text.lines().next().unwrap_or("");
-                Some(format!("{} ... esac", self.truncate_signature(first_line, 60)))
+                Some(format!(
+                    "{} ... esac",
+                    self.truncate_signature(first_line, 60)
+                ))
             }
             "for_statement" | "c_style_for_statement" => {
                 let text = self.get_node_text(node, source);
                 let first_line = text.lines().next().unwrap_or("");
-                Some(format!("{} ... done", self.truncate_signature(first_line, 60)))
+                Some(format!(
+                    "{} ... done",
+                    self.truncate_signature(first_line, 60)
+                ))
             }
             "while_statement" => {
                 let text = self.get_node_text(node, source);
                 let first_line = text.lines().next().unwrap_or("");
-                Some(format!("{} ... done", self.truncate_signature(first_line, 60)))
+                Some(format!(
+                    "{} ... done",
+                    self.truncate_signature(first_line, 60)
+                ))
             }
             "heredoc_body" => {
                 // Show a preview of the heredoc content
@@ -339,9 +351,7 @@ function deploy {
 
         let decl = get_first_node_of_kind(root, "declaration_command").unwrap();
         assert!(lang.is_acceptable_parent(&decl));
-        let sig2 = lang
-            .get_symbol_signature(&decl, source.as_bytes())
-            .unwrap();
+        let sig2 = lang.get_symbol_signature(&decl, source.as_bytes()).unwrap();
         assert!(sig2.contains("readonly"));
         assert!(sig2.contains("LOG_DIR"));
     }
@@ -453,9 +463,7 @@ fi
 
         let inside = commands
             .iter()
-            .find(|c| {
-                lang.get_node_text(c, source.as_bytes()).contains("inside")
-            })
+            .find(|c| lang.get_node_text(c, source.as_bytes()).contains("inside"))
             .copied()
             .unwrap();
         let parent_fn = lang.find_parent_function(inside);

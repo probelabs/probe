@@ -66,7 +66,8 @@ fn test_required_terms_with_filename_matching() {
 
     // Run the search with the query "api +load +process"
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_probe"))
-        .args(["search", "api +load +process", temp_path.to_str().unwrap()])
+        .args(["search", "api +load +process"])
+        .arg(temp_path)
         .env("DEBUG", "1")
         .env("RUST_BACKTRACE", "1")
         .output()
@@ -75,6 +76,7 @@ fn test_required_terms_with_filename_matching() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
+    assert!(output.status.success(), "{stderr}");
     println!("STDOUT: {stdout}");
     println!("STDERR: {stderr}");
 

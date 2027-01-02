@@ -2714,6 +2714,63 @@ impl LspDaemon {
                 }
             }
 
+            DaemonRequest::LiveDefinition {
+                request_id,
+                file_path,
+                line,
+                column,
+                workspace_hint,
+            } => {
+                let result = async {
+                    anyhow::ensure!(
+                        !should_exclude_from_lsp(&file_path),
+                        "File is excluded from LSP processing"
+                    );
+                    let file = safe_canonicalize(&file_path);
+                    let language = self.detector.detect(&file)?;
+                    anyhow::ensure!(language != Language::Unknown, "Unknown language");
+                    self.workspace_resolver
+                        .lock()
+                        .await
+                        .resolve_workspace(&file, workspace_hint)?;
+                    let root = workspace_utils::resolve_lsp_workspace_root(language, &file)?;
+                    let instance = self
+                        .server_manager
+                        .ensure_workspace_registered(language, root.clone())
+                        .await?;
+                    let instance = instance.lock().await;
+                    let mut roots: Vec<_> =
+                        instance.registered_workspaces.iter().cloned().collect();
+                    roots.extend(instance.bootstrap_workspace.clone());
+                    roots.push(root);
+                    // Graph edges do not identify an exact occurrence. Do not
+                    // read or update the graph for live requests.
+                    let Some(reply) = instance
+                        .server
+                        .live_definition(roots, &file, line, column)
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    Self::parse_live_definition_response(&reply).map(Some)
+                }
+                .await;
+
+                match result {
+                    Ok(locations) => DaemonResponse::Definition {
+                        request_id,
+                        warnings: locations
+                            .is_none()
+                            .then(|| vec!["Workspace changes could not be checked.".to_owned()]),
+                        locations: locations.unwrap_or_default(),
+                    },
+                    Err(e) => DaemonResponse::Error {
+                        request_id,
+                        error: e.to_string(),
+                    },
+                }
+            }
+
             DaemonRequest::Definition {
                 request_id,
                 file_path,
@@ -4203,6 +4260,63 @@ impl LspDaemon {
     // ========================================================================================
     // LSP Response Parsing Helper Functions
     // ========================================================================================
+
+    /// Preserve every target in server order. Dropping an invalid entry could
+    /// turn an ambiguous definition into an apparently unique one.
+    fn parse_live_definition_response(response: &serde_json::Value) -> Result<Vec<Location>> {
+        use serde::Deserialize;
+        use serde_json::Value;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LocationLink {
+            target_uri: String,
+            target_range: Range,
+            target_selection_range: Range,
+        }
+
+        fn parse_target(value: &Value) -> Result<Location> {
+            let point = |p: &Position| (p.line, p.character);
+            anyhow::ensure!(value.is_object(), "Expected a Location or LocationLink");
+            let location = if value.get("targetUri").is_some() {
+                let link = LocationLink::deserialize(value)?;
+                // The selection points at the name. The full range can start
+                // at a doc comment or attribute several lines earlier.
+                let range = link.target_selection_range;
+                anyhow::ensure!(
+                    point(&link.target_range.start) <= point(&range.start)
+                        && point(&range.end) <= point(&link.target_range.end),
+                    "Definition selection is outside the target range"
+                );
+                Location {
+                    uri: link.target_uri,
+                    range,
+                }
+            } else {
+                Location::deserialize(value)?
+            };
+            anyhow::ensure!(!location.uri.trim().is_empty(), "Empty definition URI");
+            anyhow::ensure!(
+                point(&location.range.start) <= point(&location.range.end),
+                "Reversed definition range"
+            );
+            Ok(location)
+        }
+
+        let targets = match response {
+            Value::Null => return Ok(Vec::new()),
+            Value::Array(items) => items.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        targets
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                parse_target(value)
+                    .with_context(|| format!("Invalid definition target {}", index + 1))
+            })
+            .collect()
+    }
 
     /// Parse LSP definition response (JSON) into Vec<Location>
     fn parse_definition_response(response: &serde_json::Value) -> Result<Vec<Location>> {
@@ -8251,4 +8365,78 @@ fn should_exclude_from_lsp(file_path: &Path) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod definition_response_tests {
+    use super::LspDaemon;
+    use serde_json::{json, Value};
+
+    fn range(line: u32, start: u32, end: u32) -> Value {
+        json!({
+            "start": {"line": line, "character": start},
+            "end": {"line": line, "character": end}
+        })
+    }
+
+    fn normalized(reply: Value) -> Value {
+        serde_json::to_value(LspDaemon::parse_live_definition_response(&reply).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn empty_and_ordinary_locations_keep_their_wire_coordinates() {
+        assert_eq!(normalized(Value::Null), json!([]));
+        assert_eq!(normalized(json!([])), json!([]));
+        let first = json!({"uri": "file:///a.rs", "range": range(0, 0, 0)});
+        let second = json!({"uri": "file:///a.rs", "range": range(0, 12, 17)});
+        assert_eq!(normalized(first.clone()), json!([first]));
+        let many = json!([second, first, second]);
+        assert_eq!(normalized(many.clone()), many);
+    }
+
+    #[test]
+    fn links_use_selection_ranges_and_preserve_all_targets_in_order() {
+        let link = json!({
+            "originSelectionRange": range(7, 3, 8),
+            "targetUri": "file:///my%20file.rs",
+            "targetRange": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 9, "character": 1}
+            },
+            "targetSelectionRange": range(3, 4, 9)
+        });
+        let expected = json!({"uri": "file:///my%20file.rs", "range": range(3, 4, 9)});
+        assert_eq!(normalized(link.clone()), json!([expected]));
+        let mut other = link.clone();
+        other["targetSelectionRange"] = range(5, 4, 9);
+        let other_expected = json!({"uri": "file:///my%20file.rs", "range": range(5, 4, 9)});
+        let ordinary = json!({"uri": "file:///a.rs", "range": range(0, 2, 7)});
+        assert_eq!(
+            normalized(json!([link, ordinary, other])),
+            json!([expected, ordinary, other_expected])
+        );
+    }
+
+    #[test]
+    fn malformed_entries_fail_the_entire_reply() {
+        let valid = json!({"uri": "file:///a.rs", "range": range(0, 0, 1)});
+        for invalid in [
+            Value::Null,
+            json!({"uri": "file:///b.rs"}),
+            json!({"uri": "", "range": range(0, 0, 1)}),
+            json!({"uri": "file:///b.rs", "range": range(1, 4, 2)}),
+            json!({"targetUri": "file:///b.rs", "targetRange": range(2, 0, 6)}),
+            json!({
+                "targetUri": "file:///b.rs",
+                "targetRange": range(2, 0, 6),
+                "targetSelectionRange": range(2, 5, 7)
+            }),
+        ] {
+            let reply = json!([valid, invalid]);
+            assert!(
+                LspDaemon::parse_live_definition_response(&reply).is_err(),
+                "{reply}"
+            );
+        }
+    }
 }

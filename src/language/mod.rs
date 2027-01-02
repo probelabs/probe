@@ -5,7 +5,10 @@
 pub mod block_handling;
 pub mod common;
 pub mod crystal;
+pub(crate) mod declaration;
+pub(crate) mod extensions;
 pub mod factory;
+pub(crate) mod header_recovery;
 pub mod language_trait;
 pub mod parser;
 pub mod parser_pool;

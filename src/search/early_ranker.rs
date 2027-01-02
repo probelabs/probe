@@ -1,3 +1,4 @@
+use super::query::QueryPlan;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -31,18 +32,43 @@ pub fn calculate_early_score(
     total_files: usize,
     avg_doc_length: f64,
 ) -> f64 {
+    score_positive_terms(
+        file_info,
+        query_terms.len(),
+        &HashSet::new(),
+        document_frequencies,
+        total_files,
+        avg_doc_length,
+    )
+}
+
+fn score_positive_terms(
+    file_info: &FileMatchInfo,
+    term_count: usize,
+    excluded: &HashSet<usize>,
+    document_frequencies: &HashMap<usize, usize>,
+    total_files: usize,
+    avg_doc_length: f64,
+) -> f64 {
     // BM25 parameters
     let k1 = 1.2;
     let b = 0.75;
 
     // Document length normalization
     let doc_length = file_info.estimated_lines as f64;
-    let length_norm = 1.0 - b + b * (doc_length / avg_doc_length);
+    let length_norm = 1.0 - b + b * (doc_length / avg_doc_length.max(1.0));
 
     let mut score = 0.0;
+    let mut matched_terms = 0;
 
-    // Score content matches
-    for (term_idx, line_matches) in &file_info.content_matches {
+    // Process term IDs in order to keep floating-point tie breaks deterministic.
+    let mut content: Vec<_> = file_info.content_matches.iter().collect();
+    content.sort_unstable_by_key(|(&idx, _)| idx);
+    for (term_idx, line_matches) in content {
+        if excluded.contains(term_idx) {
+            continue;
+        }
+        matched_terms += 1;
         // Use line count as proxy for term frequency
         let tf = line_matches.len() as f64;
 
@@ -57,7 +83,15 @@ pub fn calculate_early_score(
 
     // Boost for filename matches (significant signal of relevance)
     let filename_boost = 2.0;
-    for term_idx in &file_info.filename_matched_terms {
+    let mut filenames: Vec<_> = file_info.filename_matched_terms.iter().collect();
+    filenames.sort_unstable();
+    for term_idx in filenames {
+        if excluded.contains(term_idx) {
+            continue;
+        }
+        if !file_info.content_matches.contains_key(term_idx) {
+            matched_terms += 1;
+        }
         let df = document_frequencies.get(term_idx).copied().unwrap_or(1);
         let idf = calculate_idf(total_files, df);
         score += idf * filename_boost;
@@ -65,11 +99,10 @@ pub fn calculate_early_score(
 
     // Coverage boost - files matching more query terms are likely more relevant
     // Using exponential boost to strongly favor files matching more unique terms
-    let matched_terms = file_info.content_matches.len() + file_info.filename_matched_terms.len();
-    let coverage = if query_terms.is_empty() {
+    let coverage = if term_count == 0 {
         0.0
     } else {
-        matched_terms as f64 / query_terms.len() as f64
+        matched_terms.min(term_count) as f64 / term_count as f64
     };
     score *= 1.0 + coverage.powf(1.5) * 2.0; // Max 3x boost for 100% coverage
 
@@ -89,7 +122,15 @@ pub fn get_filename_matches(
 
         for (term, &idx) in term_indices {
             let term_lower = term.to_lowercase();
-            if filename_lower.contains(&term_lower) {
+            if !term_lower.is_empty()
+                && (if term_lower.chars().count() == 1 {
+                    filename_lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|part| part == term_lower)
+                } else {
+                    filename_lower.contains(&term_lower)
+                })
+            {
                 matched_indices.insert(idx);
             }
         }
@@ -120,6 +161,37 @@ pub fn rank_files_early(
     term_indices: &HashMap<String, usize>,
     file_sizes: &HashMap<PathBuf, usize>, // Pre-computed file sizes (in lines)
 ) -> Vec<EarlyRankResult> {
+    rank_files(
+        file_matches,
+        query_terms,
+        term_indices,
+        &HashSet::new(),
+        file_sizes,
+    )
+}
+
+/// Score the normalized, positive query terms while keeping negative matches in
+/// the file metadata for the subsequent AST filter.
+pub(super) fn rank_files_for_plan(
+    file_matches: Vec<(PathBuf, HashMap<usize, Vec<usize>>)>,
+    plan: &QueryPlan,
+    file_sizes: &HashMap<PathBuf, usize>,
+) -> Vec<EarlyRankResult> {
+    let excluded = plan
+        .excluded_terms
+        .iter()
+        .filter_map(|term| plan.term_indices.get(term).copied())
+        .collect();
+    rank_files(file_matches, &[], &plan.term_indices, &excluded, file_sizes)
+}
+
+fn rank_files(
+    file_matches: Vec<(PathBuf, HashMap<usize, Vec<usize>>)>,
+    query_terms: &[String],
+    term_indices: &HashMap<String, usize>,
+    excluded: &HashSet<usize>,
+    file_sizes: &HashMap<PathBuf, usize>,
+) -> Vec<EarlyRankResult> {
     let total_files = file_matches.len();
     if total_files == 0 {
         return Vec::new();
@@ -149,9 +221,10 @@ pub fn rank_files_early(
             estimated_lines,
         };
 
-        let score = calculate_early_score(
+        let score = score_positive_terms(
             &file_info,
-            query_terms,
+            term_indices.len() - excluded.len(),
+            excluded,
             &doc_frequencies,
             total_files,
             avg_doc_length,
@@ -169,6 +242,7 @@ pub fn rank_files_early(
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
     });
 
     results
@@ -232,6 +306,32 @@ pub fn estimate_files_needed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_coverage_counts_a_term_once_and_ignores_exclusions() {
+        let file = FileMatchInfo {
+            path: "copper.rs".into(),
+            content_matches: HashMap::from([(0, vec![1]), (2, vec![1, 2, 3])]),
+            filename_matched_terms: HashSet::from([0]),
+            estimated_lines: 10,
+        };
+        let excluded = HashSet::from([2]);
+        let frequencies = HashMap::from([(0, 1), (2, 1)]);
+        let actual = score_positive_terms(&file, 2, &excluded, &frequencies, 10, 10.0);
+        // IDF times one content hit and a 2x filename bonus. Coverage is 1/2.
+        let expected = calculate_idf(10, 1) * 3.0 * (1.0 + 2.0 * 0.5_f64.powf(1.5));
+        assert!((actual - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn early_ranking_breaks_ties_by_path() {
+        let plan = super::super::query::create_query_plan("copper", false).unwrap();
+        let terms = HashMap::from([(0, vec![1])]);
+        let files = vec![("z.rs".into(), terms.clone()), ("a.rs".into(), terms)];
+        let ranked = rank_files_for_plan(files, &plan, &HashMap::new());
+        assert_eq!(ranked[0].path, Path::new("a.rs"));
+        assert!(ranked.iter().all(|r| r.score.is_finite()));
+    }
 
     #[test]
     fn test_early_scoring() {

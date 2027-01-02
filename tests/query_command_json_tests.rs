@@ -106,7 +106,12 @@ fn test_query_json_output_rust_functions() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -213,7 +218,12 @@ fn test_query_json_output_javascript_functions() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -260,7 +270,12 @@ fn test_query_json_output_with_special_characters() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -411,7 +426,12 @@ fn test_query_json_output_with_multiple_languages() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -451,6 +471,30 @@ fn test_query_json_output_with_multiple_languages() {
 }
 
 #[test]
+fn mixed_language_query_keeps_matches_when_another_grammar_rejects_the_pattern() {
+    let temp_dir = TempDir::new().unwrap();
+    create_test_directory_structure(&temp_dir);
+    create_test_file(
+        &temp_dir,
+        "src/carrier.js",
+        "class Carrier { deliver() {} }\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_probe"))
+        .args(["query", "class $NAME { $$$METHODS }"])
+        .arg(temp_dir.path())
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["summary"]["count"], 1);
+    assert_eq!(
+        json["results"][0]["content"],
+        "class Carrier { deliver() {} }"
+    );
+}
+
+#[test]
 fn test_query_json_output_with_no_results() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     create_test_directory_structure(&temp_dir);
@@ -468,7 +512,12 @@ fn test_query_json_output_with_no_results() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);

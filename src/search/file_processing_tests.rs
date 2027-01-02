@@ -75,6 +75,46 @@ mod tests {
     // Removed test_process_file_by_filename as it's not available in the current API
 
     #[test]
+    fn exact_outline_preserves_literal_rows_without_ranking_terms() {
+        let dir = TempDir::new().unwrap();
+        let path = create_test_file(
+            &dir,
+            "client.rs",
+            "fn send() {\n    request.get_body();\n    response.get_body();\n}\n",
+        );
+        let plan = crate::search::query::create_query_plan(".get_body(", true).unwrap();
+        let (term, &index) = plan.term_indices.iter().next().unwrap();
+        let rows = HashSet::from([2, 3]);
+        let params = crate::search::file_processing::FileProcessingParams {
+            path: &path,
+            line_numbers: &rows,
+            allow_tests: false,
+            term_matches: &HashMap::from([(index, rows.clone())]),
+            num_queries: 1,
+            filename_matched_queries: HashSet::new(),
+            queries_terms: &[vec![(term.clone(), term.clone())]],
+            preprocessed_queries: None,
+            query_plan: &plan,
+            no_merge: false,
+            lsp: false,
+        };
+        let (full, _) = process_file_with_results(&params).unwrap();
+        let (outline, _) = crate::search::file_processing::process_with_calls(
+            &params, None, None, None, true, 0, None,
+        )
+        .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(outline.len(), full.len());
+        assert!(full[0].tokenized_content.is_some());
+        assert!(outline[0].tokenized_content.is_none());
+        assert_eq!(outline[0].code, full[0].code);
+        assert_eq!(outline[0].lines, full[0].lines);
+        assert_eq!(outline[0].matched_lines, full[0].matched_lines);
+        assert_eq!(outline[0].matched_keywords, full[0].matched_keywords);
+        assert_eq!(outline[0].matched_keywords, Some(vec![term.clone()]));
+    }
+
+    #[test]
     fn test_process_file_with_results_single_line() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let content = "line 1\nline 2\nline 3\nline 4\nline 5\n";

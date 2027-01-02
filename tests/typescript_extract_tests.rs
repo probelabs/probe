@@ -179,10 +179,10 @@ declare namespace GreetingLib {
 
     let expected_outputs = vec![
         (1, 1, 1), // initial blank line
-        (2, 2, 2), // !! BUG - should match lines 2-5
-        (3, 3, 3), // !! BUG - should match lines 2-5
-        (4, 4, 4), // !! BUG - should match lines 2-5
-        (5, 5, 5), // !! BUG - should match lines 2-5
+        (2, 2, 5),
+        (3, 2, 5),
+        (4, 2, 5),
+        (5, 2, 5),
         // BUG (6, 2, 38), // !! BUG - blank line - should match entire module
         // BUG (7, 7, 14), // printTextOrNumberOrBool function
         (8, 7, 14),  // printTextOrNumberOrBool function

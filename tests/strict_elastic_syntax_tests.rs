@@ -172,7 +172,7 @@ fn test_strict_syntax_accepts_explicit_operators() {
 
     // Should execute search (may or may not find results, but shouldn't error on syntax)
     assert!(
-        stdout.contains("Found ") || stdout.contains("No results found."),
+        stdout.contains("fn error_handler("),
         "Should execute search successfully. stdout: {}",
         stdout
     );
@@ -207,7 +207,7 @@ fn test_strict_syntax_accepts_quoted_snake_case() {
 
     // Should execute search
     assert!(
-        stdout.contains("Found ") || stdout.contains("No results found."),
+        stdout.contains("fn get_user_id("),
         "Should execute search successfully. stdout: {}",
         stdout
     );
@@ -242,7 +242,7 @@ fn test_strict_syntax_accepts_quoted_camel_case() {
 
     // Should execute search
     assert!(
-        stdout.contains("Found ") || stdout.contains("No results found."),
+        stdout.contains("fn getUserName("),
         "Should execute search successfully. stdout: {}",
         stdout
     );
@@ -277,7 +277,7 @@ fn test_strict_syntax_accepts_single_word() {
 
     // Should execute search
     assert!(
-        stdout.contains("Found ") || stdout.contains("No results found."),
+        stdout.contains("fn handle_error("),
         "Should execute search successfully. stdout: {}",
         stdout
     );
@@ -312,7 +312,8 @@ fn test_strict_syntax_accepts_complex_query() {
 
     // Should execute search
     assert!(
-        stdout.contains("Found ") || stdout.contains("No results found."),
+        !stdout.contains("Failed to parse")
+            && (stdout.contains("Found ") || stdout.contains("No results found.")),
         "Should execute search successfully. stdout: {}",
         stdout
     );
@@ -346,7 +347,7 @@ fn test_without_strict_syntax_flag_allows_vague_queries() {
 
     // Should execute search normally
     assert!(
-        stdout.contains("Found ") || stdout.contains("No results found."),
+        stdout.contains("fn error_handler("),
         "Should execute search successfully. stdout: {}",
         stdout
     );

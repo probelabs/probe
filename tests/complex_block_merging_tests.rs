@@ -38,6 +38,10 @@ fn test_merge_different_node_types() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
     let block2 = SearchResult {
@@ -67,6 +71,10 @@ fn test_merge_different_node_types() {
     tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
 };
 
@@ -97,6 +105,10 @@ fn test_merge_different_node_types() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -168,6 +180,10 @@ fn test_merge_with_gaps() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -199,6 +215,10 @@ fn test_merge_with_gaps() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -232,6 +252,10 @@ fn test_merge_with_gaps() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -331,6 +355,10 @@ fn test_merge_overlapping_blocks() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -362,6 +390,10 @@ fn test_merge_overlapping_blocks() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -540,6 +572,10 @@ fn test_merge_parent_child_blocks() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -571,6 +607,10 @@ fn test_merge_parent_child_blocks() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 

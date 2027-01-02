@@ -73,6 +73,12 @@ fn generate_cache_key(
     format!("{path_str}_{allow_tests_str}_{ignores_hash}_{gitignore_str}")
 }
 
+// Match the CLI and config loader. A false, empty or unrecognized value
+// must not disable ignore files just because the variable is present.
+fn no_gitignore_from_env() -> bool {
+    std::env::var("PROBE_NO_GITIGNORE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Get a list of files in a directory, respecting ignore patterns and test file exclusions.
 /// This function will use a cached list if available, or build and cache a new list if not.
 pub fn get_file_list(
@@ -81,14 +87,32 @@ pub fn get_file_list(
     custom_ignores: &[String],
     no_gitignore: bool,
 ) -> Result<Arc<FileList>> {
+    if is_ignored_root(path) {
+        return Ok(Arc::new(empty_list()));
+    }
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
     let start_time = Instant::now();
 
+    // Resolve this once so the cache key and the walk use the same rules.
+    let no_gitignore = no_gitignore || no_gitignore_from_env();
     if debug_mode {
-        println!("DEBUG: Getting file list for path: {path:?}");
-        println!("DEBUG: allow_tests: {allow_tests}");
-        println!("DEBUG: custom_ignores: {custom_ignores:?}");
-        println!("DEBUG: no_gitignore: {no_gitignore}");
+        eprintln!("DEBUG: Getting file list for path: {path:?}");
+        eprintln!("DEBUG: allow_tests: {allow_tests}");
+        eprintln!("DEBUG: custom_ignores: {custom_ignores:?}");
+        eprintln!("DEBUG: no_gitignore: {no_gitignore}");
+    }
+
+    // Folder-restricted SDK searches validate each explicit root and must
+    // never reuse an unrestricted inventory or descend into linked folders.
+    if std::env::var_os("PROBE_SEARCH_NO_FOLLOW").is_some() {
+        return walk_files(
+            path,
+            allow_tests,
+            custom_ignores,
+            no_gitignore,
+            WalkMode::Restricted,
+        )
+        .map(Arc::new);
     }
 
     // Create a cache key for this request
@@ -100,7 +124,7 @@ pub fn get_file_list(
         if let Some(file_list) = cache.get(&cache_key) {
             let elapsed = start_time.elapsed();
             if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: Found file list in cache with {} files (retrieved in {})",
                     file_list.files.len(),
                     format_duration(elapsed)
@@ -112,10 +136,16 @@ pub fn get_file_list(
 
     // If not in cache, build the file list
     if debug_mode {
-        println!("DEBUG: File list not found in cache, building new list");
+        eprintln!("DEBUG: File list not found in cache, building new list");
     }
 
-    let file_list = build_file_list(path, allow_tests, custom_ignores, no_gitignore)?;
+    let file_list = walk_files(
+        path,
+        allow_tests,
+        custom_ignores,
+        no_gitignore,
+        WalkMode::FollowLinks,
+    )?;
     let file_count = file_list.files.len();
 
     // Cache the file list
@@ -127,7 +157,7 @@ pub fn get_file_list(
 
     let elapsed = start_time.elapsed();
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Built and cached new file list with {} files in {}",
             file_count,
             format_duration(elapsed)
@@ -147,51 +177,351 @@ pub const IGNORED_DIR_NAMES: &[&str] = &[
     "__pycache__",
 ];
 
-/// Returns `true` if any component of `path` is a directory name that should
-/// never be searched (e.g. `.visor`, `node_modules`, `.git`).
-pub fn path_contains_ignored_component(path: &Path) -> bool {
-    path.components().any(|c| {
-        if let std::path::Component::Normal(name) = c {
-            let name_str = name.to_string_lossy();
-            IGNORED_DIR_NAMES.iter().any(|ignored| *ignored == name_str.as_ref())
+// macOS and Windows commonly resolve these ASCII names without regard to
+// case. Apply the same policy to raw paths, link targets and directory walks.
+const IGNORE_CASE: bool = cfg!(any(target_os = "macos", windows));
+
+fn ignored_name(name: &std::ffi::OsStr) -> bool {
+    IGNORED_DIR_NAMES.iter().any(|ignored| {
+        if IGNORE_CASE {
+            name.eq_ignore_ascii_case(ignored)
         } else {
-            false
+            name == *ignored
         }
     })
 }
 
+/// Returns `true` if any component of `path` is a directory name that should
+/// never be searched (e.g. `.visor`, `node_modules`, `.git`).
+pub fn path_contains_ignored_component(path: &Path) -> bool {
+    path.components().any(
+        |component| matches!(component, std::path::Component::Normal(name) if ignored_name(name)),
+    )
+}
+
+/// Respect both the spelling of a requested root and its destination.
+/// A link can hide an ignored component on either side of the resolution.
+pub fn is_ignored_root(path: &Path) -> bool {
+    if path_contains_ignored_component(path) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if crate::path_safety::is_ci_environment() {
+        return ignored_link_chain(path);
+    }
+    path.canonicalize()
+        .is_ok_and(|p| path_contains_ignored_component(&p))
+}
+
+// Windows CI workspaces can contain cyclic junctions. Resolve one component
+// at a time without canonicalizing the entire path, retaining any suffix
+// below the link. Exercise the same resolution logic with Unix symlinks.
+#[cfg(any(windows, all(test, unix)))]
+fn ignored_link_chain(path: &Path) -> bool {
+    let Ok(mut path) = std::path::absolute(path) else {
+        return false;
+    };
+    'resolve: for _ in 0..32 {
+        if path_contains_ignored_component(&path) {
+            return true;
+        }
+        let mut prefix = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            prefix.push(part);
+            if !matches!(part, std::path::Component::Normal(_))
+                || !crate::path_safety::is_symlink_or_junction(&prefix)
+            {
+                continue;
+            }
+            // Some Windows reparse points are not links.
+            let Ok(target) = std::fs::read_link(&prefix) else {
+                continue;
+            };
+            prefix.pop();
+            prefix.push(target);
+            prefix.push(parts.as_path());
+            path = prefix;
+            continue 'resolve;
+        }
+        return false;
+    }
+    // Never admit an unresolved cycle or excessively long chain.
+    true
+}
+
+fn empty_list() -> FileList {
+    FileList {
+        files: Vec::new(),
+        created_at: Instant::now(),
+    }
+}
+
+// A published JS package can ship its implementation exclusively under a
+// normally generated directory. Only consider the explicit search root,
+// never nested dependencies or a build sitting alongside a source checkout.
+fn packaged_runtime(root: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    const LIMIT: u64 = 256 * 1024;
+    // A package root alias must not make a hidden build tree eligible.
+    if !root.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let manifest = root.join("package.json");
+    let meta = manifest.symlink_metadata().ok()?;
+    if !meta.is_file()
+        || meta.len() > LIMIT
+        || [".git", "src", "source", "lib"]
+            .iter()
+            .any(|p| root.join(p).symlink_metadata().is_ok())
+    {
+        return None;
+    }
+    let mut data = String::new();
+    std::fs::File::open(manifest)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut data)
+        .ok()?;
+    if data.len() as u64 > LIMIT {
+        return None;
+    }
+    let package: serde_json::Value = serde_json::from_str(&data).ok()?;
+    // Preserve main's precedence. A partial distribution may omit the
+    // CommonJS entry while retaining an ESM export under the same tree.
+    let main = &package["main"];
+    let expected = if main.is_null() {
+        None
+    } else {
+        let main = main.as_str()?;
+        let entry = main.strip_prefix("./").unwrap_or(main);
+        if let Some(directory) = runtime_directory(root, entry) {
+            return Some(directory);
+        }
+        Some(entry.split('/').next()?)
+    };
+    // Only an explicit root export qualifies. A subpath or type declaration
+    // must not opt an entire generated directory into search and extract.
+    let exports = package.get("exports")?;
+    let target = exports.get(".").unwrap_or(exports);
+    exported_runtime(root, target, 3).filter(|d| expected.is_none_or(|m| m == *d))
+}
+
+// This is a bounded eligibility check, not a Node module resolver. Require
+// recognized runtime conditions with real files to agree on one directory.
+fn exported_runtime(root: &Path, target: &serde_json::Value, depth: u8) -> Option<&'static str> {
+    if let Some(path) = target.as_str() {
+        let entry = path.strip_prefix("./")?;
+        if entry.contains('\\') || entry.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        return runtime_directory(root, entry);
+    }
+    let conditions = target.as_object()?;
+    if depth == 0 || conditions.keys().any(|key| key.starts_with('.')) {
+        return None;
+    }
+    let mut dirs = ["node", "import", "require", "default"]
+        .iter()
+        .filter_map(|key| exported_runtime(root, conditions.get(*key)?, depth - 1));
+    let first = dirs.next()?;
+    dirs.all(|dir| dir == first).then_some(first)
+}
+
+fn runtime_directory(root: &Path, entry: &str) -> Option<&'static str> {
+    let mut parts = Path::new(entry).components();
+    let directory = match parts.next()?.as_os_str().to_str()? {
+        "build" => "build",
+        "dist" => "dist",
+        _ => return None,
+    };
+    let mut path = root.join(directory);
+    if !path.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    for part in parts {
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
+        // An entry beneath another generated or dependency directory is
+        // itself unsearchable. Do not let it enable unrelated siblings.
+        if matches!(
+            part.to_str()?,
+            "build" | "dist" | "node_modules" | "vendor" | "target"
+        ) {
+            return None;
+        }
+        path.push(part);
+        if path.symlink_metadata().ok()?.is_symlink() {
+            return None;
+        }
+    }
+    (path.is_file() && runtime_script(&path)).then_some(directory)
+}
+
+fn runtime_script(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("js" | "mjs" | "cjs" | "jsx")
+    )
+}
+
+// Extraction accepts explicit paths, which can be absolute or relative
+// to a package's parent. Require a single, real runtime subtree.
+pub(crate) fn packaged_source_root(path: &Path) -> Option<&Path> {
+    if !runtime_script(path) {
+        return None;
+    }
+    let mut dirs = path.ancestors().skip(1).filter(|d| {
+        matches!(
+            d.file_name().and_then(|s| s.to_str()),
+            Some("dist" | "build")
+        )
+    });
+    let directory = dirs.next()?;
+    // A CI workspace above the package may itself be named build.
+    // Reject nesting inside another published runtime, independently of
+    // whether the caller used an absolute path or changed directories.
+    if dirs.any(|dir| dir.parent().and_then(packaged_runtime).is_some()) {
+        return None;
+    }
+    let root = directory.parent()?;
+    if directory.file_name()? != packaged_runtime(root)? {
+        return None;
+    }
+    for entry in path.ancestors().take_while(|p| *p != root) {
+        if entry.symlink_metadata().ok()?.is_symlink() || entry.file_name().is_none() {
+            return None;
+        }
+    }
+    path.is_file().then_some(root)
+}
+
+/// Uncached source discovery for tools restricted to a single workspace.
+/// Use the same package, ignore and test rules as search, but never descend
+/// through a symlink. Keep these results out of the ordinary search cache.
+pub fn list_files_without_symlinks(root: &Path) -> Result<FileList> {
+    anyhow::ensure!(
+        root.symlink_metadata()?.is_dir(),
+        "Expected a directory, not a symlink"
+    );
+    walk_files(root, false, &[], no_gitignore_from_env(), WalkMode::Graph)
+}
+
+#[derive(Clone, Copy)]
+enum WalkMode<'a> {
+    FollowLinks,
+    Restricted,
+    Graph,
+    // Observe only regular files rejected by the test policy, never a pruned subtree.
+    Lines(&'a (dyn Fn(&Path) + Sync)),
+}
+
+#[cfg(test)]
+mod test_basename_tests;
+
+// The walk's built-in filename globs are case-sensitive ASCII prefix and
+// suffix checks. Avoid compiling dozens of regular expressions per root.
+// Explicit files bypass this filter. Custom globs and directory patterns
+// still use the ignore crate with their original base directory.
+fn test_basename(name: &std::ffi::OsStr) -> bool {
+    use crate::language::extensions::{JAVASCRIPT, PYTHON, TYPESCRIPT};
+    let name = name.to_string_lossy();
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let prefix = stem.starts_with("test_");
+    let suffix = stem.ends_with("_test");
+    match ext {
+        "rs" => prefix || suffix || stem == "tests" || stem.ends_with("_tests"),
+        "go" | "cc" | "cpp" | "cxx" => suffix,
+        "sh" => prefix || suffix,
+        "bats" => true,
+        "qml" => stem.starts_with("tst_"),
+        "cr" => stem.ends_with("_spec"),
+        "c" => prefix || suffix,
+        "rb" => prefix || suffix || stem.ends_with("_spec"),
+        "java" => stem.ends_with("Test"),
+        "php" => prefix || stem.ends_with("Test"),
+        _ if PYTHON.contains(&ext) => prefix || suffix,
+        _ if JAVASCRIPT.contains(&ext) || TYPESCRIPT.contains(&ext) => {
+            let stem = if TYPESCRIPT.contains(&ext) {
+                stem.strip_suffix(".d").unwrap_or(stem)
+            } else {
+                stem
+            };
+            stem.ends_with(".spec") || stem.ends_with(".test")
+        }
+        _ => false,
+    }
+}
+
 /// Build a list of files in a directory, respecting ignore patterns and test file exclusions.
-fn build_file_list(
+fn walk_files(
     path: &Path,
     allow_tests: bool,
     custom_ignores: &[String],
     no_gitignore: bool,
+    mode: WalkMode<'_>,
 ) -> Result<FileList> {
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Building file list for path: {path:?}");
+        eprintln!("DEBUG: Building file list for path: {path:?}");
     }
 
-    if path_contains_ignored_component(path) {
-        if debug_mode {
-            println!("DEBUG: Refusing to search inside ignored directory: {path:?}");
+    if is_ignored_root(path) || file_guard::is_hard_denied_path(path) && path.is_file() {
+        return Ok(empty_list());
+    }
+
+    // A literal file is the entire inventory. Walking it would compile all
+    // directory rules per argument, only to skip them at depth zero. Preserve
+    // explicit selection, but honor basename and cwd-relative exclusions.
+    if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        let mut excluded = false;
+        if !custom_ignores.is_empty() {
+            let mut builder = ignore::overrides::OverrideBuilder::new("");
+            for pattern in custom_ignores {
+                if let Err(err) = builder.add(&format!("!{pattern}")) {
+                    eprintln!("Error adding ignore pattern {pattern:?}: {err}");
+                }
+            }
+            let rules = builder.build()?;
+            excluded = path
+                .file_name()
+                .is_some_and(|name| rules.matched(name, false).is_ignore());
+            if let Ok(cwd) = std::env::current_dir() {
+                let relative = if path.is_absolute() {
+                    path.strip_prefix(cwd).ok()
+                } else {
+                    Some(path)
+                };
+                if let Some(file) = relative {
+                    excluded |= file
+                        .ancestors()
+                        .take_while(|p| !p.as_os_str().is_empty())
+                        .any(|p| rules.matched(p, p != file).is_ignore());
+                }
+            }
         }
         return Ok(FileList {
-            files: Vec::new(),
+            files: if excluded {
+                Vec::new()
+            } else {
+                vec![path.to_owned()]
+            },
             created_at: Instant::now(),
         });
     }
 
-    // Create a WalkBuilder that respects .gitignore files and common ignore patterns
     let builder_start = Instant::now();
     let mut builder = WalkBuilder::new(path);
 
     // Follow symlinks so that symlinked subdirectories are searched (#532).
-    // The `walkdir` crate (used by `ignore`) has built-in loop detection,
+    // Both ignore walkers have built-in loop detection,
     // and `same_file_system(true)` below prevents crossing mount points.
-    builder.follow_links(true);
+    builder.follow_links(matches!(mode, WalkMode::FollowLinks));
 
     // Stay on the same file system to avoid traversing mount points
     builder.same_file_system(true);
@@ -200,11 +530,8 @@ fn build_file_list(
     // This is THE KEY fix for Windows CI where temp dirs under D:\a\... have junction cycles
     builder.parents(false);
 
-    // Honor PROBE_NO_GITIGNORE if set (e.g., by Windows CI safety guards)
-    let no_gitignore_override = no_gitignore || std::env::var("PROBE_NO_GITIGNORE").is_ok();
-
     // Configure the builder to conditionally respect gitignore files
-    if !no_gitignore_override {
+    if !no_gitignore {
         builder.git_ignore(true);
         builder.git_global(true);
         builder.git_exclude(true);
@@ -217,12 +544,9 @@ fn build_file_list(
         builder.git_global(false);
         builder.git_exclude(false);
         if debug_mode {
-            println!("DEBUG: Gitignore disabled - will not respect .gitignore files");
+            eprintln!("DEBUG: Gitignore disabled - will not respect .gitignore files");
         }
     }
-
-    // Enable parallel walking for large directories
-    builder.threads(rayon::current_num_threads());
 
     // Add common directories to ignore
     let mut common_ignores: Vec<String> = vec![
@@ -273,50 +597,65 @@ fn build_file_list(
     .collect();
     common_ignores.extend(file_guard::hard_deny_globs());
 
-    // Add test file patterns if allow_tests is false
+    let package = packaged_runtime(path).map(|runtime| {
+        // Relax only our built-in default. Git, user and test ignores still
+        // run normally, and other directories of the same name stay hidden.
+        common_ignores.retain(|s| s != runtime);
+        (runtime, path.join(runtime))
+    });
+
     if !allow_tests {
-        let test_patterns: Vec<String> = vec![
-            "*_test.rs",
-            "*_tests.rs",
-            "test_*.rs",
-            "tests.rs",
-            "*.spec.js",
-            "*.test.js",
-            "*.spec.ts",
-            "*.test.ts",
-            "*.spec.jsx",
-            "*.test.jsx",
-            "*.spec.tsx",
-            "*.test.tsx",
-            "test_*.py",
-            "*_test.go",
-            "test_*.c",
-            "*_test.c",
-            "*_test.cpp",
-            "*_test.cc",
-            "*_test.cxx",
-            "*Test.java",
-            "*_test.rb",
-            "test_*.rb",
-            "*_spec.rb",
-            "test_*.sh",
-            "*_test.sh",
-            "*.bats",
-            "tst_*.qml",
-            "*_spec.cr",
-            "*Test.php",
-            "test_*.php",
-            "**/tests/**",
-            "**/test/**",
-            "**/__tests__/**",
-            "**/__test__/**",
-            "**/spec/**",
-            "**/specs/**",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        common_ignores.extend(test_patterns);
+        common_ignores.extend(
+            [
+                "**/tests/**",
+                "**/test/**",
+                "**/__tests__/**",
+                "**/__test__/**",
+                "**/spec/**",
+                "**/specs/**",
+            ]
+            .map(String::from),
+        );
+    }
+
+    let follow_links = matches!(mode, WalkMode::FollowLinks);
+    if !allow_tests || package.is_some() || follow_links || IGNORE_CASE {
+        // WalkBuilder accepts a single entry filter. Apply all policies
+        // before descending so even a directory with a test suffix is skipped.
+        let observe = matches!(mode, WalkMode::Lines(_));
+        builder.filter_entry(move |entry| {
+            // The built-in override globs are case-sensitive. Do not change
+            // that for user globs just to prune an alias like NODE_MODULES.
+            if IGNORE_CASE && ignored_name(entry.file_name()) {
+                return false;
+            }
+            // Directory junctions can appear as ordinary directories on Windows.
+            let linked = entry.path_is_symlink();
+            #[cfg(windows)]
+            let linked = linked
+                || (entry.file_type().is_some_and(|t| t.is_dir())
+                    && crate::path_safety::is_symlink_or_junction(entry.path()));
+            if linked && (!follow_links || is_ignored_root(entry.path())) {
+                return false;
+            }
+            // Defer regular file decisions for observers until after link and
+            // package checks. Directory pruning must stay exactly the same.
+            if !allow_tests
+                && (!observe || !entry.file_type().is_some_and(|ty| ty.is_file()))
+                && test_basename(entry.file_name())
+            {
+                return false;
+            }
+            let Some((runtime, directory)) = &package else {
+                return true;
+            };
+            let p = entry.path();
+            if p != directory && entry.file_name() == *runtime {
+                return false;
+            }
+            !p.starts_with(directory)
+                || !linked && (entry.file_type().is_some_and(|t| t.is_dir()) || runtime_script(p))
+        });
     }
 
     // Add custom ignore patterns to the common ignores
@@ -347,7 +686,7 @@ fn build_file_list(
     let builder_duration = builder_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Builder configuration completed in {}",
             format_duration(builder_duration)
         );
@@ -358,44 +697,73 @@ fn build_file_list(
     let mut files = Vec::new();
     let mut total_files = 0;
 
-    for result in builder.build() {
-        total_files += 1;
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(err) => {
-                eprintln!("Error walking directory: {err}");
-                continue;
-            }
-        };
-
-        // Skip directories
+    let csharp_test = crate::language::test_detection::csharp_test_filter(path);
+    let admitted = |result: Result<ignore::DirEntry, ignore::Error>| {
+        let entry = result
+            .map_err(|err| eprintln!("Error walking directory: {err}"))
+            .ok()?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+            return None;
         }
-
-        // Extra defensive check: skip symlinks even though we configured the walker not to follow them
-        if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+        // Following directory links also makes file_type() report the target
+        // type. Use the original entry to keep file links out of filename hits.
+        if entry.path_is_symlink() {
             if debug_mode {
-                println!("DEBUG: Skipping symlink file: {:?}", entry.path());
+                eprintln!("DEBUG: Skipping symlink file: {:?}", entry.path());
             }
-            continue;
+            return None;
         }
-
-        if !allow_tests && is_test_path(path, entry.path()) {
-            if debug_mode {
-                println!("DEBUG: Skipping test file: {:?}", entry.path());
+        if !allow_tests
+            && (is_test_path(path, entry.path())
+                || csharp_test(entry.path())
+                || matches!(mode, WalkMode::Lines(_)) && test_basename(entry.file_name()))
+        {
+            if let WalkMode::Lines(on_test) = mode {
+                on_test(entry.path());
             }
-            continue;
+            return None;
         }
-
         if file_guard::is_hard_denied_path(entry.path()) {
-            if debug_mode {
-                println!("DEBUG: Skipping hard-denied file: {:?}", entry.path());
-            }
-            continue;
+            return None;
         }
-
-        files.push(entry.path().to_path_buf());
+        Some(entry.into_path())
+    };
+    // Share graph's parallel walk for ordinary Unix directories. Keep the
+    // serial walker for restricted SDK scopes, linked roots and Windows junctions.
+    // Ignore creates its own workers. Respect the Rayon limit and avoid
+    // starting another pool for ordinary walks from inside a Rayon worker.
+    let workers = rayon::current_num_threads().min(8);
+    let parallel = matches!(mode, WalkMode::Graph | WalkMode::Lines(_))
+        || (matches!(mode, WalkMode::FollowLinks)
+            && cfg!(unix)
+            && workers > 1
+            && rayon::current_thread_index().is_none()
+            // A trailing separator makes symlink_metadata follow a link.
+            && path.components().as_path().symlink_metadata().is_ok_and(|meta| meta.is_dir()));
+    if !parallel {
+        for result in builder.build() {
+            total_files += 1;
+            files.extend(admitted(result));
+        }
+    } else {
+        // Walk independent directories concurrently before the deterministic sort.
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+        let seen = AtomicUsize::new(0);
+        let paths = Mutex::new(Vec::new());
+        builder.threads(workers).build_parallel().run(|| {
+            Box::new(|result| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                if let Some(path) = admitted(result) {
+                    paths.lock().unwrap().push(path);
+                }
+                ignore::WalkState::Continue
+            })
+        });
+        files = paths.into_inner().unwrap();
+        total_files = seen.into_inner();
     }
 
     // Sort files for deterministic ordering to fix non-deterministic behavior
@@ -405,7 +773,7 @@ fn build_file_list(
     let walk_duration = walk_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Directory walk completed in {} - Found {} files out of {} entries (sorted for determinism)",
             format_duration(walk_duration),
             files.len(),
@@ -416,7 +784,7 @@ fn build_file_list(
     let total_duration = start_time.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Total file list building completed in {}",
             format_duration(total_duration)
         );
@@ -434,11 +802,10 @@ fn build_file_list(
 /// itself is a test directory (e.g. searching a `tests/` or `spec/` directory
 /// directly).
 fn is_test_path(search_root: &Path, file_path: &Path) -> bool {
-    if search_root.is_dir()
-        && search_root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_test_dir_name)
+    if search_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_test_dir_name)
     {
         return true;
     }
@@ -499,13 +866,13 @@ pub fn find_matching_filenames(
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Finding files with matching filenames");
-        println!("DEBUG: Queries: {queries:?}");
-        println!(
+        eprintln!("DEBUG: Finding files with matching filenames");
+        eprintln!("DEBUG: Queries: {queries:?}");
+        eprintln!(
             "DEBUG: Already found files count: {}",
             already_found_files.len()
         );
-        println!("DEBUG: Term indices: {term_indices:?}");
+        eprintln!("DEBUG: Term indices: {term_indices:?}");
     }
 
     // Get the cached file list, with language filtering if specified
@@ -513,64 +880,54 @@ pub fn find_matching_filenames(
         get_file_list_by_language(path, allow_tests, custom_ignores, language, no_gitignore)?;
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Searching through {} files from cache",
             file_list.files.len()
         );
     }
 
-    // Tokenize query terms for matching using the standard tokenizer
-    let query_tokens: Vec<String> = queries
+    // Tokenize once per query, not once for every filename we visit.
+    let terms: Vec<_> = term_indices
         .iter()
-        .flat_map(|q| tokenization::tokenize(q))
+        .map(|(term, &idx)| (term, idx, tokenization::tokenize(term)))
         .collect();
-
-    if debug_mode {
-        println!("DEBUG: Query tokens for filename matching: {query_tokens:?}");
-    }
 
     // Search each file for matching filenames
     let mut matching_files = HashMap::new();
 
     for file_path in &file_list.files {
-        // Match against the path relative to the requested root. Using the
-        // absolute path makes temp directory names and parent directories part
-        // of filename search, which can create false term matches.
+        // A path can supply a required term even when the contents matched
+        // a different term. The caller merges both sets of term indices.
+
+        // The walker returns paths rooted at `path`, often absolute. A checkout
+        // name or temp-directory suffix must never match all of its children.
+        // For a single-file search, strip_prefix yields the empty path.
         let relative_path = file_path
             .strip_prefix(path)
-            .unwrap_or(file_path)
-            .to_string_lossy()
-            .to_string();
-
-        // Tokenize the full relative path using the standard tokenizer
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(file_path.file_name().unwrap_or_default()))
+            .to_string_lossy();
         let filename_tokens = tokenization::tokenize(&relative_path);
 
         if debug_mode && !filename_tokens.is_empty() {
-            println!("DEBUG: Path '{relative_path}' tokenized as: {filename_tokens:?}");
+            eprintln!("DEBUG: Path '{relative_path}' tokenized as: {filename_tokens:?}");
         }
-        // Find which terms match the filename
         let mut matched_terms = HashSet::new();
 
-        for (term, &idx) in term_indices {
-            let term_tokens = tokenization::tokenize(term);
-
-            // Check if any term token matches any filename token. Reverse
-            // substring matching is intentionally limited to non-trivial
-            // filename tokens; otherwise short tokens like "rs" or temp-dir
-            // fragments can make unrelated query terms look like filename
-            // matches.
-            let matched = term_tokens.iter().any(|term_token| {
-                filename_tokens.iter().any(|filename_token| {
-                    filename_token == term_token
-                        || filename_token.contains(term_token)
-                        || (filename_token.len() >= 3 && term_token.contains(filename_token))
+        for (term, idx, term_tokens) in &terms {
+            // Match in the query -> filename direction only. E.g. a directory
+            // called "c" is not a match for every word containing that letter.
+            let matched = term_tokens.iter().any(|token| {
+                filename_tokens.iter().any(|name| {
+                    name == token || (token.chars().count() > 1 && name.contains(token))
                 })
             });
 
             if matched {
-                matched_terms.insert(idx);
+                matched_terms.insert(*idx);
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Term '{term}' matched path '{relative_path}', adding index {idx}"
                     );
                 }
@@ -586,7 +943,7 @@ pub fn find_matching_filenames(
     let elapsed = start_time.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Found {} files with matching filenames in {}",
             matching_files.len(),
             format_duration(elapsed)
@@ -598,11 +955,13 @@ pub fn find_matching_filenames(
 
 /// Get a list of file extensions for a specific programming language
 fn get_language_extensions(language: &str) -> Vec<String> {
+    use crate::language::extensions::{JAVASCRIPT, PYTHON, TYPESCRIPT};
+    let dotted = |exts: &[&str]| exts.iter().map(|e| format!(".{e}")).collect();
     match language.to_lowercase().as_str() {
         "rust" => vec![".rs".to_string()],
-        "javascript" => vec![".js".to_string(), ".jsx".to_string(), ".mjs".to_string()],
-        "typescript" => vec![".ts".to_string(), ".tsx".to_string()],
-        "python" => vec![".py".to_string(), ".pyw".to_string(), ".pyi".to_string()],
+        "javascript" => dotted(JAVASCRIPT),
+        "typescript" => dotted(TYPESCRIPT),
+        "python" => dotted(PYTHON),
         "go" => vec![".go".to_string()],
         "c" => vec![".c".to_string(), ".h".to_string()],
         "cpp" => vec![
@@ -622,11 +981,88 @@ fn get_language_extensions(language: &str) -> Vec<String> {
         "haskell" => vec![".hs".to_string(), ".lhs".to_string()],
         "csharp" => vec![".cs".to_string()],
         "markdown" => vec![".md".to_string(), ".markdown".to_string()],
-        "yaml" => vec![".yaml".to_string(), ".yml".to_string()],
         "bash" | "sh" => vec![".sh".to_string(), ".bash".to_string()],
         "qml" => vec![".qml".to_string()],
+        "yaml" | "yml" => vec![".yaml".to_string(), ".yml".to_string()],
         _ => vec![], // Return empty vector for unknown languages
     }
+}
+
+/// Uncached inventory for explicit line searches. Preserve the search walk's
+/// ignore rules and language aliases without following linked directories.
+pub fn list_line_files(
+    path: &Path,
+    allow_tests: bool,
+    custom_ignores: &[String],
+    language: Option<&str>,
+    no_gitignore: bool,
+) -> Result<Vec<PathBuf>> {
+    line_inventory(
+        path,
+        allow_tests,
+        custom_ignores,
+        language,
+        no_gitignore,
+        None,
+    )
+}
+
+/// Like list_line_files, with optional observation of filtered test files
+/// matching the requested language. This does not inspect their contents.
+pub fn line_inventory(
+    path: &Path,
+    allow_tests: bool,
+    custom_ignores: &[String],
+    language: Option<&str>,
+    no_gitignore: bool,
+    on_test: Option<&(dyn Fn(&Path) + Sync)>,
+) -> Result<Vec<PathBuf>> {
+    let extensions = language
+        .map(super::search_runner::normalize_language_alias)
+        .map(get_language_extensions)
+        .unwrap_or_default();
+    anyhow::ensure!(
+        language.is_none() || !extensions.is_empty(),
+        "Unknown --language for line search. Check the language name or pass a file path without --language."
+    );
+    let matches_language = |p: &Path| {
+        extensions.is_empty()
+            || p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..])))
+    };
+    let observe = |p: &Path| {
+        if let Some(callback) = on_test {
+            if matches_language(p) {
+                callback(p);
+            }
+        }
+    };
+    let mode = if on_test.is_some() {
+        WalkMode::Lines(&observe)
+    } else {
+        WalkMode::Graph
+    };
+    let mut files = walk_files(
+        path,
+        allow_tests,
+        custom_ignores,
+        no_gitignore || no_gitignore_from_env(),
+        mode,
+    )?
+    .files;
+    if !extensions.is_empty() {
+        // Sniff extensionless scripts only after exclusions. Observing a
+        // skipped test file must not cause us to read its contents.
+        let shell = extensions.iter().any(|e| e == ".sh");
+        files.retain(|p| {
+            matches_language(p)
+                || shell
+                    && p.extension().is_none()
+                    && crate::language::factory::shebang_extension_for_path(p).is_some()
+        });
+    }
+    Ok(files)
 }
 
 /// Get a list of files in a directory, filtered by language if specified
@@ -646,17 +1082,14 @@ pub fn get_file_list_by_language(
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Getting file list for path: {path:?} with language filter: {language:?}");
+        eprintln!("DEBUG: Getting file list for path: {path:?} with language filter: {language:?}");
     }
 
-    // Get the full file list first
+    let extensions = get_language_extensions(language.unwrap());
     let full_file_list = get_file_list(path, allow_tests, custom_ignores, no_gitignore)?;
 
-    // Get the extensions for the specified language
-    let extensions = get_language_extensions(language.unwrap());
-
     if debug_mode {
-        println!("DEBUG: Filtering files by extensions: {extensions:?}");
+        eprintln!("DEBUG: Filtering files by extensions: {extensions:?}");
     }
 
     // Filter the files by extension
@@ -676,8 +1109,7 @@ pub fn get_file_list_by_language(
                     // Extensionless shell scripts still match a bash language
                     // filter via first-line shebang sniffing.
                     matches!(language.unwrap().to_lowercase().as_str(), "bash" | "sh")
-                        && crate::language::factory::shebang_extension_for_path(file)
-                            .is_some()
+                        && crate::language::factory::shebang_extension_for_path(file).is_some()
                 }
             })
             .cloned()
@@ -686,7 +1118,7 @@ pub fn get_file_list_by_language(
 
     let elapsed = start_time.elapsed();
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Filtered file list by language in {} - Found {} files out of {}",
             format_duration(elapsed),
             filtered_files.len(),
@@ -706,6 +1138,109 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn ci_link_chains_check_intermediate_directories_and_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for folder in ["node_modules", "normal"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("hit.rs"), "").unwrap();
+        }
+        let link = |name: &str, target: &str| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd.exe")
+                .current_dir(root)
+                .args(["/D", "/C", "mklink", "/J", name, target])
+                .status()
+                .unwrap()
+                .success());
+        };
+        link("inner", "node_modules");
+        link("outer", "inner");
+        link("first", "normal");
+        link("second", "first");
+        for suffix in ["", "hit.rs"] {
+            assert!(ignored_link_chain(&root.join("outer").join(suffix)));
+            assert!(!ignored_link_chain(&root.join("second").join(suffix)));
+        }
+        #[cfg(unix)]
+        {
+            link("normal/nested", "../inner");
+            assert!(ignored_link_chain(&root.join("second/nested/hit.rs")));
+            link("cycle_a", "cycle_b");
+            link("cycle_b", "cycle_a");
+            assert!(ignored_link_chain(&root.join("cycle_a")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_tests_walks_skip_file_links_into_ignored_directories() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("node_modules")).unwrap();
+        fs::write(root.join("node_modules/source.rs"), "").unwrap();
+        std::os::unix::fs::symlink("node_modules/source.rs", root.join("alias.rs")).unwrap();
+        let control = root.join("control_test.rs");
+        fs::write(&control, "").unwrap();
+        for mode in [
+            WalkMode::Restricted,
+            WalkMode::Lines(&|_| {}),
+            WalkMode::FollowLinks,
+        ] {
+            let listing = walk_files(root, true, &[], true, mode).unwrap();
+            assert_eq!(listing.files.as_slice(), std::slice::from_ref(&control));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn ignored_directory_case_matches_explicit_and_parent_scopes() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let normal = root.join("node_modules_backup.rs");
+        fs::write(&normal, "").unwrap();
+        for name in IGNORED_DIR_NAMES {
+            let parent = root.join(name.to_ascii_uppercase());
+            fs::create_dir(&parent).unwrap();
+            let file = parent.join("hit.rs");
+            fs::write(&file, "").unwrap();
+            assert!(is_ignored_root(&parent), "{parent:?}");
+            assert!(is_ignored_root(&file), "{file:?}");
+        }
+        for mode in [WalkMode::FollowLinks, WalkMode::Restricted, WalkMode::Graph] {
+            let listing = walk_files(root, true, &[], true, mode).unwrap();
+            assert_eq!(listing.files.as_slice(), std::slice::from_ref(&normal));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ignored_names_are_checked_on_both_sides_of_a_mixed_case_alias() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let destination = dir.path().join("Node_Modules");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("hit.rs"), "").unwrap();
+        let ordinary = dir.path().join("ordinary");
+        fs::create_dir(&ordinary).unwrap();
+        fs::write(ordinary.join("hit.rs"), "").unwrap();
+        symlink(&destination, workspace.join("alias")).unwrap();
+        symlink(&ordinary, workspace.join("NODE_MODULES")).unwrap();
+        assert!(is_ignored_root(&workspace.join("alias")));
+        assert!(is_ignored_root(&workspace.join("NODE_MODULES")));
+        for allow_tests in [true, false] {
+            let list =
+                walk_files(&workspace, allow_tests, &[], true, WalkMode::FollowLinks).unwrap();
+            assert!(list.files.is_empty(), "{:?}", list.files);
+        }
+    }
 
     #[test]
     fn test_filename_matching_does_not_match_query_terms_from_unrelated_path_tokens() {
@@ -749,7 +1284,7 @@ mod tests {
         fs::write(&source_file, "fn main() {}").unwrap();
         fs::write(&binary_file, "not really an image").unwrap();
 
-        let file_list = build_file_list(root, true, &[], false).unwrap();
+        let file_list = get_file_list(root, true, &[], false).unwrap();
 
         assert!(file_list.files.iter().any(|f| f == &source_file));
         assert!(
@@ -770,11 +1305,192 @@ mod tests {
         fs::write(&conf_file, "needle=true").unwrap();
         fs::write(&yaml_file, "needle: true").unwrap();
 
-        let file_list = build_file_list(root, true, &[], false).unwrap();
+        let file_list = get_file_list(root, true, &[], false).unwrap();
 
         assert!(file_list.files.iter().any(|f| f == &json_file));
         assert!(file_list.files.iter().any(|f| f == &conf_file));
         assert!(file_list.files.iter().any(|f| f == &yaml_file));
+    }
+
+    #[test]
+    fn yaml_aliases_filter_the_standard_config_inventory_in_either_cache_order() {
+        for yaml_first in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            for name in [
+                "a.yaml", "b.yml", "c.rs", "d.md", "e.json", "f.conf", "g.tconf",
+            ] {
+                fs::write(root.join(name), "").unwrap();
+            }
+            let list = |lang| get_file_list_by_language(root, false, &[], lang, false).unwrap();
+            let ordinary = [
+                "a.yaml", "b.yml", "c.rs", "d.md", "e.json", "f.conf", "g.tconf",
+            ]
+            .map(|name| root.join(name));
+            let yaml = [root.join("a.yaml"), root.join("b.yml")];
+            if yaml_first {
+                assert_eq!(list(Some("yml")).files, yaml);
+            }
+            assert_eq!(list(None).files, ordinary);
+            assert_eq!(list(Some("yaml")).files, yaml);
+            assert_eq!(list(Some("yml")).files, yaml);
+            assert_eq!(list(Some("rust")).files, [root.join("c.rs")]);
+            assert_eq!(list(None).files, ordinary);
+            assert_eq!(list_files_without_symlinks(root).unwrap().files, ordinary);
+        }
+    }
+
+    #[test]
+    fn explicit_yaml_preserves_user_ignores_test_rules_and_excluded_directories() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for name in [
+            "a.yaml",
+            "pkg/b.yml",
+            "pkg/ignored.yaml",
+            "private.yml",
+            "custom.yaml",
+            "tests/sample.yaml",
+            "vendor/generated.yml",
+        ] {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        fs::write(root.join("pkg/.gitignore"), "ignored.yaml\n").unwrap();
+        fs::write(root.join(".ignore"), "private.yml\n").unwrap();
+        let list = |tests, no_gitignore, ignore: &str| {
+            get_file_list_by_language(
+                root,
+                tests,
+                &[ignore.to_owned()],
+                Some("yaml"),
+                no_gitignore,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            list(false, false, "custom.yaml").files,
+            [root.join("a.yaml"), root.join("pkg/b.yml")]
+        );
+        assert_eq!(
+            list(true, true, "custom.yaml").files,
+            [
+                root.join("a.yaml"),
+                root.join("pkg/b.yml"),
+                root.join("pkg/ignored.yaml"),
+                root.join("tests/sample.yaml"),
+            ]
+        );
+        assert_eq!(list(false, false, "*.yaml").files, [root.join("pkg/b.yml")]);
+    }
+
+    #[test]
+    fn graph_discovery_matches_restricted_walk_and_reflects_edits() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        fs::write(root.join("pkg/.gitignore"), "hidden.py\n").unwrap();
+        for path in [
+            "live.py",
+            "pkg/sub/hidden.py",
+            "pkg/sub/ok.rs",
+            "pkg/test_example.py",
+        ] {
+            fs::write(root.join(path), "").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("pkg"), root.join("link")).unwrap();
+        for file in ["new.py", "second.rs"] {
+            fs::write(root.join(file), "").unwrap();
+            let expected = walk_files(root, false, &[], false, WalkMode::Restricted)
+                .unwrap()
+                .files;
+            let actual = list_files_without_symlinks(root).unwrap().files;
+            assert_eq!(actual, expected);
+            assert!(actual.contains(&root.join(file)));
+            assert!(!actual.contains(&root.join("pkg/sub/hidden.py")));
+        }
+    }
+
+    #[test]
+    fn package_entry_supports_esm_and_nested_root_conditions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("dist")).unwrap();
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("dist/index.mjs"), "export {};").unwrap();
+        fs::write(root.join("build/index.cjs"), "module.exports = {};").unwrap();
+        for (manifest, expected) in [
+            (r#"{"module":"dist/index.mjs"}"#, None),
+            (
+                r#"{"main":null,"exports":"./dist/index.mjs"}"#,
+                Some("dist"),
+            ),
+            (
+                r#"{"main":"build/missing.js","exports":"./dist/index.mjs"}"#,
+                None,
+            ),
+            (r#"{"main":"index.js","exports":"./dist/index.mjs"}"#, None),
+            (
+                r#"{"exports":{"import":"./dist/index.mjs","require":"./build/index.cjs"}}"#,
+                None,
+            ),
+            (r#"{"exports":null,"module":"dist/index.mjs"}"#, None),
+            (r#"{"exports":["./dist/index.mjs"]}"#, None),
+            (r#"{"exports":"./dist/./index.mjs"}"#, None),
+            (r#"{"exports":"./dist/index.mjs"}"#, Some("dist")),
+            (
+                r#"{"exports":{"types":"./dist/index.d.ts","default":"./dist/index.mjs"}}"#,
+                Some("dist"),
+            ),
+            (
+                r#"{"exports":{".":{"node":{"require":"./build/index.cjs"}}}}"#,
+                Some("build"),
+            ),
+            (
+                r#"{"main":"build/index.cjs","module":"dist/index.mjs"}"#,
+                Some("build"),
+            ),
+            (r#"{"exports":{".":{"types":"./dist/index.mjs"}}}"#, None),
+            (r#"{"exports":{"./cli":"./dist/index.mjs"}}"#, None),
+            (r#"{"exports":"dist/index.mjs"}"#, None),
+            (r#"{"exports":"./dist/../dist/index.mjs"}"#, None),
+            (r#"{"main":"index.js","module":"dist/index.mjs"}"#, None),
+            (r#"{"module":"./dist/missing.js"}"#, None),
+        ] {
+            fs::write(root.join("package.json"), manifest).unwrap();
+            assert_eq!(packaged_runtime(root), expected, "{manifest}");
+        }
+    }
+
+    #[test]
+    fn filename_matches_ignore_checkout_location_and_short_substrings() {
+        let temp = TempDir::new().unwrap();
+        let terms = HashMap::from([("copper".to_owned(), 0)]);
+        for name in ["neutral", "copper", "sandbox_c"] {
+            let root = temp.path().join(name);
+            for relative in ["c/empty.py", "copper/empty.py", "src/copper.py"] {
+                let file = root.join(relative);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "").unwrap();
+            }
+            let matches = find_matching_filenames(
+                &root,
+                &["copper".to_owned()],
+                &HashSet::new(),
+                &[],
+                true,
+                &terms,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(matches.len(), 2, "{matches:?}");
+            assert!(matches.contains_key(&root.join("copper/empty.py")));
+            assert!(matches.contains_key(&root.join("src/copper.py")));
+        }
     }
 
     #[test]
@@ -1027,6 +1743,86 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_environment_and_cache() {
+        // Each child runs only this test. Never change the environment of
+        // concurrent filesystem tests or rely on the invoking shell's flags.
+        const EXPECT: &str = "PROBE_TEST_EXPECT_IGNORED_VISIBLE";
+        if let Ok(expected) = std::env::var(EXPECT) {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let ignored = root.join("ignored.rs");
+            fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+            fs::write(&ignored, "").unwrap();
+            let normal = root.join("normal.rs");
+            let excluded = root.join("excluded.rs");
+            fs::write(&normal, "").unwrap();
+            fs::write(&excluded, "").unwrap();
+            fs::write(root.join(".ignore"), "excluded.rs\n").unwrap();
+            let visible = expected == "yes";
+            let ordinary = get_file_list(root, false, &[], false).unwrap();
+            let graph = list_files_without_symlinks(root).unwrap();
+            assert_eq!(ordinary.files.contains(&ignored), visible);
+            assert_eq!(graph.files.contains(&ignored), visible);
+
+            // An explicit opt-out still wins. The cache may share it only
+            // when the environment already requested the same inventory.
+            let explicit = get_file_list(root, false, &[], true).unwrap();
+            assert!(explicit.files.contains(&ignored));
+            for list in [&*ordinary, &graph, &*explicit] {
+                assert!(list.files.contains(&normal));
+                assert!(!list.files.contains(&excluded));
+            }
+            let cached = std::env::var_os("PROBE_SEARCH_NO_FOLLOW").is_none();
+            assert_eq!(Arc::ptr_eq(&ordinary, &explicit), cached && visible);
+            #[cfg(unix)]
+            {
+                let outside = TempDir::new().unwrap();
+                fs::write(outside.path().join("config.yml"), "").unwrap();
+                std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+                fs::write(root.join("local.yaml"), "").unwrap();
+                // Use a fresh inventory after editing the fixture.
+                let ignores = ["unrelated.tmp".to_string()];
+                let yaml =
+                    get_file_list_by_language(root, false, &ignores, Some("yml"), false).unwrap();
+                assert!(yaml.files.contains(&root.join("local.yaml")));
+                assert_eq!(yaml.files.contains(&root.join("link/config.yml")), cached);
+            }
+            return;
+        }
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::gitignore_environment_and_cache");
+        for (value, visible, restricted) in [
+            (None, false, false),
+            (Some("0"), false, false),
+            (Some("false"), false, true),
+            (Some(""), false, false),
+            (Some("other"), false, true),
+            (Some("1"), true, true),
+            (Some("TrUe"), true, false),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", &test])
+                .env(EXPECT, if visible { "yes" } else { "no" })
+                .env_remove("PROBE_NO_GITIGNORE")
+                .env_remove("PROBE_SEARCH_NO_FOLLOW");
+            if let Some(value) = value {
+                cmd.env("PROBE_NO_GITIGNORE", value);
+            }
+            if restricted {
+                cmd.env("PROBE_SEARCH_NO_FOLLOW", "1");
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "PROBE_NO_GITIGNORE={value:?}: {stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn test_cache_key_includes_no_gitignore() {
         let temp_dir = TempDir::new().unwrap();
         let test_path = temp_dir.path();
@@ -1065,7 +1861,7 @@ mod tests {
         std::fs::write(&test_file, "class UserServiceTest; end").unwrap();
         std::fs::write(&spec_file, "RSpec.describe UserService; end").unwrap();
 
-        let without_tests = build_file_list(root, false, &[], false).unwrap();
+        let without_tests = get_file_list(root, false, &[], false).unwrap();
         assert!(
             without_tests.files.iter().any(|f| f == &app_file),
             "non-test Ruby file should be included"
@@ -1079,7 +1875,7 @@ mod tests {
             "_spec.rb Ruby file should be excluded without allow_tests"
         );
 
-        let with_tests = build_file_list(root, true, &[], false).unwrap();
+        let with_tests = get_file_list(root, true, &[], false).unwrap();
         assert!(
             with_tests.files.iter().any(|f| f == &app_file),
             "non-test Ruby file should still be included"
@@ -1092,6 +1888,68 @@ mod tests {
             with_tests.files.iter().any(|f| f == &spec_file),
             "_spec.rb Ruby file should be included with allow_tests"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_agrees_across_thread_counts_and_linked_roots() {
+        use std::os::unix::fs::symlink;
+
+        // Pool::install always runs on a worker, where ordinary discovery
+        // deliberately stays serial. Set the global limit in a fresh process
+        // so even single-core CI exercises both branches outside Rayon.
+        const CHILD: &str = "PROBE_TEST_DISCOVERY_THREADS";
+        let Ok(threads) = std::env::var(CHILD) else {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::discovery_agrees_across_thread_counts_and_linked_roots");
+            for limit in ["1", "4"] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name])
+                    .env(CHILD, limit)
+                    .env("RAYON_NUM_THREADS", limit)
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "{child:?}");
+                assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            }
+            return;
+        };
+        assert_eq!(
+            rayon::current_num_threads(),
+            threads.parse::<usize>().unwrap()
+        );
+        assert!(rayon::current_thread_index().is_none());
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("pkg/src")).unwrap();
+        fs::write(root.join("pkg/.gitignore"), "skip.rs\n").unwrap();
+        for name in ["ok.rs", "skip.rs", "excluded.rs"] {
+            fs::write(root.join("pkg/src").join(name), "").unwrap();
+        }
+        let alias = tmp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        symlink("pkg", root.join("linked")).unwrap();
+        let file_alias = root.join("file.rs");
+        symlink("pkg/src/ok.rs", &file_alias).unwrap();
+        symlink("../..", root.join("pkg/src/back")).unwrap();
+
+        let trailing = alias.join("");
+        assert!(trailing.components().as_path().is_symlink());
+        let list = |base: &Path, mode| {
+            walk_files(base, true, &["excluded.rs".into()], false, mode)
+                .unwrap()
+                .files
+        };
+        assert!(list(&file_alias, WalkMode::FollowLinks).is_empty());
+        for base in [&root, &alias, &trailing] {
+            let file = base.join("pkg/src/ok.rs");
+            assert_eq!(
+                list(base, WalkMode::FollowLinks),
+                [base.join("linked/src/ok.rs"), file.clone()]
+            );
+            assert_eq!(list(base, WalkMode::Restricted), [file]);
+        }
     }
 
     #[cfg(unix)]
@@ -1119,7 +1977,7 @@ mod tests {
         std::fs::write(&regular, "fn main() {}").unwrap();
 
         // Build file list from workspace — should find files in the symlinked dir
-        let file_list = build_file_list(&workspace, true, &[], false).unwrap();
+        let file_list = walk_files(&workspace, true, &[], false, WalkMode::FollowLinks).unwrap();
 
         assert!(
             file_list.files.iter().any(|f| f.ends_with("main.rs")),

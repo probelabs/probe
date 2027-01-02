@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Probe search JSON",
+  "type": "object",
+  "required": ["results", "summary"],
+  "properties": {
+    "version": { "type": "string" },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "lines", "node_type", "code"],
+        "properties": {
+          "file": { "type": "string" },
+          "lines": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer", "minimum": 1 }
+          },
+          "node_type": { "type": "string" },
+          "code": { "type": "string" },
+          "matched_keywords": { "type": ["array", "null"], "items": { "type": "string" } },
+          "score": { "$ref": "#/definitions/score" },
+          "tfidf_score": { "$ref": "#/definitions/score" },
+          "bm25_score": { "$ref": "#/definitions/score" },
+          "block_total_matches": { "$ref": "#/definitions/nullableCount" },
+          "block_unique_terms": { "$ref": "#/definitions/nullableCount" },
+          "file_total_matches": { "$ref": "#/definitions/nullableCount" },
+          "file_unique_terms": { "$ref": "#/definitions/nullableCount" }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["count", "total_bytes", "total_tokens"],
+      "properties": {
+        "count": { "$ref": "#/definitions/count" },
+        "total_bytes": { "$ref": "#/definitions/count" },
+        "total_tokens": { "$ref": "#/definitions/count" }
+      }
+    }
+  },
+  "definitions": {
+    "score": { "type": ["number", "null"] },
+    "nullableCount": { "type": ["integer", "null"], "minimum": 0 },
+    "count": { "type": "integer", "minimum": 0 }
+  }
+}

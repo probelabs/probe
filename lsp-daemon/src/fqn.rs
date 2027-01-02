@@ -370,8 +370,8 @@ fn find_declaration_in_descendants<'a>(
 fn get_language_separator(extension: &str) -> &str {
     match extension {
         "rs" | "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "rb" => "::",
-        "py" | "js" | "ts" | "jsx" | "tsx" | "java" | "go" | "cs" | "sol" | "hs" | "lhs"
-        | "sh" | "bash" | "qml" => ".",
+        "py" | "js" | "ts" | "jsx" | "tsx" | "java" | "go" | "cs" | "sol" | "hs" | "lhs" | "sh"
+        | "bash" | "qml" => ".",
         "cr" => "::",
         "php" => "\\",
         _ => "::", // Default to Rust-style for unknown languages

@@ -93,6 +93,35 @@ jobs:
         echo "Debug: Files in npm/bin after build:"
         ls -la bin/
 
+    - name: Smoke test the packed Probe CLI, SDK and MCP server
+      working-directory: npm
+      shell: bash
+      timeout-minutes: 10
+      env:
+        DO_NOT_TRACK: "1"
+      run: |
+        unset PROBE_PATH
+        node node_modules/typescript/bin/tsc --noEmit --strict --module NodeNext --target es2022 tests/direct-functions.mts
+        consumer=$(mktemp -d "${TMPDIR:-/tmp}/probe.XXXXXX")
+        trap 'rm -rf "$consumer"' EXIT
+        archive=$(node tests/pack-host.mjs "$consumer")
+        # Always remove the temporary archive, including after a failed pack.
+        (trap 'rm -f -- "$archive"' EXIT
+         npm pack --silent --pack-destination "$consumer")
+        cp tests/packed-smoke.mjs "$consumer"
+        binary="$PWD/../target/debug/probe"
+        if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+        cd "$consumer"
+        echo '{"private":true}' > package.json
+        # Prime dependencies and catch loose host binaries before enabling scripts.
+        npm install --ignore-scripts --no-audit --no-fund ./*.tgz
+        if [[ -e node_modules/@probelabs/probe/bin/probe-binary || -e node_modules/@probelabs/probe/bin/probe.exe ]]; then
+          echo 'Unexpected native binary before postinstall' >&2
+          exit 1
+        fi
+        npm rebuild --offline --foreground-scripts @probelabs/probe
+        node --no-experimental-require-module packed-smoke.mjs "$binary"
+
     - name: Link Probe package locally
       run: |
         cd npm && npm link --ignore-scripts

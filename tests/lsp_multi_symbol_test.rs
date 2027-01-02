@@ -60,6 +60,10 @@ func Subtract(x, y int) int {
         matched_by_filename: Some(false),
         matched_lines: None,
         tokenized_content: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     }
 }

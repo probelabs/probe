@@ -12,6 +12,7 @@ Cargo.lock
 !Cargo.json
 !package.json
 !tsconfig.json
+!/tests/schemas/json_output_schema.json
 
 # YAML files
 *.yml

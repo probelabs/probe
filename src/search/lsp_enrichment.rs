@@ -8,20 +8,46 @@ use probe_code::models::SearchResult;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use std::sync::Arc;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 use tokio::task::JoinSet;
+// Spend the former readiness wait on the actual symbol request. Large
+// workspaces can take several seconds on their first call hierarchy query.
+const SYMBOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 // Type alias for the cache key: (file_path, symbol_name, line, column)
 type CacheKey = (String, String, u32, u32);
 
-// Single store for in-flight dedupe + successful cache.
-// Value: Some(v) => cached success; None => currently computing (not yet cached).
-static LSP_MEMO: OnceLock<DashMap<CacheKey, Arc<AsyncMutex<Option<serde_json::Value>>>>> =
-    OnceLock::new();
+// A long-lived SDK process may see other files change between invocations.
+// Collapse duplicate requests only within this batch. The daemon owns freshness.
+struct LspBatch {
+    slots: DashMap<CacheKey, Arc<OnceCell<serde_json::Value>>>,
+    permits: Semaphore,
+}
 
-fn memo_map() -> &'static DashMap<CacheKey, Arc<AsyncMutex<Option<serde_json::Value>>>> {
-    LSP_MEMO.get_or_init(DashMap::new)
+impl LspBatch {
+    fn new() -> Self {
+        Self {
+            slots: DashMap::new(),
+            permits: Semaphore::new(3),
+        }
+    }
+
+    async fn query(
+        &self,
+        key: CacheKey,
+        load: impl std::future::Future<Output = Option<serde_json::Value>>,
+    ) -> Option<serde_json::Value> {
+        let slot = self.slots.entry(key).or_default().clone();
+        // An error or cancellation leaves the cell empty for the next waiter.
+        slot.get_or_try_init(|| async {
+            let _permit = self.permits.acquire().await.map_err(|_| ())?;
+            load.await.ok_or(())
+        })
+        .await
+        .ok()
+        .cloned()
+    }
 }
 
 /// Enrich search results with LSP information
@@ -29,7 +55,7 @@ fn memo_map() -> &'static DashMap<CacheKey, Arc<AsyncMutex<Option<serde_json::Va
 /// for functions, methods, and other symbols found in the code blocks.
 pub fn enrich_results_with_lsp(results: &mut [SearchResult], debug_mode: bool) -> Result<()> {
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Starting LSP enrichment for {} results",
             results.len()
         );
@@ -48,14 +74,11 @@ pub fn enrich_results_with_lsp(results: &mut [SearchResult], debug_mode: bool) -
 
     if debug_mode {
         let enriched_count = results.iter().filter(|r| r.lsp_info.is_some()).count();
-        println!(
+        eprintln!(
             "[DEBUG] LSP enrichment complete: {}/{} results enriched",
             enriched_count,
             results.len()
         );
-
-        // Print cache statistics (successful entries only).
-        println!("[DEBUG] LSP cache size: {} entries", memo_map().len());
     }
 
     Ok(())
@@ -70,10 +93,8 @@ fn run_lsp_enrichment_runtime(results: &mut [SearchResult], debug_mode: bool) ->
 }
 
 async fn enrich_results_with_lsp_async(results: &mut [SearchResult], debug_mode: bool) {
-    const MAX_CONCURRENT_LSP_REQUESTS: usize = 3;
-
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Processing {} results with LSP enrichment",
             results.len()
         );
@@ -82,7 +103,7 @@ async fn enrich_results_with_lsp_async(results: &mut [SearchResult], debug_mode:
     let pending = collect_lsp_candidates(results, debug_mode);
     if pending.is_empty() {
         if debug_mode {
-            println!("[DEBUG] No LSP-relevant results to enrich");
+            eprintln!("[DEBUG] No LSP-relevant results to enrich");
         }
         return;
     }
@@ -91,19 +112,19 @@ async fn enrich_results_with_lsp_async(results: &mut [SearchResult], debug_mode:
         Some(client) => client,
         None => {
             if debug_mode {
-                println!("[DEBUG] No shared LSP client available, skipping LSP enrichment");
+                eprintln!("[DEBUG] No shared LSP client available, skipping LSP enrichment");
             }
             return;
         }
     };
 
-    check_first_result_readiness(results, debug_mode).await;
-
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LSP_REQUESTS));
+    // A real symbol request starts workspace registration. Readiness for
+    // just the first result cannot tell us about other languages in a batch.
+    let batch = Arc::new(LspBatch::new());
     let mut set = JoinSet::new();
 
     for candidate in pending {
-        let sem = semaphore.clone();
+        let batch = batch.clone();
         let dbg = debug_mode;
         let client = shared_client.clone();
 
@@ -116,7 +137,7 @@ async fn enrich_results_with_lsp_async(results: &mut [SearchResult], debug_mode:
                     candidate.node_type.clone(),
                     symbol_info,
                     dbg,
-                    sem.clone(),
+                    &batch,
                 )
                 .await
                 {
@@ -141,10 +162,13 @@ async fn enrich_results_with_lsp_async(results: &mut [SearchResult], debug_mode:
             }
             Err(e) => {
                 if debug_mode {
-                    println!("[DEBUG] LSP task failed: {e}");
+                    eprintln!("[DEBUG] LSP task failed: {e}");
                 }
             }
         }
+    }
+    if debug_mode {
+        eprintln!("[DEBUG] Distinct LSP requests: {}", batch.slots.len());
     }
 }
 
@@ -183,7 +207,7 @@ async fn create_shared_lsp_client(debug_mode: bool) -> Option<Arc<AsyncMutex<Lsp
     let config = LspConfig {
         use_daemon: true,
         workspace_hint: None,
-        timeout_ms: 8000,
+        timeout_ms: SYMBOL_TIMEOUT.as_millis() as u64,
         include_stdlib: false,
         auto_start: true,
     };
@@ -195,77 +219,27 @@ async fn create_shared_lsp_client(debug_mode: bool) -> Option<Arc<AsyncMutex<Lsp
 
     if let Some(client) = LspClient::new_non_blocking(non_blocking_config).await {
         if debug_mode {
-            println!("[DEBUG] Connected to running LSP daemon for enrichment (fast path)");
+            eprintln!("[DEBUG] Connected to running LSP daemon for enrichment (fast path)");
         }
         return Some(Arc::new(AsyncMutex::new(client)));
     }
 
     if debug_mode {
-        println!("[DEBUG] Starting LSP daemon for enrichment (slow path)");
+        eprintln!("[DEBUG] Starting LSP daemon for enrichment (slow path)");
     }
 
     match LspClient::new(config).await {
         Ok(client) => {
             if debug_mode {
-                println!("[DEBUG] LSP daemon started for enrichment");
+                eprintln!("[DEBUG] LSP daemon started for enrichment");
             }
             Some(Arc::new(AsyncMutex::new(client)))
         }
         Err(e) => {
             if debug_mode {
-                println!("[DEBUG] Failed to start LSP daemon for enrichment: {e}");
+                eprintln!("[DEBUG] Failed to start LSP daemon for enrichment: {e}");
             }
             None
-        }
-    }
-}
-
-async fn check_first_result_readiness(results: &[SearchResult], debug_mode: bool) {
-    if debug_mode {
-        println!("[DEBUG] Checking LSP server readiness before enrichment...");
-    }
-
-    let Some(first_result) = results.first() else {
-        return;
-    };
-
-    let file_path = std::path::Path::new(&first_result.file);
-    let readiness_wait_secs = if std::env::var("PROBE_CI").is_ok() || std::env::var("CI").is_ok() {
-        3
-    } else {
-        5
-    };
-    let readiness_config = crate::lsp_integration::readiness::ReadinessConfig {
-        max_wait_secs: readiness_wait_secs,
-        poll_interval_ms: 500,
-        show_progress: debug_mode,
-        auto_start_daemon: false,
-    };
-
-    match crate::lsp_integration::readiness::check_lsp_readiness_for_file(
-        file_path,
-        readiness_config,
-    )
-    .await
-    {
-        Ok(readiness_result) => {
-            if !readiness_result.is_ready {
-                if debug_mode {
-                    println!(
-                        "[DEBUG] LSP server not ready for enrichment: {}",
-                        readiness_result.status_message
-                    );
-                    println!("[DEBUG] Continuing best-effort enrichment without readiness gate");
-                }
-            } else if debug_mode {
-                println!("[DEBUG] LSP server ready for enrichment");
-            }
-        }
-        Err(e) => {
-            if debug_mode {
-                println!("[DEBUG] Failed to check LSP readiness: {e}");
-                println!("[DEBUG] Continuing best-effort enrichment without readiness gate");
-            }
         }
     }
 }
@@ -275,8 +249,10 @@ fn is_lsp_relevant_result(result: &SearchResult, debug_mode: bool) -> bool {
     // Process function-like nodes, struct/enum definitions, and other important language constructs
     let is_lsp_relevant_node = matches!(
         result.node_type.as_str(),
-        // Functions and methods
-        "function_item"
+        // Extract merges syntax blocks under this node type. Let the parser
+        // identify callables even when there is no leading function keyword.
+        "merged_ast_line"
+        | "function_item"
             | "function_definition"
             | "method_definition"
             | "function_declaration"
@@ -340,7 +316,7 @@ fn is_lsp_relevant_result(result: &SearchResult, debug_mode: bool) -> bool {
     });
 
     if debug_mode && !contains_relevant_code {
-        println!(
+        eprintln!(
             "[DEBUG] Skipping LSP enrichment for non-relevant result: {} (node_type: {})",
             result.file, result.node_type
         );
@@ -364,7 +340,7 @@ async fn process_single_symbol_async_with_client(
     node_type: String,
     symbol_info: SymbolInfo,
     debug_mode: bool,
-    semaphore: Arc<Semaphore>,
+    batch: &LspBatch,
 ) -> Option<serde_json::Value> {
     let cache_key: CacheKey = (
         file_path.clone(),
@@ -373,78 +349,35 @@ async fn process_single_symbol_async_with_client(
         symbol_info.column,
     );
 
-    // Get or create per-key in-flight gate + success slot.
-    let cell = memo_map()
-        .entry(cache_key.clone())
-        .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-        .clone();
+    // Attach block metadata separately. Two results for the same symbol
+    // can have different node types.
+    let mut value = batch
+        .query(cache_key, async {
+            let mut client = shared_client.lock().await;
+            get_lsp_info_async_with_client(
+                &mut client,
+                std::path::Path::new(&file_path),
+                &symbol_info.name,
+                symbol_info.line,
+                symbol_info.column,
+                debug_mode,
+            )
+            .await
+        })
+        .await?;
 
-    let mut slot = cell.lock().await;
-
-    // Fast path: cached success
-    if let Some(ref cached) = *slot {
-        if debug_mode {
-            println!(
-                "[DEBUG] Using cached LSP info for {} at {}:{}:{}",
-                symbol_info.name, file_path, symbol_info.line, symbol_info.column
-            );
-        }
-        return Some(cached.clone());
-    }
-
-    // Limit concurrent LSP daemon calls globally.
-    let _permit = match semaphore.acquire().await {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-
-    // Query the LSP using shared client
-    let info_opt = {
-        let mut client = shared_client.lock().await;
-        get_lsp_info_async_with_client(
-            &mut client,
-            std::path::Path::new(&file_path),
-            &symbol_info.name,
-            symbol_info.line,
-            symbol_info.column,
-            debug_mode,
-        )
-        .await
-    };
-
-    // Build/augment the result JSON to match existing shape.
-    let result_json = if let Some(mut v) = info_opt {
-        match v.as_object_mut() {
-            Some(map) => {
-                map.entry("symbol".to_string())
-                    .or_insert_with(|| json!(symbol_info.name.clone()));
-                map.insert("node_type".to_string(), json!(node_type.clone()));
-                map.insert(
-                    "range".to_string(),
-                    json!({ "lines": [symbol_info.line, symbol_info.line + 5] }),
-                );
-                Some(serde_json::Value::Object(map.clone()))
-            }
-            None => Some(json!({
-                "symbol": symbol_info.name,
-                "raw": v
-            })),
-        }
+    if let Some(map) = value.as_object_mut() {
+        map.entry("symbol")
+            .or_insert_with(|| json!(symbol_info.name));
+        map.insert("node_type".to_string(), json!(node_type));
+        map.insert(
+            "range".to_string(),
+            json!({ "lines": [symbol_info.line, symbol_info.line + 5] }),
+        );
+        Some(value)
     } else {
-        None
-    };
-
-    if let Some(ref info) = result_json {
-        // Cache successful results only (same semantics as before).
-        *slot = Some(info.clone());
-    } else {
-        // Do not cache failures; allow retry later.
-        drop(slot);
-        memo_map().remove(&cache_key);
+        Some(json!({"symbol":symbol_info.name, "raw":value}))
     }
-
-    // Return the actual LSP result if we got one, otherwise None
-    result_json
 }
 
 /// Extract ALL symbols from a (possibly merged) code block using tree-sitter.
@@ -458,7 +391,7 @@ fn extract_symbols_from_code_block_with_positions(
         Some(ext) => ext,
         None => {
             if debug_mode {
-                println!("[DEBUG] No file extension found for {}", result.file);
+                eprintln!("[DEBUG] No file extension found for {}", result.file);
             }
             // Fall back to single-symbol extraction
             return extract_symbol_from_code_block_with_position_original(result, debug_mode)
@@ -472,7 +405,7 @@ fn extract_symbols_from_code_block_with_positions(
         Some(impl_) => impl_,
         None => {
             if debug_mode {
-                println!("[DEBUG] No language implementation for extension: {extension}");
+                eprintln!("[DEBUG] No language implementation for extension: {extension}");
             }
             // Fall back to single-symbol extraction
             return extract_symbol_from_code_block_with_position_original(result, debug_mode)
@@ -486,7 +419,7 @@ fn extract_symbols_from_code_block_with_positions(
         Ok(p) => p,
         Err(_) => {
             if debug_mode {
-                println!("[DEBUG] Failed to get parser for extension: {extension}");
+                eprintln!("[DEBUG] Failed to get parser for extension: {extension}");
             }
             // Fall back to single-symbol extraction
             return extract_symbol_from_code_block_with_position_original(result, debug_mode)
@@ -537,7 +470,7 @@ fn extract_symbols_from_code_block_with_positions(
     return_pooled_parser(extension, parser);
 
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Found {} symbols in merged block using tree-sitter",
             symbols.len()
         );
@@ -552,6 +485,38 @@ fn extract_symbols_from_code_block_with_positions(
     }
 
     symbols
+}
+
+/// Prefer the declared name. C-like definitions put it under one or more
+/// declarators, and a direct identifier can be the return type instead.
+fn callable_identifier(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let identifier = |n: tree_sitter::Node<'_>| {
+        matches!(
+            n.kind(),
+            "identifier" | "field_identifier" | "type_identifier"
+        )
+    };
+    if let Some(mut decl) = node.child_by_field_name("declarator") {
+        loop {
+            if identifier(decl) || matches!(decl.kind(), "operator_name" | "destructor_name") {
+                return Some(decl);
+            }
+            // Never descend into a parameter list to guess a function name.
+            decl = decl
+                .child_by_field_name("declarator")
+                .or_else(|| decl.child_by_field_name("name"))
+                .or_else(|| match decl.kind() {
+                    "parenthesized_declarator" | "reference_declarator" => decl.named_child(0),
+                    _ => None,
+                })?;
+        }
+    }
+    if let Some(name) = node.child_by_field_name("name").filter(|n| identifier(*n)) {
+        return Some(name);
+    }
+    let mut cursor = node.walk();
+    let name = node.children(&mut cursor).find(|n| identifier(*n));
+    name
 }
 
 /// Recursively find all function-like symbols in the tree-sitter AST
@@ -579,39 +544,18 @@ fn find_all_function_symbols(
     let is_class_like = matches!(node.kind(), "class_definition" | "impl_item");
 
     if is_callable || is_class_like {
-        // Find the identifier child node
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "identifier"
-                || child.kind() == "field_identifier"
-                || child.kind() == "type_identifier"
-            {
-                if let Ok(name) = child.utf8_text(content) {
-                    // Skip common non-callable identifiers
-                    if name.is_empty()
-                        || name.len() > 100
-                        || name.starts_with('_') && name.len() == 1
-                    {
-                        continue;
-                    }
-
+        if let Some(child) = callable_identifier(node) {
+            if let Ok(name) = child.utf8_text(content) {
+                if !name.is_empty()
+                    && name.len() <= 100
+                    && name != "_"
+                    && (!is_class_like || class_has_callable_methods(node, content))
+                {
                     let line = (base_line - 1 + child.start_position().row) as u32;
                     let column = child.start_position().column as u32;
-
-                    // For class-like nodes, verify they contain methods before adding
-                    if is_class_like && !class_has_callable_methods(node, content) {
-                        if debug_mode {
-                            println!(
-                                "[DEBUG] Skipping class/impl '{name}' with no callable methods at line {line}"
-                            );
-                        }
-                        continue;
-                    }
-
-                    // Dedup by (name, line, column)
                     if seen.insert((name.to_string(), line, column)) {
                         if debug_mode {
-                            println!(
+                            eprintln!(
                                 "[DEBUG] Found callable symbol '{name}' at line {line} column {column} via tree-sitter"
                             );
                         }
@@ -622,7 +566,6 @@ fn find_all_function_symbols(
                         });
                     }
                 }
-                break; // Only take the first identifier as the function name
             }
         }
     }
@@ -681,7 +624,7 @@ fn extract_symbol_from_code_block_with_position_original(
     );
 
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Checking node_type '{}' for symbol extraction (is_function_like: {})",
             result.node_type, is_function_like
         );
@@ -709,7 +652,7 @@ fn extract_symbol_from_code_block_with_position_original(
                 return Some(symbol);
             }
             if debug_mode {
-                println!(
+                eprintln!(
                     "[DEBUG] Skipping non-function-like block with node_type: {}",
                     result.node_type
                 );
@@ -718,7 +661,7 @@ fn extract_symbol_from_code_block_with_position_original(
         }
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Found function-like code in block with node_type: {}",
                 result.node_type
             );
@@ -777,7 +720,7 @@ fn extract_symbol_from_code_block_with_position_original(
     let first_line = function_line?;
 
     if debug_mode {
-        println!("[DEBUG] First function line of code block: '{first_line}'");
+        eprintln!("[DEBUG] First function line of code block: '{first_line}'");
     }
 
     // Try to extract symbol name based on common patterns
@@ -793,7 +736,7 @@ fn extract_symbol_from_code_block_with_position_original(
     };
 
     if debug_mode {
-        println!("[DEBUG] Extracted symbol name: '{symbol_name}'");
+        eprintln!("[DEBUG] Extracted symbol name: '{symbol_name}'");
     }
 
     // Now find the precise column position using tree-sitter
@@ -809,7 +752,7 @@ fn extract_symbol_from_code_block_with_position_original(
         debug_mode,
     ) {
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Found precise position for '{}' at {}:{}:{} using tree-sitter",
                 symbol_name, result.file, precise_line, precise_column
             );
@@ -825,7 +768,7 @@ fn extract_symbol_from_code_block_with_position_original(
     let column = find_symbol_column_in_line(first_line, &symbol_name);
 
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Extracted symbol '{}' from {} at {}:{} (text-based)",
             symbol_name, result.file, result.lines.0, column
         );
@@ -917,7 +860,7 @@ fn find_enclosing_symbol_from_file(result: &SearchResult, debug_mode: bool) -> O
 
     if let Some((_, symbol)) = best {
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Inferred enclosing symbol '{}' at {}:{}:{} for line {}",
                 symbol.name, result.file, symbol.line, symbol.column, result.lines.0
             );
@@ -925,7 +868,7 @@ fn find_enclosing_symbol_from_file(result: &SearchResult, debug_mode: bool) -> O
         Some(symbol)
     } else {
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Could not infer enclosing symbol for {}:{}",
                 result.file, result.lines.0
             );
@@ -1013,7 +956,7 @@ fn find_identifier_position_in_tree(
     {
         if let Ok(name) = node.utf8_text(content) {
             if debug_mode {
-                println!(
+                eprintln!(
                     "[DEBUG] Found identifier '{}' at {}:{} (looking for '{}')",
                     name,
                     node.start_position().row,
@@ -1073,7 +1016,7 @@ fn extract_symbol_name_from_line(line: &str, node_type: &str, debug_mode: bool) 
             if let Some(pos) = trimmed.find("fn ") {
                 let after_fn = &trimmed[pos + 3..];
                 if debug_mode {
-                    println!("[DEBUG] Text after 'fn ': '{after_fn}'");
+                    eprintln!("[DEBUG] Text after 'fn ': '{after_fn}'");
                 }
                 return extract_name_after_keyword(after_fn);
             }
@@ -1163,6 +1106,24 @@ fn extract_symbol_name_from_line(line: &str, node_type: &str, debug_mode: bool) 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn memo_retries_failures_and_expires_with_the_batch() {
+        let key = ("src/file.rs".to_owned(), "run".to_owned(), 2, 3);
+        let batch = LspBatch::new();
+        assert_eq!(batch.query(key.clone(), async { None }).await, None);
+        let old = Some(json!({"caller":"old"}));
+        assert_eq!(batch.query(key.clone(), async { old.clone() }).await, old);
+        assert_eq!(
+            batch
+                .query(key.clone(), async { panic!("duplicate lookup") })
+                .await,
+            old
+        );
+        let next = LspBatch::new();
+        let new = Some(json!({"caller":"new"}));
+        assert_eq!(next.query(key, async { new.clone() }).await, new);
+    }
+
     fn dummy_result(file: &str, line: usize, code: &str) -> SearchResult {
         SearchResult {
             file: file.to_string(),
@@ -1191,7 +1152,40 @@ mod tests {
             matched_lines: None,
             tokenized_content: None,
             lsp_info: None,
+            context_role: None,
+            owner_resolution: None,
+            deferred_reads: Default::default(),
+            call_site: None,
             parent_context: None,
+        }
+    }
+
+    #[test]
+    fn merged_callables_use_declarators_and_preserve_name_fields() {
+        for (file, code, symbol) in [
+            ("a.cpp", "void a::b::foo() {}", "foo"),
+            ("a.cpp", "T& borrow() {return t;}", "borrow"),
+            ("a.cpp", "template<> void A::bar<int>(){}", "bar"),
+            ("a.cpp", "A::~A() {}", "~A"),
+            ("a.c", "int (*factory(int n))(int) {return 0;}", "factory"),
+            ("a.c", "int compute(int n) { return n; }", "compute"),
+            (
+                "a.cpp",
+                "Widget *Cart::invoice() { return nullptr; }",
+                "invoice",
+            ),
+            ("a.go", "func (t *Tool) Run() {}", "Run"),
+            ("a.rs", "pub fn run() {}", "run"),
+            ("a.py", "def run(): pass", "run"),
+            ("a.js", "function run() {}", "run"),
+        ] {
+            let result = dummy_result(file, 5, code);
+            assert!(is_lsp_relevant_result(&result, false), "{file}");
+            let symbols = extract_symbols_from_code_block_with_positions(&result, false);
+            assert_eq!(symbols.len(), 1, "{file}");
+            assert_eq!(symbols[0].name, symbol, "{file}");
+            assert_eq!(symbols[0].line, 4);
+            assert_eq!(symbols[0].column, code.find(symbol).unwrap() as u32);
         }
     }
 
@@ -1257,7 +1251,7 @@ async fn get_lsp_info_async_with_client(
     debug_mode: bool,
 ) -> Option<serde_json::Value> {
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Getting LSP info for {} at {}:{}:{}",
             symbol_name,
             file_path.display(),
@@ -1266,19 +1260,8 @@ async fn get_lsp_info_async_with_client(
         );
     }
 
-    // Client is provided as a parameter, no need to create one
-
-    // Try to get symbol info with short timeout to avoid delays in search
-    // Use reasonable timeout for CI environments which can be slower
-    let timeout_secs =
-        if std::env::var("PROBE_CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok() {
-            15 // Reasonable timeout in CI - allows for slower CI environments
-        } else {
-            10 // Timeout for local development in search context
-        };
-
     match tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
+        SYMBOL_TIMEOUT,
         client.get_symbol_info(file_path, symbol_name, line, column),
     )
     .await
@@ -1295,14 +1278,14 @@ async fn get_lsp_info_async_with_client(
             });
 
             if debug_mode {
-                println!("[DEBUG] Got LSP info for {symbol_name}: {lsp_data:?}");
+                eprintln!("[DEBUG] Got LSP info for {symbol_name}: {lsp_data:?}");
             }
 
             Some(lsp_data)
         }
         Ok(Ok(None)) => {
             if debug_mode {
-                println!("[DEBUG] No LSP info available for symbol '{}' at {}:{}:{} (likely not a callable position)", 
+                eprintln!("[DEBUG] No LSP info available for symbol '{}' at {}:{}:{} (likely not a callable position)",
                     symbol_name, file_path.display(), line, column);
             }
             None
@@ -1310,7 +1293,7 @@ async fn get_lsp_info_async_with_client(
         Ok(Err(e)) => {
             let log_level = std::env::var("PROBE_LOG_LEVEL").unwrap_or_default();
             if debug_mode || log_level == "debug" || log_level == "trace" {
-                println!(
+                eprintln!(
                     "[DEBUG] LSP query failed for symbol '{}' at {}:{}:{}: {}",
                     symbol_name,
                     file_path.display(),
@@ -1324,13 +1307,13 @@ async fn get_lsp_info_async_with_client(
         Err(_) => {
             let log_level = std::env::var("PROBE_LOG_LEVEL").unwrap_or_default();
             if debug_mode || log_level == "debug" || log_level == "trace" {
-                println!(
+                eprintln!(
                     "[DEBUG] LSP query timed out for symbol '{}' at {}:{}:{} after {}s",
                     symbol_name,
                     file_path.display(),
                     line,
                     column,
-                    timeout_secs
+                    SYMBOL_TIMEOUT.as_secs()
                 );
             }
             None

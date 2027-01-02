@@ -29,8 +29,18 @@ fn create_test_file(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
     file_path
 }
 
-fn json_output_schema_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/schemas/json_output_schema.json")
+fn json_output_schema() -> JSONSchema {
+    let schema: Value = serde_json::from_str(include_str!("schemas/json_output_schema.json"))
+        .expect("Failed to parse JSON schema");
+    JSONSchema::compile(&schema).expect("Failed to compile JSON schema")
+}
+
+fn assert_valid_output(value: &Value) {
+    let schema = json_output_schema();
+    if let Err(mut errors) = schema.validate(value) {
+        let error = errors.next().unwrap();
+        panic!("Invalid search output at {}: {error}", error.instance_path);
+    };
 }
 
 // Helper function to create a test directory structure with various test files
@@ -102,15 +112,6 @@ function validateTerm(term) {
 
 #[test]
 fn test_json_schema_validation_basic() {
-    // Load the JSON schema
-    let schema_path = json_output_schema_path();
-    let schema_str = fs::read_to_string(schema_path).expect("Failed to read JSON schema file");
-
-    let schema_value: Value =
-        serde_json::from_str(&schema_str).expect("Failed to parse JSON schema");
-
-    let _schema = JSONSchema::compile(&schema_value).expect("Failed to compile JSON schema");
-
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     create_test_directory_structure(&temp_dir);
 
@@ -140,51 +141,14 @@ fn test_json_schema_validation_basic() {
     // Parse the JSON output
     let json_result: Value = serde_json::from_str(json_str).expect("Failed to parse JSON output");
 
-    // Verify basic structure instead of full schema validation
-    assert!(json_result.is_object(), "JSON result should be an object");
-    assert!(
-        json_result.get("results").is_some(),
-        "JSON should have 'results' field"
-    );
-    assert!(
-        json_result.get("summary").is_some(),
-        "JSON should have 'summary' field"
-    );
+    assert_valid_output(&json_result);
 
     let results = json_result.get("results").unwrap().as_array().unwrap();
     assert!(!results.is_empty(), "Results array should not be empty");
-
-    // Check first result has required fields
-    let first_result = &results[0];
-    assert!(
-        first_result.get("file").is_some(),
-        "Result should have 'file' field"
-    );
-    assert!(
-        first_result.get("lines").is_some(),
-        "Result should have 'lines' field"
-    );
-    assert!(
-        first_result.get("node_type").is_some(),
-        "Result should have 'node_type' field"
-    );
-    assert!(
-        first_result.get("code").is_some(),
-        "Result should have 'code' field"
-    );
 }
 
 #[test]
 fn test_json_schema_validation_special_characters() {
-    // Load the JSON schema
-    let schema_path = json_output_schema_path();
-    let schema_str = fs::read_to_string(schema_path).expect("Failed to read JSON schema file");
-
-    let schema_value: Value =
-        serde_json::from_str(&schema_str).expect("Failed to parse JSON schema");
-
-    let _schema = JSONSchema::compile(&schema_value).expect("Failed to compile JSON schema");
-
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     create_test_directory_structure(&temp_dir);
 
@@ -214,18 +178,8 @@ fn test_json_schema_validation_special_characters() {
     // Parse the JSON output
     let json_result: Value = serde_json::from_str(json_str).expect("Failed to parse JSON output");
 
-    // Verify basic structure instead of full schema validation
-    assert!(json_result.is_object(), "JSON result should be an object");
-    assert!(
-        json_result.get("results").is_some(),
-        "JSON should have 'results' field"
-    );
-    assert!(
-        json_result.get("summary").is_some(),
-        "JSON should have 'summary' field"
-    );
+    assert_valid_output(&json_result);
 
-    // Find the result with special characters
     let results = json_result.get("results").unwrap().as_array().unwrap();
     assert!(!results.is_empty(), "Results array should not be empty");
 
@@ -260,14 +214,7 @@ fn test_json_schema_validation_special_characters() {
 
 #[test]
 fn test_json_schema_validation_edge_cases() {
-    // Load the JSON schema
-    let schema_path = json_output_schema_path();
-    let schema_str = fs::read_to_string(schema_path).expect("Failed to read JSON schema file");
-
-    let schema_value: Value =
-        serde_json::from_str(&schema_str).expect("Failed to parse JSON schema");
-
-    let schema = JSONSchema::compile(&schema_value).expect("Failed to compile JSON schema");
+    let schema = json_output_schema();
 
     // Test case 1: Empty results array
     let empty_results = json!({
@@ -349,14 +296,7 @@ fn test_json_schema_validation_edge_cases() {
 
 #[test]
 fn test_json_schema_validation_invalid_cases() {
-    // Load the JSON schema
-    let schema_path = json_output_schema_path();
-    let schema_str = fs::read_to_string(schema_path).expect("Failed to read JSON schema file");
-
-    let schema_value: Value =
-        serde_json::from_str(&schema_str).expect("Failed to parse JSON schema");
-
-    let schema = JSONSchema::compile(&schema_value).expect("Failed to compile JSON schema");
+    let schema = json_output_schema();
 
     // Test case 1: Missing required field in results
     let missing_required = json!({

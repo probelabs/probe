@@ -92,6 +92,12 @@ impl LspClient {
     /// Create a non-blocking client that doesn't wait for LSP server to be ready
     /// Returns None if LSP is not available or still initializing
     pub async fn new_non_blocking(config: LspConfig) -> Option<Self> {
+        Self::with_connect_timeout(config, Duration::from_millis(100)).await
+    }
+
+    /// Connect once without waiting for server initialization. Explicit
+    /// reads can allow the handshake to use their own overall deadline.
+    pub(crate) async fn with_connect_timeout(config: LspConfig, limit: Duration) -> Option<Self> {
         let use_daemon = config.use_daemon;
         let mut position_analyzer = PositionAnalyzer::new();
         let _ = position_analyzer.load_patterns(None).await; // Ignore errors in non-blocking mode
@@ -105,7 +111,7 @@ impl LspClient {
 
         if use_daemon {
             // Try quick connection without auto-start or waiting
-            if client.try_connect_no_wait().await.is_err() {
+            if client.try_connect_no_wait(limit).await.is_err() {
                 return None;
             }
         }
@@ -115,11 +121,8 @@ impl LspClient {
 
     /// Try to connect without waiting for server to be ready
     /// This is used for non-blocking operations
-    async fn try_connect_no_wait(&mut self) -> Result<()> {
+    async fn try_connect_no_wait(&mut self, quick_timeout: Duration) -> Result<()> {
         let socket_path = effective_socket_path();
-
-        // Very short timeout - just check if daemon is there
-        let quick_timeout = Duration::from_millis(100);
 
         match timeout(quick_timeout, IpcStream::connect(&socket_path)).await {
             Ok(Ok(stream)) => {
@@ -1942,6 +1945,33 @@ impl LspClient {
             DaemonResponse::Definition { locations, .. } => Ok(locations),
             DaemonResponse::Error { error, .. } => Err(anyhow!(error)),
             _ => Err(anyhow!("Unexpected response type")),
+        }
+    }
+
+    /// Resolve the exact occurrence through the language server. Never fall
+    /// back to a column-insensitive database entry on an older daemon.
+    pub(crate) async fn call_live_definition(
+        &mut self,
+        file: &Path,
+        line: u32,
+        column: u32,
+    ) -> Result<(Vec<lsp_daemon::protocol::Location>, bool)> {
+        let request_id = Uuid::new_v4();
+        let request = DaemonRequest::LiveDefinition {
+            request_id,
+            file_path: file.to_path_buf(),
+            line,
+            column,
+            workspace_hint: self.config.workspace_hint.as_ref().map(PathBuf::from),
+        };
+        match self.send_request(request).await? {
+            DaemonResponse::Definition {
+                request_id: id,
+                locations,
+                warnings,
+            } if id == request_id => Ok((locations, warnings.is_none_or(|items| items.is_empty()))),
+            DaemonResponse::Error { .. } => Err(anyhow!("Live definition request failed")),
+            _ => Err(anyhow!("Unexpected live definition response")),
         }
     }
 

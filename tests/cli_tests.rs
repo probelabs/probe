@@ -808,19 +808,10 @@ struct SearchConfig {
     // Check that the limit message appears
     // The limit message is no longer in the search output
 
-    // Check that the guidance message appears
-    assert!(
-        stdout.contains(
-            "💡 More results may be available. Use --session with the session ID above and nextPage: true. Stop when you see \"All results retrieved\"."
-        ),
-        "Should show guidance message about using session ID"
-    );
-
-    // Check that the tip message appears at the bottom
-    assert!(
-        stdout.contains("💡 Tip: Use `probe extract <file>:<line>` to see full function/class context for any result above"),
-        "Should show tip about using probe extract"
-    );
+    // Without an active session there is no next page to request.
+    assert!(stdout.contains("Results limited."), "{stdout}");
+    assert!(!stdout.contains("nextPage"), "{stdout}");
+    assert!(!stdout.contains("probe extract <file>"), "{stdout}");
 
     // Should only report 1 result in the summary
     assert!(

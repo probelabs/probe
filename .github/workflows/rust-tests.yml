@@ -118,5 +118,8 @@ jobs:
       - name: Run property tests
         run: cargo test --test property_tests
 
+      - name: Test query exclusions, symbol extraction and zero-result handling
+        run: cargo test --test query_ignore_patterns --test nested_symbol_extraction_tests --test zero_limit
+
       - name: Run CLI tests (Sequential on CI)
         run: cargo test --test cli_tests -- --test-threads=1

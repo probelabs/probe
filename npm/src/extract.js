@@ -3,12 +3,12 @@
  * @module extract
  */
 
-import { exec, spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { getBinaryPath, buildCliArgs, escapeString, getCleanEnv } from './utils.js';
+import { getBinaryPath, buildCliArgs, getCleanEnv } from './utils.js';
 import { validateCwdPath } from './utils/path-validation.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /**
  * Flag mapping for extract options
@@ -28,11 +28,13 @@ const EXTRACT_FLAG_MAP = {
  * @param {Object} options - Extract options
  * @param {string[]} [options.files] - Files to extract from (can include line numbers with colon, e.g., "/path/to/file.rs:10")
  * @param {string} [options.inputFile] - Path to a file containing unstructured text to extract file paths from
- * @param {string|Buffer} [options.content] - Content to pipe to stdin (e.g., git diff output). Alternative to inputFile.
+ * @param {string|Buffer} [options.content] - Content to pipe to stdin (e.g., git diff output). The CLI reads stdin only when inputFile and files are absent.
  * @param {string} [options.cwd] - Working directory for resolving relative file paths
  * @param {boolean} [options.allowTests] - Include test files
  * @param {number} [options.contextLines] - Number of context lines to include
- * @param {string} [options.format] - Output format ('markdown', 'plain', 'json')
+ * @param {number} [options.timeout] - Native execution deadline in seconds. Omit or set zero for none.
+ * @param {boolean} [options.suppressNativeDebug] - Keep native diagnostics out of text replies (used by MCP)
+ * @param {string} [options.format] - Output format ('markdown', 'plain', 'json', 'xml')
  * @param {boolean} [options.lsp] - Use LSP (Language Server Protocol) for call hierarchy and reference graphs
  * @param {Object} [options.binaryOptions] - Options for getting the binary
  * @param {boolean} [options.binaryOptions.forceDownload] - Force download even if binary exists
@@ -41,7 +43,12 @@ const EXTRACT_FLAG_MAP = {
  * @returns {Promise<string|Object>} - Extracted code as string or parsed JSON
  * @throws {Error} If the extraction fails
  */
-export async function extract(options) {
+export async function extract(options, path = '.', settings = {}) {
+	if (Array.isArray(options)) {
+		if (typeof path !== 'string' || !path) throw new Error('Path is required');
+		const { contextLines, format } = settings;
+		options = { files: options, cwd: path, contextLines, format };
+	}
 	if (!options) {
 		throw new Error('Options object is required');
 	}
@@ -53,6 +60,12 @@ export async function extract(options) {
 
 	if (!hasFiles && !hasInputFile && !hasContent) {
 		throw new Error('Extract requires one of: "files" (array of file paths), "inputFile" (path to input file), or "content" (string/buffer for stdin)');
+	}
+
+	const seconds = options.timeout ?? 0;
+	const timeoutMs = Math.ceil(seconds * 1000);
+	if (!Number.isFinite(seconds) || seconds < 0 || timeoutMs > 2147483647) {
+		throw new Error('Extract timeout must be between 0 and 2147483.647 seconds');
 	}
 
 	// Get the binary path
@@ -68,10 +81,10 @@ export async function extract(options) {
 		cliArgs.push('--format', 'json');
 	}
 
-	// Add files as positional arguments if provided
+	// Both execFile and spawn pass each selector directly as one argument.
 	if (hasFiles) {
 		for (const file of options.files) {
-			cliArgs.push(escapeString(file));
+			cliArgs.push(file);
 		}
 	}
 
@@ -95,16 +108,25 @@ export async function extract(options) {
 		console.error(logMessage);
 	}
 
-	// If content is provided, use spawn with stdin piping
-	if (hasContent) {
-		return extractWithStdin(binaryPath, cliArgs, options.content, options, cwd);
+	// Symbol extraction can print native debug messages before the response.
+	// Keep them out of structured output for both launch paths.
+	const env = getCleanEnv();
+	if (options.suppressNativeDebug || (options.format ? ['json', 'xml', 'outline-xml'].includes(options.format) : options.json)) {
+		delete env.DEBUG;
 	}
 
-	// Otherwise use exec for simple command execution
-	const command = `${binaryPath} extract ${cliArgs.join(' ')}`;
+	// Apply an explicit deadline to the native process on both transports.
+	const launch = { cwd, env };
+	if (timeoutMs) launch.signal = AbortSignal.timeout(timeoutMs);
+	const args = ['extract', ...cliArgs];
 
 	try {
-		const { stdout, stderr } = await execAsync(command, { cwd, env: getCleanEnv() });
+		if (hasContent) {
+			// The CLI does not read stdin for explicit selectors or an input file.
+			const stdin = hasFiles || hasInputFile ? undefined : options.content;
+			return await extractWithStdin(binaryPath, cliArgs, stdin, options, launch);
+		}
+		const { stdout, stderr } = await execFileAsync(binaryPath, args, launch);
 
 		if (stderr) {
 			console.error(`stderr: ${stderr}`);
@@ -112,7 +134,11 @@ export async function extract(options) {
 
 		return processExtractOutput(stdout, options);
 	} catch (error) {
-		// Enhance error message with command details
+		if (launch.signal?.aborted) {
+			throw new Error(`Extract timed out after ${seconds}s`, { cause: error });
+		}
+		if (hasContent) throw error;
+		const command = [binaryPath, ...args].join(' ');
 		const errorMessage = `Error executing extract command: ${error.message}\nCommand: ${command}\nCwd: ${cwd}`;
 		throw new Error(errorMessage);
 	}
@@ -122,25 +148,29 @@ export async function extract(options) {
  * Extract with content piped to stdin
  * @private
  */
-function extractWithStdin(binaryPath, cliArgs, content, options, cwd) {
+function extractWithStdin(binaryPath, cliArgs, content, options, launch) {
 	return new Promise((resolve, reject) => {
 		const childProcess = spawn(binaryPath, ['extract', ...cliArgs], {
 			stdio: ['pipe', 'pipe', 'pipe'],
-			cwd,
-			env: getCleanEnv()
+			...launch
 		});
 
 		let stdout = '';
 		let stderr = '';
 
-		// Collect stdout
-		childProcess.stdout.on('data', (data) => {
-			stdout += data.toString();
+		// A child process may split a UTF-8 character across data events.
+		childProcess.stdout.setEncoding('utf8').on('data', (data) => {
+			stdout += data;
+		});
+		childProcess.stderr.setEncoding('utf8').on('data', (data) => {
+			stderr += data;
 		});
 
-		// Collect stderr
-		childProcess.stderr.on('data', (data) => {
-			stderr += data.toString();
+		// The CLI can exit before consuming the pipe. Prefer its diagnostic
+		// on failure, and never report success after a failed write.
+		let stdinError;
+		childProcess.stdin.on('error', (error) => {
+			stdinError = error;
 		});
 
 		// Handle process exit
@@ -151,6 +181,11 @@ function extractWithStdin(binaryPath, cliArgs, content, options, cwd) {
 
 			if (code !== 0) {
 				reject(new Error(`Extract command failed with exit code ${code}: ${stderr}`));
+				return;
+			}
+
+			if (stdinError) {
+				reject(stdinError);
 				return;
 			}
 
@@ -167,13 +202,7 @@ function extractWithStdin(binaryPath, cliArgs, content, options, cwd) {
 			reject(new Error(`Failed to spawn extract process: ${error.message}`));
 		});
 
-		// Write content to stdin and close
-		if (typeof content === 'string') {
-			childProcess.stdin.write(content);
-		} else {
-			childProcess.stdin.write(content);
-		}
-		childProcess.stdin.end();
+		childProcess.stdin.end(content);
 	});
 }
 
@@ -201,43 +230,39 @@ function processExtractOutput(stdout, options) {
 		tokenUsage.requestTokens = contentLength / 4;
 	}
 
-	// Try to extract token information from the output
-	if (stdout.includes('Total tokens returned:')) {
-		const tokenMatch = stdout.match(/Total tokens returned: (\d+)/);
-		if (tokenMatch && tokenMatch[1]) {
-			tokenUsage.responseTokens = parseInt(tokenMatch[1], 10);
-			tokenUsage.totalTokens = tokenUsage.requestTokens + tokenUsage.responseTokens;
-		}
-	}
-
-	// Add token usage information to the output
-	let output = stdout;
-
-	// Add token usage information at the end if not already present
-	if (!output.includes('Token Usage:')) {
-		output += `\nToken Usage:\n  Request tokens: ${tokenUsage.requestTokens}\n  Response tokens: ${tokenUsage.responseTokens}\n  Total tokens: ${tokenUsage.totalTokens}\n`;
-	}
-
-	// Parse JSON if requested or if format is json
+	// Use native metadata for JSON. Extracted code can contain a literal text footer.
 	if (options.json || options.format === 'json') {
 		try {
 			const jsonOutput = JSON.parse(stdout);
-
-			// Add token usage to JSON output
 			if (!jsonOutput.token_usage) {
+				const count = jsonOutput.summary?.total_tokens;
+				const response = Number.isSafeInteger(count) && count >= 0 ? count : 0;
 				jsonOutput.token_usage = {
 					request_tokens: tokenUsage.requestTokens,
-					response_tokens: tokenUsage.responseTokens,
-					total_tokens: tokenUsage.totalTokens
+					response_tokens: response,
+					total_tokens: tokenUsage.requestTokens + response
 				};
 			}
-
 			return jsonOutput;
 		} catch (error) {
 			console.error('Error parsing JSON output:', error);
-			return output; // Fall back to string output with token usage
+			// Preserve the existing fallback for non-JSON responses.
 		}
 	}
 
-	return output;
+	// Only read native metadata. A snippet may contain another probe response,
+	// including its own usage block or a complete XML summary.
+	const xml = options.format === 'xml';
+	const match = xml
+		? stdout.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '').match(/<total_tokens>(\d+)<\/total_tokens>\s*<\/summary>/)
+		: stdout.match(/(?:^|\n)Total tokens returned: (\d+)\s*$/);
+	const count = Number(match?.[1]);
+	if (Number.isSafeInteger(count)) {
+		tokenUsage.responseTokens = count;
+	}
+	tokenUsage.totalTokens = tokenUsage.requestTokens + tokenUsage.responseTokens;
+
+	const usage = `\nToken Usage:\n  Request tokens: ${tokenUsage.requestTokens}\n  Response tokens: ${tokenUsage.responseTokens}\n  Total tokens: ${tokenUsage.totalTokens}\n`;
+	// Keep the usage text visible without adding non-XML text after the root.
+	return xml ? `${stdout}<!--${usage}-->\n` : stdout + usage;
 }

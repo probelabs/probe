@@ -4,11 +4,17 @@ mod result_ranking;
 // Replace the old search_execution with new modules
 pub mod block_merging;
 pub mod cache; // New module for caching search results
+pub mod context_graph;
+mod definitions;
 pub mod early_ranker; // New module for early BM25 ranking
 pub mod elastic_query;
+mod fallback;
+mod file_inventory;
 pub mod file_list_cache; // New module for caching file lists
 pub mod filters;
+mod instance;
 pub mod lsp_enrichment; // New module for LSP integration in search
+mod related;
 pub mod ripgrep_searcher;
 mod search_limiter;
 mod search_options;
@@ -17,6 +23,7 @@ pub mod search_runner;
 pub mod search_tokens;
 pub mod simd_pattern_matching;
 pub mod simd_tokenization; // SIMD-accelerated tokenization
+mod support;
 pub mod term_exceptions; // New module for term exceptions
 pub mod timeout; // New module for timeout functionality
 pub mod tokenization; // New elastic search query parser

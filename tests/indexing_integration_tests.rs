@@ -675,12 +675,9 @@ async fn test_end_to_end_indexing_workflow() -> Result<()> {
                 );
 
                 match status {
-                    ManagerStatus::Indexing => {
-                        // Check if indexing is complete
-                        if progress.is_complete() {
-                            println!("Indexing completed successfully");
-                            break;
-                        }
+                    ManagerStatus::Indexing if progress.is_complete() => {
+                        println!("Indexing completed successfully");
+                        break;
                     }
                     ManagerStatus::Error(err) => {
                         return Err(anyhow::anyhow!("Indexing failed: {}", err));

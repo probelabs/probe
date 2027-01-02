@@ -17,7 +17,10 @@ use tokio::time::{timeout, Duration, Instant};
 use tracing::{debug, error, info, warn};
 use url::Url;
 
+mod live_definition;
+
 pub struct LspServer {
+    definition_workspace: Mutex<live_definition::Workspace>,
     child: Arc<Mutex<Option<Child>>>,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: Arc<Mutex<BufReader<ChildStdout>>>,
@@ -287,6 +290,7 @@ impl LspServer {
         };
 
         Ok(Self {
+            definition_workspace: Mutex::default(),
             child: Arc::new(Mutex::new(Some(child))),
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: Arc::new(Mutex::new(BufReader::new(stdout))),

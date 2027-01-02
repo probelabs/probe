@@ -67,6 +67,10 @@ async fn test_fix_using_handle_try_current() {
         matched_by_filename: Some(false),
         tokenized_content: None,
         symbol_signature: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
         matched_lines: None,
     }];
@@ -110,6 +114,10 @@ async fn test_realistic_search_scenario() {
         matched_by_filename: Some(false),
         tokenized_content: None,
         symbol_signature: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
         matched_lines: None,
     };

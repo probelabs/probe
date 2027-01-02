@@ -122,7 +122,7 @@ pub fn precompute_idfs(
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Precomputing IDF values for {terms_len} terms",
             terms_len = terms.len()
         );
@@ -316,7 +316,7 @@ pub fn rank_documents(params: &RankingParams) -> Vec<(usize, f64)> {
     };
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Generated query token map with {} entries",
             query_token_map.len()
         );
@@ -326,13 +326,13 @@ pub fn rank_documents(params: &RankingParams) -> Vec<(usize, f64)> {
     let tf_df_result = if let Some(pre_tokenized) = &params.pre_tokenized {
         // Use pre-tokenized content if available
         if debug_mode {
-            println!("DEBUG: Using pre-tokenized content for ranking");
+            eprintln!("DEBUG: Using pre-tokenized content for ranking");
         }
         compute_tf_df_from_tokenized(pre_tokenized, &query_token_map)
     } else {
         // Fallback to tokenizing the documents
         if debug_mode {
-            println!("DEBUG: Tokenizing documents for ranking");
+            eprintln!("DEBUG: Tokenizing documents for ranking");
         }
         // Tokenize documents on the fly
         let tokenized_docs: Vec<Vec<String>> =
@@ -349,7 +349,7 @@ pub fn rank_documents(params: &RankingParams) -> Vec<(usize, f64)> {
         precompute_idfs(&query_terms, &tf_df_result.document_frequencies, n_docs);
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Precomputed IDF values for {} unique query terms",
             precomputed_idfs.len()
         );
@@ -364,7 +364,7 @@ pub fn rank_documents(params: &RankingParams) -> Vec<(usize, f64)> {
     let b = 0.5; // EXPERIMENT: Moderately reduced from 0.75 for balanced length normalization
 
     if debug_mode {
-        println!("DEBUG: Starting parallel document scoring for {n_docs} documents");
+        eprintln!("DEBUG: Starting parallel document scoring for {n_docs} documents");
     }
 
     // 5) Compute BM25 bool logic score for each doc in parallel
@@ -395,7 +395,7 @@ pub fn rank_documents(params: &RankingParams) -> Vec<(usize, f64)> {
         .collect();
 
     if debug_mode {
-        println!("DEBUG: Parallel document scoring completed");
+        eprintln!("DEBUG: Parallel document scoring completed");
     }
 
     // Filter out documents that didn't match and collect scores
@@ -420,7 +420,7 @@ pub fn rank_documents(params: &RankingParams) -> Vec<(usize, f64)> {
     });
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Sorted {} matching documents by score",
             filtered_docs.len()
         );
@@ -437,7 +437,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     if debug_mode {
-        println!("DEBUG: Using SIMD-optimized ranking");
+        eprintln!("DEBUG: Using SIMD-optimized ranking");
     }
 
     // 1) Parse the user query into an AST (Expr)
@@ -468,7 +468,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
     };
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Generated query token map with {} entries for SIMD processing",
             query_token_map.len()
         );
@@ -477,12 +477,12 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
     // 3) Precompute TF/DF for docs
     let tf_df_result = if let Some(pre_tokenized) = &params.pre_tokenized {
         if debug_mode {
-            println!("DEBUG: Using pre-tokenized content for SIMD ranking");
+            eprintln!("DEBUG: Using pre-tokenized content for SIMD ranking");
         }
         compute_tf_df_from_tokenized(pre_tokenized, &query_token_map)
     } else {
         if debug_mode {
-            println!("DEBUG: Tokenizing documents for SIMD ranking");
+            eprintln!("DEBUG: Tokenizing documents for SIMD ranking");
         }
         let tokenized_docs: Vec<Vec<String>> =
             params.documents.iter().map(|doc| tokenize(doc)).collect();
@@ -497,7 +497,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
         precompute_idfs(&query_terms, &tf_df_result.document_frequencies, n_docs);
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Precomputed IDF values for {} unique query terms for SIMD processing",
             precomputed_idfs.len()
         );
@@ -514,7 +514,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
     );
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Created sparse matrix with {} documents for SIMD operations",
             sparse_matrix.documents.len()
         );
@@ -525,7 +525,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
 
     // 7) Compute BM25 scores using SIMD operations
     if debug_mode {
-        println!("DEBUG: Starting SIMD-accelerated BM25 scoring for {n_docs} documents");
+        eprintln!("DEBUG: Starting SIMD-accelerated BM25 scoring for {n_docs} documents");
     }
 
     let scores = simd_params.score_all_documents();
@@ -565,7 +565,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
         .collect();
 
     if debug_mode {
-        println!("DEBUG: SIMD-filtered boolean query evaluation completed");
+        eprintln!("DEBUG: SIMD-filtered boolean query evaluation completed");
     }
 
     // 9) Sort results by SIMD score in descending order
@@ -578,7 +578,7 @@ pub fn rank_documents_simd(params: &RankingParams) -> Vec<(usize, f64)> {
     );
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: SIMD-optimized ranking completed with {} matching documents",
             filtered_docs.len()
         );
@@ -595,7 +595,7 @@ pub fn rank_documents_simd_simple(params: &RankingParams) -> Vec<(usize, f64)> {
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     if debug_mode {
-        println!("DEBUG: Using simple SIMD-only ranking (no boolean logic)");
+        eprintln!("DEBUG: Using simple SIMD-only ranking (no boolean logic)");
     }
 
     // 1) Simple tokenization of query (treat as individual terms)
@@ -648,7 +648,7 @@ pub fn rank_documents_simd_simple(params: &RankingParams) -> Vec<(usize, f64)> {
     let scores = simd_params.score_all_documents();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Pure SIMD scoring completed for {} documents",
             scores.len()
         );
@@ -676,7 +676,7 @@ pub fn rank_documents_simd_simple(params: &RankingParams) -> Vec<(usize, f64)> {
     );
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Simple SIMD ranking completed with {} matching documents",
             filtered_docs.len()
         );
@@ -696,7 +696,7 @@ pub fn compute_tf_df_from_tokenized(
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     if debug_mode {
-        println!("DEBUG: Starting parallel TF-DF computation from pre-tokenized content for {docs_len} documents", docs_len = tokenized_docs.len());
+        eprintln!("DEBUG: Starting parallel TF-DF computation from pre-tokenized content for {docs_len} documents", docs_len = tokenized_docs.len());
     }
 
     // Process documents in parallel to compute term frequencies and document lengths
@@ -768,7 +768,7 @@ pub fn compute_tf_df_from_tokenized(
         });
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Parallel DF computation completed with {} unique terms",
             document_frequencies.len()
         );
@@ -781,8 +781,8 @@ pub fn compute_tf_df_from_tokenized(
     }
 
     if debug_mode {
-        println!("DEBUG: Parallel TF-DF computation from pre-tokenized content completed");
-        println!("DEBUG: Using u8 indices for term frequencies (optimized storage)");
+        eprintln!("DEBUG: Parallel TF-DF computation from pre-tokenized content completed");
+        eprintln!("DEBUG: Using u8 indices for term frequencies (optimized storage)");
     }
 
     TfDfResult {

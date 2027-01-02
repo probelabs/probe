@@ -4,13 +4,18 @@
 //! and optional line numbers. When a line number is specified, it uses tree-sitter to find
 //! the closest suitable parent node (function, struct, class, etc.) for that line.
 
+pub mod definition;
 mod file_paths;
 mod formatter;
 mod outline_diff_formatter;
 mod processor;
 mod prompts;
+mod ranges;
+pub(crate) use ranges::{can_suggest, suggested_path};
 pub mod symbol_finder;
 pub mod symbols;
+mod target_issues;
+use target_issues::{Issue, Kind};
 
 // Re-export public functions
 #[allow(unused_imports)]
@@ -28,9 +33,9 @@ pub use processor::process_file_for_extraction as process_file_for_extraction_mu
 pub use prompts::PromptTemplate;
 
 use anyhow::{anyhow, Result};
-use probe_code::extract::file_paths::{set_custom_ignores, FilePathInfo};
+use probe_code::extract::file_paths::FilePathInfo;
 use probe_code::models::SearchResult;
-use std::collections::HashSet;
+pub use ranges::{ExtractMode, Policy as ExtractPolicy};
 use std::io::{IsTerminal, Read};
 use std::ops::Deref;
 #[allow(unused_imports)]
@@ -85,10 +90,13 @@ pub fn process_file_for_extraction(
         specific_lines,
         symbols,
     )?;
-    let primary = results
-        .first()
-        .cloned()
-        .ok_or_else(|| anyhow!("No extraction results for {:?}", path))?;
+    let primary = results.first().cloned().ok_or_else(|| {
+        if symbol.is_none() && (start_line.is_some() || specific_lines.is_some()) {
+            anyhow!("Cannot extract lines from an empty file: {path:?}")
+        } else {
+            anyhow!("No extraction results for {:?}", path)
+        }
+    })?;
     Ok(ExtractionResultCompat {
         primary,
         all: results,
@@ -132,12 +140,92 @@ pub struct ExtractOptions {
 
 /// Handle the extract command
 pub fn handle_extract(options: ExtractOptions) -> Result<()> {
+    handle_extract_with_ranges(options, false)
+}
+
+/// Use explicit file:start-end coordinates for a targeted follow-up.
+/// Keep the existing AST expansion for regular extracts and library callers.
+pub fn handle_extract_with_ranges(options: ExtractOptions, exact_lines: bool) -> Result<()> {
+    handle_extract_with_mode(
+        options,
+        if exact_lines {
+            ExtractMode::Exact
+        } else {
+            ExtractMode::Syntax
+        },
+    )
+}
+
+pub fn handle_extract_with_mode(options: ExtractOptions, mode: ExtractMode) -> Result<()> {
+    handle_extract_with_budget(options, mode, ExtractPolicy::Strict, None)
+}
+
+/// Only explicit bounded reads can opt in to reporting missing files alongside results.
+pub fn handle_bounded_extract_skipping_missing(options: ExtractOptions) -> Result<()> {
+    handle_extract_with_budget(
+        options,
+        ExtractMode::Bounded,
+        ExtractPolicy::SkipMissing,
+        None,
+    )
+}
+
+/// Return valid bounded ranges and report recoverable per-target omissions.
+pub fn handle_bounded_extract_keep_going(options: ExtractOptions) -> Result<()> {
+    handle_extract_with_budget(
+        options,
+        ExtractMode::Bounded,
+        ExtractPolicy::KeepGoing,
+        None,
+    )
+}
+
+/// Check the final batch against an optional source-token budget before any
+/// output. Preserve the public ExtractOptions struct and unlimited entry points.
+pub fn handle_extract_with_budget(
+    mut options: ExtractOptions,
+    mode: ExtractMode,
+    policy: ExtractPolicy,
+    max_tokens: Option<std::num::NonZeroUsize>,
+) -> Result<()> {
     use arboard::Clipboard;
     use colored::*;
 
-    // Print version at the start for text-based formats
-    if options.format != "json" && options.format != "xml" {
-        println!("Probe version: {}", crate::version::get_version());
+    anyhow::ensure!(
+        mode == ExtractMode::Bounded || policy == ExtractPolicy::Strict,
+        "Only bounded reads may skip targets"
+    );
+    // These modes can include extra source from outside the selected blocks.
+    anyhow::ensure!(
+        max_tokens.is_none() || !options.lsp,
+        "extract --max-tokens cannot include LSP references. Remove --lsp and set PROBE_ENABLE_LSP=0 if enabled by configuration."
+    );
+    anyhow::ensure!(
+        max_tokens.is_none() || (!options.keep_input && options.format != "outline-diff"),
+        "extract --max-tokens cannot include --keep-input or outline-diff. Use ordinary source output without these options."
+    );
+    let limit = max_tokens.filter(|_| !options.dry_run);
+    if options.format == "outline-xml" {
+        options.format = "xml".into();
+    }
+
+    // A failed literal batch should leave stdout empty.
+    let show_version = options.format != "json" && options.format != "xml";
+    // Delay even the human-readable header until we know the entire batch fits.
+    let start = || {
+        if show_version && mode == ExtractMode::Syntax {
+            println!("Probe version: {}", crate::version::get_version());
+            if options.from_clipboard {
+                println!("{}", "Reading from clipboard...".bold().blue());
+            } else if let Some(path) = &options.input_file {
+                println!("{}", format!("Reading from file: {path}...").bold().blue());
+            } else if options.files.is_empty() && !std::io::stdin().is_terminal() {
+                println!("{}", "Reading from stdin...".bold().blue());
+            }
+        }
+    };
+    if limit.is_none() {
+        start();
     }
 
     // Check if debug mode is enabled
@@ -179,19 +267,45 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
         );
     }
 
-    // Set custom ignore patterns
-    set_custom_ignores(&options.custom_ignores);
+    let _ignores = file_paths::IgnoreScope::enter(&options.custom_ignores, options.no_gitignore);
 
     let mut file_paths: Vec<FilePathInfo> = Vec::new();
 
     // Store the original input if the keep_input flag is set
     let mut original_input: Option<String> = None;
 
+    // Explicit ranges must not pass through the free-text/glob parser,
+    // syntax expansion or nested-block deduplication. Validate the entire
+    // batch before writing anything and retain the caller's target order.
+    if mode != ExtractMode::Syntax {
+        let batch = ranges::read(&options, mode, policy)?;
+        if let Some(limit) = limit {
+            formatter::check_source_budget(&batch.results, limit)?;
+        }
+        // Agents need the omission receipt at the very start, before any source.
+        if show_version && (policy != ranges::Policy::KeepGoing || batch.issues.is_empty()) {
+            println!("Probe version: {}", crate::version::get_version());
+        }
+        let input = options.keep_input.then(|| options.files.join(" "));
+        let prompt = options
+            .prompt
+            .as_ref()
+            .map(|p| p.get_content())
+            .transpose()?;
+        return finish(
+            &options,
+            batch.results,
+            Vec::new(),
+            input,
+            prompt,
+            &batch.eof,
+            &batch.issues,
+            debug_mode,
+        );
+    }
+
     if options.from_clipboard {
         // Read from clipboard
-        if options.format != "json" && options.format != "xml" {
-            println!("{}", "Reading from clipboard...".bold().blue());
-        }
         let mut clipboard = Clipboard::new()?;
         let buffer = clipboard.get_text()?;
 
@@ -223,7 +337,7 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
             }
 
             // Store the diff buffer for outline-diff format (needs raw diff text)
-            if options.format == "outline-diff" && original_input.is_none() {
+            if !options.dry_run && options.format == "outline-diff" && original_input.is_none() {
                 original_input = Some(buffer.clone());
             }
 
@@ -258,15 +372,6 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
         }
     } else if let Some(input_file_path) = &options.input_file {
         // Read from input file
-        if options.format != "json" && options.format != "xml" {
-            println!(
-                "{}",
-                format!("Reading from file: {input_file_path}...")
-                    .bold()
-                    .blue()
-            );
-        }
-
         // Check if the file exists
         let input_path = std::path::Path::new(input_file_path);
         if !input_path.exists() {
@@ -307,7 +412,7 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
             }
 
             // Store the diff buffer for outline-diff format (needs raw diff text)
-            if options.format == "outline-diff" && original_input.is_none() {
+            if !options.dry_run && options.format == "outline-diff" && original_input.is_none() {
                 original_input = Some(buffer.clone());
             }
 
@@ -351,9 +456,6 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
 
         if is_stdin_available {
             // Read from stdin
-            if options.format != "json" && options.format != "xml" {
-                println!("{}", "Reading from stdin...".bold().blue());
-            }
             let mut buffer = String::new();
             std::io::stdin().read_to_string(&mut buffer)?;
 
@@ -385,7 +487,8 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
                 }
 
                 // Store the diff buffer for outline-diff format (needs raw diff text)
-                if options.format == "outline-diff" && original_input.is_none() {
+                if !options.dry_run && options.format == "outline-diff" && original_input.is_none()
+                {
                     original_input = Some(buffer.clone());
                 }
 
@@ -477,54 +580,25 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
         }
     }
 
-    // Only print file information for non-JSON/XML formats
-    if options.format != "json" && options.format != "xml" {
-        println!("{text}", text = "Files to extract:".bold().green());
-
-        for (path, start_line, end_line, symbol, lines) in &file_paths {
-            if let (Some(start), Some(end)) = (start_line, end_line) {
-                println!(
-                    "  {path} (lines {start}-{end})",
-                    path = path.display(),
-                    start = start,
-                    end = end
-                );
-            } else if let Some(line_num) = start_line {
-                println!(
-                    "  {path} (line {line_num})",
-                    path = path.display(),
-                    line_num = line_num
-                );
-            } else if let Some(sym) = symbol {
-                println!("  {path} (symbol: {sym})", path = path.display());
-            } else if let Some(lines_set) = lines {
-                println!(
-                    "  {path} (specific lines: {count} lines)",
-                    path = path.display(),
-                    count = lines_set.len()
-                );
-            } else {
-                println!("  {path}", path = path.display());
-            }
-        }
-
-        if options.context_lines > 0 {
-            println!(
-                "Context lines: {context_lines}",
-                context_lines = options.context_lines
-            );
-        }
-
-        if options.dry_run {
-            println!(
-                "{text}",
-                text = "Dry run (file names and lines only)".yellow()
-            );
-        }
-
-        println!("Format: {format}", format = options.format);
-        println!();
-    }
+    // Pasted locations and explicit syntax targets bypass directory walking.
+    // Check the same paths and ignore rules as a literal read before showing
+    // file names or starting worker threads. Reuse checks for repeated spans.
+    let mut included = std::collections::HashMap::new();
+    let mut rules = ranges::RuleCache::for_batch(file_paths.len());
+    file_paths.retain(|(path, ..)| {
+        *included.entry(path.clone()).or_insert_with(|| {
+            // Keep missing targets on the existing I/O error path.
+            !path.exists()
+                || ranges::checked_path_in_batch(
+                    path,
+                    options.allow_tests,
+                    options.no_gitignore,
+                    &options.custom_ignores,
+                    &mut rules,
+                )
+                .is_ok()
+        })
+    });
 
     // Process prompt template and instructions if provided
     let system_prompt = if let Some(prompt_template) = &options.prompt {
@@ -534,7 +608,7 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
         match prompt_template.get_content() {
             Ok(content) => {
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "[DEBUG] Loaded prompt template content ({} bytes)",
                         content.len()
                     );
@@ -556,269 +630,279 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
         None
     };
 
-    // Process files in parallel using Rayon
+    // Rayon collects an indexed iterator in request order, regardless of which
+    // file finishes first. A single selector can return several definitions.
     use rayon::prelude::*;
-    use std::sync::{Arc, Mutex};
+    let verify_lines = std::env::var("PROBE_EXTRACT_VERIFY_LINES").as_deref() == Ok("1");
+    let (batches, partial): (Vec<_>, Vec<_>) = file_paths
+        .par_iter()
+        .map(|(path, start, end, symbol, specific_lines)| {
+            let mut fragment = Vec::new();
+            let result = processor::process_with_boundaries(
+                path,
+                *start,
+                *end,
+                symbol.as_deref(),
+                options.allow_tests,
+                options.context_lines,
+                specific_lines.as_ref(),
+                false,
+                verify_lines.then_some(&mut fragment),
+            );
+            (result, fragment)
+        })
+        .unzip();
 
-    // Create thread-safe containers for results and errors
-    let results_mutex = Arc::new(Mutex::new(Vec::<SearchResult>::new()));
-    let errors_mutex = Arc::new(Mutex::new(Vec::<String>::new()));
+    let require_start = std::env::var("PROBE_EXTRACT_REQUIRE_START").as_deref() == Ok("1");
+    let statuses: Vec<_> = file_paths
+        .iter()
+        .zip(&batches)
+        .map(|(target, batch)| match batch {
+            Ok(family) => target_issues::classify(target, family, require_start),
+            Err(_) => Some(Kind::ReadError),
+        })
+        .collect();
+    let print_targets = || {
+        if !show_version {
+            return;
+        }
+        println!("{text}", text = "Files to extract:".bold().green());
 
-    // Create a struct to hold all parameters for parallel processing
-    struct FileProcessingParams {
-        path: std::path::PathBuf,
-        start_line: Option<usize>,
-        end_line: Option<usize>,
-        symbol: Option<String>,
-        specific_lines: Option<HashSet<usize>>,
-        allow_tests: bool,
-        context_lines: usize,
-        debug_mode: bool,
-        format: String,
+        for (((path, start_line, end_line, symbol, lines), status), fragment) in
+            file_paths.iter().zip(&statuses).zip(&partial)
+        {
+            if let (Some(start), Some(end)) = (start_line, end_line) {
+                print!(
+                    "  {path} (lines {start}-{end})",
+                    path = path.display(),
+                    start = start,
+                    end = end
+                );
+            } else if let Some(line_num) = start_line {
+                print!(
+                    "  {path} (line {line_num})",
+                    path = path.display(),
+                    line_num = line_num
+                );
+            } else if let Some(sym) = symbol {
+                print!("  {path} (symbol: {sym})", path = path.display());
+            } else if let Some(lines_set) = lines {
+                print!(
+                    "  {path} (specific lines: {count} lines)",
+                    path = path.display(),
+                    count = lines_set.len()
+                );
+            } else {
+                print!("  {path}", path = path.display());
+            }
+            if let Some(kind) = status {
+                print!(" [{}]", kind.message());
+            }
+            if !fragment.is_empty() {
+                let lines = fragment
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                print!(" [Partial source lines {lines}. Read full lines for line edits.]");
+            }
+            println!();
+        }
 
-        #[allow(dead_code)]
-        original_input: Option<String>,
-        #[allow(dead_code)]
-        system_prompt: Option<String>,
-        #[allow(dead_code)]
-        user_instructions: Option<String>,
+        if options.context_lines > 0 {
+            println!(
+                "Context lines: {context_lines}",
+                context_lines = options.context_lines
+            );
+        }
+
+        if options.dry_run {
+            println!(
+                "{text}",
+                text = "Dry run (locations and matching symbols)".yellow()
+            );
+        }
+
+        println!("Format: {format}", format = options.format);
+        println!();
+    };
+    if limit.is_none() {
+        print_targets();
     }
 
-    // Collect all file parameters
-    let file_params: Vec<FileProcessingParams> = file_paths
-        .into_iter()
-        .map(
-            |(path, start_line, end_line, symbol, specific_lines)| FileProcessingParams {
-                path,
-                start_line,
-                end_line,
-                symbol,
-                specific_lines,
-                allow_tests: options.allow_tests,
-                context_lines: options.context_lines,
-                debug_mode,
-                format: options.format.clone(),
-                original_input: original_input.clone(),
-                system_prompt: system_prompt.clone(),
-                user_instructions: options.instructions.clone(),
-            },
-        )
-        .collect();
-
-    // Process files in parallel
-    file_params.par_iter().for_each(|params| {
-        if params.debug_mode {
-            eprintln!("\n[DEBUG] Processing file: {:?}", params.path);
-            eprintln!("[DEBUG] Start line: {:?}", params.start_line);
-            eprintln!("[DEBUG] End line: {:?}", params.end_line);
-            eprintln!("[DEBUG] Symbol: {:?}", params.symbol);
-            eprintln!(
-                "[DEBUG] Specific lines: {:?}",
-                params.specific_lines.as_ref().map(|l| l.len())
-            );
-
-            // Check if file exists
-            if params.path.exists() {
-                eprintln!("[DEBUG] File exists: Yes");
-
-                // Get file extension and language
-                if let Some(ext) = params.path.extension().and_then(|e| e.to_str()) {
-                    let language = formatter::get_language_from_extension(ext);
-                    eprintln!("[DEBUG] File extension: {ext}");
-                    eprintln!(
-                        "[DEBUG] Detected language: {}",
-                        if language.is_empty() {
-                            "unknown"
-                        } else {
-                            language
-                        }
-                    );
-                } else {
-                    eprintln!("[DEBUG] File has no extension");
-                }
-            } else {
-                eprintln!("[DEBUG] File exists: No");
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+    let mut issues = Vec::new();
+    let mut requests = Vec::new();
+    for (id, ((target, batch), status)) in file_paths
+        .iter()
+        .zip(batches)
+        .zip(statuses.iter().copied())
+        .enumerate()
+    {
+        let path = &target.0;
+        if let Some(kind) = status {
+            issues.push(Issue::new(target, kind));
+            if kind == Kind::OutsideFile {
+                continue;
             }
         }
-
-        // The allow_tests check is now handled in the file path extraction functions
-        // We only need to check if this is a test file for debugging purposes
-        if params.debug_mode && crate::language::is_test_file(&params.path) && !params.allow_tests {
-            eprintln!("[DEBUG] Test file detected: {:?}", params.path);
-        }
-
-        match processor::process_file_for_extraction(
-            &params.path,
-            params.start_line,
-            params.end_line,
-            params.symbol.as_deref(),
-            params.allow_tests,
-            params.context_lines,
-            params.specific_lines.as_ref(),
-            false, // symbols functionality removed
-        ) {
-            Ok(result_vec) => {
-                if params.debug_mode {
-                    eprintln!(
-                        "[DEBUG] Successfully extracted {} result(s) from {:?}",
-                        result_vec.len(),
-                        params.path
-                    );
-                    for result in &result_vec {
+        match batch {
+            Ok(mut family) => {
+                family.sort_by_key(|result| result.lines);
+                if debug_mode {
+                    eprintln!("[DEBUG] Extracted {} result(s) from {path:?}", family.len());
+                    for result in &family {
                         eprintln!("[DEBUG] Extracted lines: {:?}", result.lines);
                         eprintln!("[DEBUG] Node type: {}", result.node_type);
                         eprintln!("[DEBUG] Code length: {} bytes", result.code.len());
-                        eprintln!(
-                            "[DEBUG] Estimated tokens: {}",
-                            crate::search::search_tokens::count_tokens(&result.code)
-                        );
+                        if limit.is_none() && !options.dry_run {
+                            eprintln!(
+                                "[DEBUG] Estimated tokens: {}",
+                                formatter::extraction_tokens(std::slice::from_ref(result), false).0
+                            );
+                        }
                     }
                 }
-
-                // Thread-safe addition to results
-                let mut results = results_mutex.lock().unwrap();
-                results.extend(result_vec);
+                requests.resize(results.len() + family.len(), id);
+                results.extend(family);
             }
             Err(e) => {
-                let error_msg = format!(
-                    "Error processing file {path:?}: {e}",
-                    path = params.path,
-                    e = e
-                );
-                if params.debug_mode {
-                    eprintln!("[DEBUG] Error: {error_msg}");
-                }
-                // Only print error messages for non-JSON/XML formats
-                if params.format != "json" && params.format != "xml" {
-                    eprintln!("{}", error_msg.red());
-                }
-                // Thread-safe addition to errors
-                let mut errors = errors_mutex.lock().unwrap();
-                errors.push(error_msg);
-            }
-        }
-    });
-    // Move results and errors from the mutex containers
-    let mut results = Arc::try_unwrap(results_mutex)
-        .expect("Failed to unwrap results mutex")
-        .into_inner()
-        .expect("Failed to get inner results");
-
-    let errors = Arc::try_unwrap(errors_mutex)
-        .expect("Failed to unwrap errors mutex")
-        .into_inner()
-        .expect("Failed to get inner errors");
-
-    // Deduplicate results based on file path and line range
-    if debug_mode {
-        eprintln!(
-            "[DEBUG] Before deduplication: {len} results",
-            len = results.len()
-        );
-    }
-
-    // First, sort results by file path and then by line range size (largest first)
-    // This ensures that parent blocks (like classes) are processed before nested blocks (like methods)
-    results.sort_by(|a, b| {
-        let a_file = &a.file;
-        let b_file = &b.file;
-
-        // First compare by file path
-        if a_file != b_file {
-            return a_file.cmp(b_file);
-        }
-
-        // Then compare by range size (largest first)
-        let a_range_size = a.lines.1 - a.lines.0;
-        let b_range_size = b.lines.1 - b.lines.0;
-        b_range_size.cmp(&a_range_size)
-    });
-
-    if debug_mode {
-        eprintln!("[DEBUG] Sorted results by file path and range size");
-        for (i, result) in results.iter().enumerate() {
-            eprintln!(
-                "[DEBUG] Result {}: {} (lines {}-{}, size: {})",
-                i,
-                result.file,
-                result.lines.0,
-                result.lines.1,
-                result.lines.1 - result.lines.0
-            );
-        }
-    }
-
-    // Now deduplicate, keeping track of which results to retain
-    let mut to_retain = vec![true; results.len()];
-
-    // Use a HashSet to track exact duplicates
-    let mut seen_exact = HashSet::new();
-
-    for i in 0..results.len() {
-        if !to_retain[i] {
-            continue; // Skip already marked for removal
-        }
-
-        let result_i = &results[i];
-        let file_i = &result_i.file;
-        let start_i = result_i.lines.0;
-        let end_i = result_i.lines.1;
-
-        // Check for exact duplicates first
-        let key = format!("{file_i}:{start_i}:{end_i}");
-        if !seen_exact.insert(key) {
-            to_retain[i] = false;
-            if debug_mode {
-                eprintln!("[DEBUG] Removing exact duplicate: {file_i} (lines {start_i}-{end_i})");
-            }
-            continue;
-        }
-
-        // Then check for nested duplicates
-        for j in i + 1..results.len() {
-            if !to_retain[j] {
-                continue; // Skip already marked for removal
-            }
-
-            let result_j = &results[j];
-            let file_j = &result_j.file;
-            let start_j = result_j.lines.0;
-            let end_j = result_j.lines.1;
-
-            // Only compare results from the same file
-            if file_i != file_j {
-                continue;
-            }
-
-            // Check if result_j is contained within result_i
-            if start_j >= start_i && end_j <= end_i {
-                to_retain[j] = false;
+                let message = format!("Error processing file {path:?}: {e}");
                 if debug_mode {
-                    eprintln!("[DEBUG] Removing nested duplicate: {file_j} (lines {start_j}-{end_j}) contained within (lines {start_i}-{end_i})");
+                    eprintln!("[DEBUG] Error: {message}");
                 }
+                if options.format != "json" && options.format != "xml" {
+                    eprintln!("{}", message.red());
+                }
+                errors.push(message);
             }
         }
     }
 
-    // Apply the retention filter
-    let original_len = results.len();
-    let mut new_results = Vec::with_capacity(original_len);
+    if debug_mode {
+        eprintln!("[DEBUG] Before deduplication: {} results", results.len());
+    }
+    retain_outermost(&mut results, &requests, &file_paths);
+    if let Some(limit) = limit {
+        formatter::check_source_budget(&results, limit)?;
+        start();
+        print_targets();
+    }
+    if debug_mode {
+        eprintln!("[DEBUG] After deduplication: {} results", results.len());
+    }
 
-    for i in 0..original_len {
-        if to_retain[i] {
-            new_results.push(results[i].clone());
+    finish(
+        &options,
+        results,
+        errors,
+        original_input,
+        system_prompt,
+        &[],
+        &issues,
+        debug_mode,
+    )
+}
+
+/// Symbol nodes may cover only part of their first and last lines. Without
+/// byte offsets, only strictly interior lines are guaranteed to be covered.
+/// Line-based reads, on the other hand, contain both boundary rows in full.
+fn retain_outermost(results: &mut Vec<SearchResult>, requests: &[usize], targets: &[FilePathInfo]) {
+    if results.len() < 2 {
+        return;
+    }
+    // Visit enclosing spans first, preserving request order within a span.
+    let mut order: Vec<_> = (0..results.len()).collect();
+    order.sort_by_key(|&i| {
+        let r = &results[i];
+        (&r.file, r.lines.0, std::cmp::Reverse(r.lines.1))
+    });
+    let mut keep = vec![false; results.len()];
+    let mut equivalent = Vec::new();
+    for file in order.chunk_by(|&i, &j| results[i].file == results[j].file) {
+        let mut whole_end = None;
+        let mut furthest: Option<&SearchResult> = None;
+        for start in file.chunk_by(|&i, &j| results[i].lines.0 == results[j].lines.0) {
+            let earlier = furthest;
+            for span in start.chunk_by(|&i, &j| results[i].lines.1 == results[j].lines.1) {
+                let end = results[span[0]].lines.1;
+                if whole_end.is_some_and(|last| end <= last)
+                    || earlier.is_some_and(|outer| end < outer.lines.1)
+                {
+                    continue;
+                }
+                if furthest.is_none_or(|outer| end > outer.lines.1) {
+                    furthest = Some(&results[span[0]]);
+                }
+                // Read-only AST matches have no editable signature, but may
+                // still cover only part of a line shared with another target.
+                if let Some(&whole) = span.iter().find(|&&i| {
+                    targets[requests[i]].3.is_none()
+                        || matches!(results[i].node_type.as_str(), "text_search" | "file")
+                }) {
+                    whole_end = Some(end);
+                    // Keep the literal indentation and the qualified selector if
+                    // both targets refer to the same declaration. Never label a
+                    // line containing several declarations as one of them.
+                    let symbol = span.iter().copied().find(|&i| {
+                        results[i].symbol_signature.is_some()
+                            && results[i]
+                                .code
+                                .trim()
+                                .lines()
+                                .eq(results[whole].code.trim().lines())
+                    });
+                    if let Some(i) = symbol {
+                        equivalent.push((whole, i));
+                        keep[whole.min(i)] = true;
+                    } else {
+                        keep[whole] = true;
+                    }
+                } else {
+                    // A class and its last method can end together. Only elide
+                    // the method when its source really is the enclosing tail.
+                    let mut seen = std::collections::HashMap::new();
+                    for &i in span {
+                        let r = &results[i];
+                        let tail = earlier.is_some_and(|outer| {
+                            end == outer.lines.1 && outer.code.ends_with(r.code.as_str())
+                        });
+                        // Siblings and overloads can share every line coordinate.
+                        // Preserve identical declarations in one selector's
+                        // result, but suppress repeated requests for them.
+                        keep[i] = !tail
+                            && (span.len() == 1
+                                || *seen
+                                    .entry((&r.symbol_signature, &r.code))
+                                    .or_insert(requests[i])
+                                    == requests[i]);
+                    }
+                }
+            }
         }
     }
-
-    results = new_results;
-
-    if debug_mode {
-        eprintln!(
-            "[DEBUG] After deduplication: {len} results",
-            len = results.len()
-        );
+    for (whole, symbol) in equivalent {
+        results[whole].symbol_signature = results[symbol].symbol_signature.take();
+        results.swap(whole, whole.min(symbol));
     }
+    let mut keep = keep.into_iter();
+    results.retain(|_| keep.next().unwrap());
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    options: &ExtractOptions,
+    mut results: Vec<SearchResult>,
+    errors: Vec<String>,
+    original_input: Option<String>,
+    system_prompt: Option<String>,
+    eof: &[bool],
+    issues: &[Issue],
+    debug_mode: bool,
+) -> Result<()> {
+    use arboard::Clipboard;
+    use colored::*;
     // Optionally enrich extracted results with LSP data (call hierarchy, references, etc.).
     // This is best-effort; extraction output remains available even if LSP enrichment fails.
     if options.lsp && !results.is_empty() {
@@ -873,25 +957,17 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
         };
 
         // Format the results
-        let result = if options.dry_run {
-            formatter::format_extraction_dry_run(
-                &results,
-                &options.format,
-                original_input.as_deref(),
-                system_prompt.as_deref(),
-                options.instructions.as_deref(),
-                false, // symbols functionality removed
-            )
-        } else {
-            formatter::format_extraction_results(
-                &results,
-                &options.format,
-                original_input.as_deref(),
-                system_prompt.as_deref(),
-                options.instructions.as_deref(),
-                false, // symbols functionality removed
-            )
-        };
+        let result = formatter::format_extraction_internal(
+            &results,
+            &options.format,
+            original_input.as_deref(),
+            system_prompt.as_deref(),
+            options.instructions.as_deref(),
+            options.dry_run,
+            false,
+            eof,
+            issues,
+        );
 
         // Restore color settings if they were changed
         if options.to_clipboard && colors_enabled {
@@ -900,34 +976,36 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
 
         result
     };
-    match res {
-        Ok(formatted_output) => {
-            if options.to_clipboard {
-                // Write to clipboard
-                let mut clipboard = Clipboard::new()?;
-                clipboard.set_text(&formatted_output)?;
-                println!("{}", "Results copied to clipboard.".green().bold());
+    let mut formatted_output = res?;
+    if options.lsp
+        && matches!(
+            options.format.as_str(),
+            "terminal" | "plain" | "color" | "markdown"
+        )
+    {
+        let missing = results.iter().filter(|r| r.lsp_info.is_none()).count();
+        if missing > 0 {
+            formatted_output.push_str(&format!(
+                "LSP data unavailable for {missing} of {} results. Callers and references remain unknown for those results.\n",
+                results.len()
+            ));
+        }
+    }
+    if options.to_clipboard {
+        // Write to clipboard
+        let mut clipboard = Clipboard::new()?;
+        clipboard.set_text(&formatted_output)?;
+        println!("{}", "Results copied to clipboard.".green().bold());
 
-                if debug_mode {
-                    println!(
-                        "[DEBUG] Wrote {} bytes to clipboard",
-                        formatted_output.len()
-                    );
-                }
-            } else {
-                // Print to stdout
-                println!("{formatted_output}");
-            }
+        if debug_mode {
+            eprintln!(
+                "[DEBUG] Wrote {} bytes to clipboard",
+                formatted_output.len()
+            );
         }
-        Err(e) => {
-            // Only print error messages for non-JSON/XML formats
-            if options.format != "json" && options.format != "xml" {
-                eprintln!("{}", format!("Error formatting results: {e}").red());
-            }
-            if debug_mode {
-                eprintln!("[DEBUG] Error formatting results: {e}");
-            }
-        }
+    } else {
+        // Print to stdout
+        println!("{formatted_output}");
     }
 
     // Print summary of errors if any (only for non-JSON/XML formats)
@@ -946,4 +1024,53 @@ pub fn handle_extract(options: ExtractOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_siblings_share_a_line_without_hiding_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, source, line) in [
+            ("values.go", "package p\nconst ( A = 1; B = 2; )\n", 2),
+            ("values.rs", "const A: u8 = 1; const B: u8 = 2;\n", 1),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, source).unwrap();
+            let targets = [
+                (path.clone(), None, None, Some("A".to_owned()), None),
+                (path.clone(), None, None, Some("B".to_owned()), None),
+                (path, Some(line), Some(line), None, None),
+            ];
+            let mut results = Vec::new();
+            for (file, start, end, name, _) in &targets {
+                let mut batch = process_file_for_extraction_multi(
+                    file,
+                    *start,
+                    *end,
+                    name.as_deref(),
+                    false,
+                    0,
+                    None,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(batch.len(), 1);
+                results.append(&mut batch);
+            }
+            let whole = results.pop().unwrap();
+            assert!(results.iter().all(|r| r.symbol_signature.is_none()));
+            retain_outermost(&mut results, &[0, 1], &targets);
+            assert_eq!(results.len(), 2, "{file}");
+            assert!(results[0].code.contains("A") && results[1].code.contains("B"));
+            results.push(whole);
+            retain_outermost(&mut results, &[0, 1, 2], &targets);
+            assert_eq!(results.len(), 1);
+            assert!(results[0]
+                .code
+                .contains(source.lines().nth(line - 1).unwrap()));
+        }
+    }
 }

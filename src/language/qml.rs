@@ -96,7 +96,7 @@ impl LanguageImpl for QmlLanguage {
                 let name = type_name.utf8_text(source).unwrap_or("");
                 if name == "TestCase" || name.ends_with("TestCase") {
                     if debug_mode {
-                        println!("DEBUG: Test node detected (QML): TestCase object '{name}'");
+                        eprintln!("DEBUG: Test node detected (QML): TestCase object '{name}'");
                     }
                     return true;
                 }
@@ -109,7 +109,7 @@ impl LanguageImpl for QmlLanguage {
                 let name = name_node.utf8_text(source).unwrap_or("");
                 if name.starts_with("test_") || name.contains("Test") {
                     if debug_mode {
-                        println!("DEBUG: Test node detected (QML): test function '{name}'");
+                        eprintln!("DEBUG: Test node detected (QML): test function '{name}'");
                     }
                     return true;
                 }
@@ -365,9 +365,7 @@ ApplicationWindow {
         // delegate: Item { ... } parses as ui_binding with an object value
         let mut bindings = Vec::new();
         get_all_nodes_of_kind(root, "ui_binding", &mut bindings);
-        assert!(bindings
-            .iter()
-            .any(|b| lang.is_acceptable_parent(b)));
+        assert!(bindings.iter().any(|b| lang.is_acceptable_parent(b)));
 
         // Non-acceptable: plain identifiers/expressions
         if let Some(ident) = get_first_node_of_kind(root, "identifier") {
@@ -387,7 +385,10 @@ ApplicationWindow {
             sig.contains("ApplicationWindow"),
             "signature should contain type name: {sig}"
         );
-        assert!(sig.contains("id: root"), "signature should contain id: {sig}");
+        assert!(
+            sig.contains("id: root"),
+            "signature should contain id: {sig}"
+        );
     }
 
     #[test]
@@ -528,7 +529,9 @@ ApplicationWindow {
         assert!(binding.is_some());
         let binding = binding.unwrap();
         assert!(lang.is_acceptable_parent(&binding));
-        let sig = lang.get_symbol_signature(&binding, source.as_bytes()).unwrap();
+        let sig = lang
+            .get_symbol_signature(&binding, source.as_bytes())
+            .unwrap();
         assert_eq!(sig, "NumberAnimation on x { ... }");
     }
 

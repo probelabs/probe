@@ -1,3 +1,6 @@
+mod p50k;
+pub(super) mod packed;
+
 use dashmap::DashMap;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -371,18 +374,12 @@ pub fn count_tokens(text: &str) -> usize {
     // multiple times across different operations (limiting, output formatting, etc.)
     if text.len() >= 100 {
         let block_cache = get_block_token_cache();
-        return block_cache.get_or_compute_block_tokens(text, |content| {
-            let tokenizer = get_tokenizer();
-            tokenizer.encode_with_special_tokens(content).len()
-        });
+        return block_cache.get_or_compute_block_tokens(text, p50k::count);
     }
 
     // Fall back to content-level caching for smaller content
     let cache = get_token_cache();
-    cache.get_or_compute(text, |content| {
-        let tokenizer = get_tokenizer();
-        tokenizer.encode_with_special_tokens(content).len()
-    })
+    cache.get_or_compute(text, p50k::count)
 }
 
 /// Enhanced function specifically for counting tokens in code blocks with block-level pre-tokenization caching
@@ -404,10 +401,7 @@ pub fn count_tokens(text: &str) -> usize {
 /// - Any scenario where code blocks might be tokenized more than once
 pub fn count_block_tokens(block_content: &str) -> usize {
     let block_cache = get_block_token_cache();
-    block_cache.get_or_compute_block_tokens(block_content, |content| {
-        let tokenizer = get_tokenizer();
-        tokenizer.encode_with_special_tokens(content).len()
-    })
+    block_cache.get_or_compute_block_tokens(block_content, p50k::count)
 }
 
 /// BATCH TOKENIZATION WITH CONTENT DEDUPLICATION OPTIMIZATION
@@ -466,16 +460,12 @@ pub fn batch_count_tokens_with_deduplication(content_blocks: &[&str]) -> Vec<usi
     // Process only unique content blocks to minimize expensive tiktoken calls
     let mut unique_token_counts: Vec<usize> = Vec::with_capacity(unique_contents.len());
 
-    // Get tokenizer and block cache references once for efficiency
-    let tokenizer = get_tokenizer();
     let block_cache = get_block_token_cache();
 
     for &unique_content in &unique_contents {
         // Use existing block-level caching for each unique content piece
         // This ensures compatibility with existing cache infrastructure
-        let token_count = block_cache.get_or_compute_block_tokens(unique_content, |content| {
-            tokenizer.encode_with_special_tokens(content).len()
-        });
+        let token_count = block_cache.get_or_compute_block_tokens(unique_content, p50k::count);
         unique_token_counts.push(token_count);
     }
 

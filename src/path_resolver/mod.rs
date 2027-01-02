@@ -81,15 +81,8 @@ pub trait PathResolver {
 pub fn resolve_path(path: &str) -> Result<PathBuf, String> {
     // Check if this is a Windows absolute path (e.g., C:\, D:\, etc.)
     // Windows paths have a drive letter followed by a colon and backslash or forward slash
-    if path.len() >= 3 {
-        let chars: Vec<char> = path.chars().collect();
-        if chars[1] == ':'
-            && chars[0].is_ascii_alphabetic()
-            && (chars[2] == '\\' || chars[2] == '/')
-        {
-            // This is a Windows absolute path, return it as-is
-            return Ok(PathBuf::from(path));
-        }
+    if matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
+        return Ok(PathBuf::from(path));
     }
 
     // Create instances of all resolvers

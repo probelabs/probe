@@ -184,7 +184,12 @@ fn test_json_output_format_basic() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "Probe failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -567,7 +572,12 @@ fn test_json_output_with_special_characters() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "Probe failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -637,7 +647,12 @@ fn test_json_output_with_multiple_terms() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "Probe failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -699,7 +714,12 @@ fn test_json_output_with_no_results() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "Probe failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -763,7 +783,12 @@ fn test_json_output_with_files_only() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "Probe failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);

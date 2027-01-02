@@ -19,7 +19,7 @@ npm install @probelabs/probe
 npm install -g @probelabs/probe
 ```
 
-During installation, the package will automatically download the appropriate probe binary for your platform.
+When npm runs the postinstall script, Probe extracts the matching binary from the release package. Outside CI, Probe can also download it if extraction fails. In CI, postinstall skips downloads. If install scripts are disabled, verify the CLI with `probe --version` before running an offline job.
 
 ## Features
 
@@ -715,6 +715,8 @@ For complete documentation, examples, and troubleshooting, see [docs/CLAUDE_CODE
 
 ## API Reference
 
+The direct SDK functions also accept `search(query, path, options)`, `query(pattern, path, options)` and `extract(files, path, options)`. Omitting the positional path uses the current directory. For relative extract selectors, the second argument plays the same role as `cwd` in the object form. The positional options are `maxResults`, `timeout` and `allowTests` for search, `language` and `maxResults` for query, and `contextLines` and `format` for extract. Other keys are ignored. Use the options object for sessions, token budgets and JSON responses. A JSON request can return text if the binary emits an unparseable response. TypeScript callers should check `typeof response === 'string'` before reading `response.results`.
+
 ### Search
 
 ```javascript
@@ -746,7 +748,7 @@ const results = await search({
 #### Parameters
 
 - `path` (required): Path to search in
-- `query` (required): Search query or queries (string or array of strings)
+- `query` (required): Search query. For compatibility, an array uses only its first string
 - `filesOnly`: Only output file paths
 - `ignore`: Patterns to ignore (array of strings)
 - `excludeFilenames`: Exclude filenames from search
@@ -799,7 +801,15 @@ const results = await query({
   - `forceDownload`: Force download even if binary exists
   - `version`: Specific version to download
 
+Use the options object shown above. Pass a nonempty string for each ignore pattern. The SDK passes arguments directly to the native CLI, preserving spaces and leading dashes. If you override the executable, use the matching native release.
+
+Wildcards are scoped to the query path. Use `src/*.ts` for files directly under `src`, `src/**/*.ts` for nested files too, and a trailing slash for directories only. A leading `./` anchors a wildcard pattern. Repeated leading `./` segments have the same effect. Plain strings without glob syntax still exclude paths by substring.
+
+For an existing path containing a literal `[`, use an explicit relative path such as `./pages/[id].ts`. With no `*` or `?`, the exact file or directory takes precedence over a character class or substring, even for an unmatched opening bracket. A query under `project` with `./project/pages/[id].ts` excludes the nested path if it exists. Otherwise the matcher can consume one prefix naming the query root.
+
 ### Extract
+
+To read a C or C++ definition, use a selector such as `buffer.c#allocate` or `table.cpp#Table::get`. Qualify a method with its enclosing type and namespace to narrow the results. Multiple overloads can still match. Check the returned code before treating a text fallback as a definition. If necessary, use a line selector from search, such as `table.cpp:42`.
 
 ```javascript
 import { extract } from '@probelabs/probe';

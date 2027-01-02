@@ -123,7 +123,7 @@ impl LanguageImpl for MarkdownLanguage {
         );
 
         if debug_mode && acceptable {
-            println!(
+            eprintln!(
                 "DEBUG: Markdown acceptable parent: {} at lines {}-{}",
                 node.kind(),
                 node.start_position().row + 1,
@@ -150,7 +150,7 @@ impl LanguageImpl for MarkdownLanguage {
                     || lower_text.contains("demo");
 
                 if debug_mode && is_test {
-                    println!("DEBUG: Test node detected (Markdown): test-related header");
+                    eprintln!("DEBUG: Test node detected (Markdown): test-related header");
                 }
                 return is_test;
             }
@@ -167,7 +167,7 @@ impl LanguageImpl for MarkdownLanguage {
                     || lower_lang == "pytest";
 
                 if debug_mode && is_test_lang {
-                    println!("DEBUG: Test node detected (Markdown): test-related code block");
+                    eprintln!("DEBUG: Test node detected (Markdown): test-related code block");
                 }
                 return is_test_lang;
             }

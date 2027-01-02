@@ -1,6 +1,28 @@
 use super::language_trait::LanguageImpl;
 use tree_sitter::{Language as TSLanguage, Node};
 
+/// Search and extract must agree on the full C/C++ declarator. The
+/// reference wrapper in an `int& C::get()` has an unnamed inner field.
+pub(crate) fn declarator_name(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut name = node.child_by_field_name("declarator")?;
+    loop {
+        if let Some(inner) = name.child_by_field_name("declarator") {
+            name = inner;
+        } else if name.kind() == "reference_declarator" {
+            let mut cursor = name.walk();
+            let mut children = name
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra());
+            name = children.next()?;
+            if children.next().is_some() {
+                return None;
+            }
+        } else {
+            return Some(name);
+        }
+    }
+}
+
 /// Implementation of LanguageImpl for C++
 pub struct CppLanguage;
 
@@ -50,31 +72,7 @@ impl LanguageImpl for CppLanguage {
     }
 
     fn is_test_node(&self, node: &Node, source: &[u8]) -> bool {
-        let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
-        let node_type = node.kind();
-
-        // C++: Check function_definition nodes with test in the name
-        if node_type == "function_definition" {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "function_declarator" {
-                    let mut subcursor = child.walk();
-                    for subchild in child.children(&mut subcursor) {
-                        if subchild.kind() == "identifier" {
-                            let name = subchild.utf8_text(source).unwrap_or("");
-                            if name.contains("test") || name.contains("Test") {
-                                if debug_mode {
-                                    println!("DEBUG: Test node detected (C++): test function");
-                                }
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        false
+        node.kind() == "function_definition" && super::header_recovery::template_test(*node, source)
     }
 
     fn get_symbol_signature(&self, node: &Node, source: &[u8]) -> Option<String> {

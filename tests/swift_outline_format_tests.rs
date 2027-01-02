@@ -1,9 +1,30 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 mod common;
 use common::TestContext;
+
+fn search_outline(path: &Path, pattern: &str, flags: &[&str]) -> Result<String> {
+    let mut args = vec![
+        "search",
+        pattern,
+        path.to_str().unwrap(),
+        "--format",
+        "outline",
+    ];
+    args.extend_from_slice(flags);
+    let output = TestContext::new().run_probe(&args)?;
+
+    // Only check the outline body. The header echoes the query and even ".swift" contains "if".
+    let (_, body) = output
+        .split_once("---\nFile:")
+        .and_then(|(_, file)| file.split_once('\n'))
+        .with_context(|| format!("Missing file delimiter in outline format - output: {output}"))?;
+    let code = body.split_once("\nFound ").map_or(body, |(code, _)| code);
+    Ok(code.to_owned())
+}
 
 #[test]
 fn test_swift_outline_basic_symbols() -> Result<()> {
@@ -401,17 +422,7 @@ if CommandLine.arguments.contains("--demo") {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "CalculatorProtocol OR BaseCalculator OR AdvancedCalculator OR ScientificCalculator OR testBasicCalculator",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--max-results",
-        "20",
-        "--allow-tests",
-    ])?;
+    let output = search_outline(&test_file, "calculator", &["--allow-tests"])?;
 
     // Verify Swift symbols are extracted
     assert!(
@@ -553,16 +564,7 @@ extension String {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "large", // Search for large functions/classes
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--max-tokens",
-        "800",
-    ])?;
+    let output = search_outline(&test_file, "large", &["--max-tokens", "800"])?;
 
     // Should find the large functions and classes
     assert!(
@@ -603,13 +605,6 @@ extension String {
             output
         );
     }
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
-        output
-    );
 
     Ok(())
 }
@@ -777,16 +772,7 @@ actor ConcurrentProcessor {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "process OR TaskProcessor OR AsyncViewModel",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--max-results",
-        "20",
-    ])?;
+    let output = search_outline(&test_file, "async", &[])?;
 
     // Should highlight Swift keywords in the search results
     // Look for async, await, throws, guard, defer, etc.
@@ -818,13 +804,6 @@ actor ConcurrentProcessor {
     assert!(
         output.contains("async"),
         "Should contain the searched async keyword - output: {}",
-        output
-    );
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
         output
     );
 
@@ -961,14 +940,7 @@ struct ConfigurationManager {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "array", // Search for arrays/collections
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let output = search_outline(&test_file, "array", &[])?;
 
     // Should find the large arrays and dictionaries
     assert!(
@@ -979,7 +951,27 @@ struct ConfigurationManager {
         output
     );
 
-    // Should preserve important keywords even in truncated content
+    // Should have array/dictionary truncation markers
+    let has_truncation = output.contains("...")
+        || output.contains("/* truncated */")
+        || output.contains("// truncated");
+    assert!(
+        has_truncation,
+        "Large arrays/dictionaries should show truncation markers - output: {}",
+        output
+    );
+
+    // Target a dictionary value and verify that its key survives truncation.
+    let dictionary = search_outline(&test_file, "localhost", &[])?;
+    assert!(
+        dictionary.contains("..."),
+        "Untruncated dictionary: {dictionary}"
+    );
+    assert!(
+        dictionary.contains(r#""database_host": "localhost""#),
+        "{dictionary}"
+    );
+
     let important_keywords = [
         "query_timeout",
         "transaction_timeout",
@@ -995,13 +987,6 @@ struct ConfigurationManager {
         !preserved_keywords.is_empty(),
         "Should preserve important keywords in truncated arrays/dicts. Found: {:?} - output: {}",
         preserved_keywords,
-        output
-    );
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
         output
     );
 
@@ -1341,16 +1326,7 @@ struct NetworkManager {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "DataTransformable OR Repository OR BaseDataProcessor OR NetworkManager OR APIResponse",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--max-results",
-        "20",
-    ])?;
+    let output = search_outline(&test_file, "protocol", &[])?;
 
     // Should find Swift-specific constructs
     let swift_constructs = [
@@ -1381,29 +1357,24 @@ struct NetworkManager {
         output
     );
 
+    // The other declarations share a Codable constraint outside the protocol matches.
+    let declarations = search_outline(&test_file, "Codable", &[])?;
     assert!(
-        output.contains("BaseDataProcessor") || output.contains("NetworkDataProcessor"),
+        declarations.contains("BaseDataProcessor") || declarations.contains("NetworkDataProcessor"),
         "Should find class definitions - output: {}",
-        output
+        declarations
     );
 
     assert!(
-        output.contains("UserProfile") || output.contains("NetworkManager"),
+        declarations.contains("UserProfile") || declarations.contains("NetworkManager"),
         "Should find struct definitions - output: {}",
-        output
+        declarations
     );
 
     assert!(
-        output.contains("APIResponse") || output.contains("APIError"),
+        declarations.contains("APIResponse") || declarations.contains("APIError"),
         "Should find enum definitions - output: {}",
-        output
-    );
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
-        output
+        declarations
     );
 
     Ok(())
@@ -1680,52 +1651,50 @@ extension DataValidator {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "guard", // Search for guard statements
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let output = search_outline(&test_file, "guard", &[])?;
 
-    // Should find Swift control flow statements
-    let control_flow_keywords = [
-        "guard", "defer", "if", "while", "for", "switch", "do", "catch", "repeat",
-    ];
-    let found_keywords: Vec<&str> = control_flow_keywords
-        .iter()
-        .filter(|&keyword| output.contains(keyword))
-        .copied()
+    // "Pattern: guard" and the "if" in ".swift" are not source matches.
+    fn source_lines(output: &str) -> impl Iterator<Item = &str> {
+        output.lines().filter_map(|line| {
+            let (number, code) = line.trim_start().split_once(' ')?;
+            number.parse::<usize>().ok()?;
+            Some(code.trim())
+        })
+    }
+
+    let guards: Vec<_> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("guard "))
         .collect();
-
-    assert!(
-        !found_keywords.is_empty(),
-        "Should find Swift control flow keywords. Found: {:?} - output: {}",
-        found_keywords,
-        output
+    assert_eq!(guards.len(), 6);
+    assert_eq!(
+        source_lines(&output)
+            .filter(|line| line.starts_with("guard "))
+            .collect::<Vec<_>>(),
+        guards,
+        "Expected all guard statements in source order: {output}"
     );
 
-    // Should find guard statements specifically
+    // All guards are at function scope. Search inside the nested switch to
+    // check that both enclosing statements accompany a single matching line.
+    let nested = search_outline(&test_file, "2_000_000_000", &["--exact"])?;
+    let mut lines = source_lines(&nested);
+    for expected in [
+        "func validateAndProcessData(",
+        "while retryCount < 3 && !results.isEmpty {",
+        "switch retryCount {",
+        "case 2:",
+        "await Task.sleep(nanoseconds: 2_000_000_000)",
+    ] {
+        assert!(
+            lines.any(|line| line.starts_with(expected)),
+            "Missing or out of order {expected:?} in nested outline: {nested}"
+        );
+    }
     assert!(
-        output.contains("guard"),
-        "Should find guard statements - output: {}",
-        output
-    );
-
-    // Should find nested control structures
-    let nested_patterns = ["nested", "if", "switch", "case", "while"];
-    let found_nested: Vec<&str> = nested_patterns
-        .iter()
-        .filter(|&pattern| output.contains(pattern))
-        .copied()
-        .collect();
-
-    assert!(
-        found_nested.len() >= 2,
-        "Should find nested control flow patterns. Found: {:?} - output: {}",
-        found_nested,
-        output
+        !nested.contains("func complexGuardValidation"),
+        "Unrelated function in nested outline: {nested}"
     );
 
     // Should keep either explicit gaps/closing comments or the complete block.
@@ -1737,13 +1706,6 @@ extension DataValidator {
     assert!(
         has_closing_braces || has_outline_gap || has_complete_control_flow,
         "Large control flow blocks should show outline gaps, closing comments, or complete output - output: {}",
-        output
-    );
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
         output
     );
 
@@ -2067,15 +2029,7 @@ class IntegrationTests: XCTestCase {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "test", // Search for test-related content
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--allow-tests", // Enable test detection
-    ])?;
+    let output = search_outline(&test_file, "test", &["--allow-tests"])?;
 
     // Should find XCTest framework test classes
     assert!(
@@ -2172,13 +2126,6 @@ class IntegrationTests: XCTestCase {
         !found_async.is_empty(),
         "Should find async test patterns. Found: {:?} - output: {}",
         found_async,
-        output
-    );
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
         output
     );
 
@@ -2663,16 +2610,7 @@ struct AsyncDataIterator<T>: AsyncIteratorProtocol, AsyncSequence {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "processData OR AsyncButton OR ViewConfigBuilder OR UserDefaultsBacked OR TaskGroup",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--max-results",
-        "20",
-    ])?;
+    let output = search_outline(&test_file, "async", &[])?;
 
     // Should find modern Swift keywords and features
     let modern_features = [
@@ -2739,10 +2677,11 @@ struct AsyncDataIterator<T>: AsyncIteratorProtocol, AsyncSequence {
     );
 
     // Should find property wrapper usage
+    let wrappers = search_outline(&test_file, r#""wrappedValue""#, &[])?;
     let property_wrapper_patterns = ["@propertyWrapper", "@UserDefaultsBacked", "@Capitalized"];
     let found_property_wrappers: Vec<&str> = property_wrapper_patterns
         .iter()
-        .filter(|&pattern| output.contains(pattern))
+        .filter(|&pattern| wrappers.contains(pattern))
         .copied()
         .collect();
 
@@ -2750,7 +2689,7 @@ struct AsyncDataIterator<T>: AsyncIteratorProtocol, AsyncSequence {
         !found_property_wrappers.is_empty(),
         "Should find property wrapper patterns. Found: {:?} - output: {}",
         found_property_wrappers,
-        output
+        wrappers
     );
 
     // Should find Combine framework usage
@@ -2778,13 +2717,6 @@ struct AsyncDataIterator<T>: AsyncIteratorProtocol, AsyncSequence {
     if !found_result_builders.is_empty() {
         println!("Found result builder patterns: {:?}", found_result_builders);
     }
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
-        output
-    );
 
     Ok(())
 }
@@ -3240,16 +3172,7 @@ actor ProcessingMonitor {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "simpleAdd OR complexDataProcessing OR massiveDataTransformation",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--max-results",
-        "20",
-    ])?;
+    let output = search_outline(&test_file, "func", &[])?;
 
     // Should find both small and large functions
     let small_functions = [
@@ -3325,13 +3248,6 @@ actor ProcessingMonitor {
         !found_complexity.is_empty(),
         "Should detect function complexity indicators. Found: {:?} - output: {}",
         found_complexity,
-        output
-    );
-
-    // Should be in outline format
-    assert!(
-        output.contains("---\nFile:"),
-        "Missing file delimiter in outline format - output: {}",
         output
     );
 

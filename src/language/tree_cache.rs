@@ -7,6 +7,15 @@ use tree_sitter::Tree;
 // PHASE 4 OPTIMIZATION: Use environment variable or CPU count for cache size
 const DEFAULT_CACHE_SIZE: usize = 2000;
 
+// A caller can ask for a different grammar at the same path. Retain the
+// requested extension as well as the tree's resolved language: e.g. a
+// pooled .h parse may legitimately resolve to C++ for the current bytes.
+struct CachedTree {
+    tree: Tree,
+    hash: u64,
+    extension: Option<Box<str>>,
+}
+
 lazy_static::lazy_static! {
     /// A cache for parsed syntax trees to avoid redundant parsing
     ///
@@ -14,7 +23,7 @@ lazy_static::lazy_static! {
     /// When the same file is parsed multiple times, this avoids the overhead
     /// of re-parsing unchanged files.
     /// PHASE 4 OPTIMIZATION: Use LRU cache with bounded size to prevent memory bloat
-    static ref TREE_CACHE: Mutex<LruCache<String, (Tree, u64)>> = {
+    static ref TREE_CACHE: Mutex<LruCache<String, CachedTree>> = {
         let cache_size = std::env::var("PROBE_TREE_CACHE_SIZE")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -78,8 +87,12 @@ pub fn get_or_parse_tree(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // PHASE 4 OPTIMIZATION: Use peek to check without updating LRU order first
-        if let Some((_cached_tree, cached_hash)) = cache.peek(file_path) {
-            if cached_hash == &content_hash {
+        if let Some(entry) = cache.peek(file_path) {
+            if entry.hash == content_hash
+                && parser
+                    .language()
+                    .is_some_and(|lang| *lang == *entry.tree.language())
+            {
                 // Increment cache hit counter
                 {
                     let mut hits = CACHE_HITS
@@ -92,14 +105,13 @@ pub fn get_or_parse_tree(
                     eprintln!("[DEBUG] Cache hit for file: {file_path}");
                 }
                 // PHASE 4 OPTIMIZATION: Now update LRU order with get
-                let (cached_tree, _) = cache.get(file_path).unwrap();
-                return Ok(cached_tree.clone());
+                return Ok(cache.get(file_path).unwrap().tree.clone());
             } else {
-                // Content changed, explicitly remove the old entry
+                // Remove a stale tree before parsing the requested grammar
                 // PHASE 4 OPTIMIZATION: LRU cache uses pop instead of remove
                 cache.pop(file_path);
                 if debug_mode {
-                    eprintln!("[DEBUG] Cache invalidated for file: {file_path} (content changed)");
+                    eprintln!("[DEBUG] Cache invalidated for file: {file_path} (content or grammar changed)");
                 }
             }
         } else if debug_mode {
@@ -118,7 +130,14 @@ pub fn get_or_parse_tree(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // PHASE 4 OPTIMIZATION: LRU cache automatically evicts old entries
-        cache.put(file_path.to_string(), (tree.clone(), content_hash));
+        cache.put(
+            file_path.to_string(),
+            CachedTree {
+                tree: tree.clone(),
+                hash: content_hash,
+                extension: None,
+            },
+        );
 
         if debug_mode {
             eprintln!("[DEBUG] Cached parsed tree for file: {file_path}");
@@ -159,8 +178,8 @@ pub fn get_or_parse_tree_pooled(file_path: &str, content: &str, extension: &str)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // PHASE 4 OPTIMIZATION: Use peek to check without updating LRU order first
-        if let Some((_cached_tree, cached_hash)) = cache.peek(file_path) {
-            if cached_hash == &content_hash {
+        if let Some(entry) = cache.peek(file_path) {
+            if entry.hash == content_hash && entry.extension.as_deref() == Some(extension) {
                 // Increment cache hit counter
                 {
                     let mut hits = CACHE_HITS
@@ -173,15 +192,14 @@ pub fn get_or_parse_tree_pooled(file_path: &str, content: &str, extension: &str)
                     eprintln!("[DEBUG] Tree cache hit for file: {file_path}");
                 }
                 // PHASE 4 OPTIMIZATION: Now update LRU order with get
-                let (cached_tree, _) = cache.get(file_path).unwrap();
-                return Ok(cached_tree.clone());
+                return Ok(cache.get(file_path).unwrap().tree.clone());
             } else {
-                // Content changed, explicitly remove the old entry
+                // Remove a stale tree before parsing the requested grammar
                 // PHASE 4 OPTIMIZATION: LRU cache uses pop instead of remove
                 cache.pop(file_path);
                 if debug_mode {
-                    println!(
-                        "[DEBUG] Tree cache invalidated for file: {file_path} (content changed)"
+                    eprintln!(
+                        "[DEBUG] Tree cache invalidated for file: {file_path} (content or grammar changed)"
                     );
                 }
             }
@@ -190,17 +208,40 @@ pub fn get_or_parse_tree_pooled(file_path: &str, content: &str, extension: &str)
         }
     }
 
-    // Not in cache or content changed, get a pooled parser and parse
-    let mut parser = get_pooled_parser(extension).context(format!(
-        "Failed to get pooled parser for extension: {extension}"
-    ))?;
-
-    let tree = parser
-        .parse(content, None)
-        .context(format!("Failed to parse file: {file_path}"))?;
-
-    // Return parser to pool
-    return_pooled_parser(extension, parser);
+    let parse = |language: &str| -> Result<Tree> {
+        let mut parser = get_pooled_parser(language)
+            .with_context(|| format!("Failed to get pooled parser for extension: {language}"))?;
+        let tree = parser.parse(content, None);
+        return_pooled_parser(language, parser);
+        tree.with_context(|| format!("Failed to parse file: {file_path}"))
+    };
+    // The factory defaults .h to C++ when only a suffix is available.
+    // With source in hand, preserve C identifiers such as "class" unless
+    // actual C++ declarations are present. Never infer from comments alone.
+    let tree = if extension != "h" {
+        parse(extension)?
+    } else if ambiguous_header(content) {
+        let candidate = parse("cpp")?;
+        if cpp_header(&candidate, content) {
+            candidate
+        } else {
+            parse("c")?
+        }
+    } else {
+        // A header can use C++ syntax without classes or namespaces, for
+        // example reference parameters or a lambda in a free function.
+        let c = parse("c")?;
+        if c.root_node().has_error() {
+            let cpp = parse("cpp")?;
+            if !cpp.root_node().has_error() {
+                cpp
+            } else {
+                c
+            }
+        } else {
+            c
+        }
+    };
 
     // Store in cache
     {
@@ -208,7 +249,14 @@ pub fn get_or_parse_tree_pooled(file_path: &str, content: &str, extension: &str)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // PHASE 4 OPTIMIZATION: LRU cache automatically evicts old entries
-        cache.put(file_path.to_string(), (tree.clone(), content_hash));
+        cache.put(
+            file_path.to_string(),
+            CachedTree {
+                tree: tree.clone(),
+                hash: content_hash,
+                extension: Some(extension.into()),
+            },
+        );
 
         if debug_mode {
             eprintln!("[DEBUG] Cached parsed tree for file: {file_path}");
@@ -304,4 +352,121 @@ pub fn get_cache_hit_count() -> usize {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *hits
+}
+
+fn ambiguous_header(content: &str) -> bool {
+    ["template", "namespace", "::", "class", "struct", "using"]
+        .iter()
+        .any(|&token| content.contains(token))
+}
+
+/// Reuse search's header grammar decision and the corresponding syntax tree
+/// for both line and symbol extraction. Other files keep their usual parsers.
+pub(crate) fn extraction_header<'a>(
+    extension: &'a str,
+    content: &str,
+) -> Result<(&'a str, Option<Tree>)> {
+    let extension = super::extensions::grammar(extension);
+    if extension != "h" {
+        return Ok((extension, None));
+    }
+    let tree = get_or_parse_tree_pooled("extract:header", content, extension)?;
+    let cpp: tree_sitter::Language = tree_sitter_cpp::LANGUAGE.into();
+    let resolved = if *tree.language() == cpp { "cpp" } else { "c" };
+    Ok((resolved, Some(tree)))
+}
+
+// Do not try to evaluate user-defined macros. Only discard the inactive
+// side of an explicit #if 0, keeping its #else and #elif branches visible.
+/// Skip only a literal false branch. Unknown compile flags must
+/// preserve both paths, and #else remains eligible.
+pub(crate) fn inactive_branch(node: tree_sitter::Node<'_>, content: &str) -> bool {
+    matches!(node.kind(), "preproc_if" | "preproc_elif")
+        && node
+            .child_by_field_name("condition")
+            .and_then(|n| n.utf8_text(content.as_bytes()).ok())
+            .is_some_and(|test| test.trim_matches(['(', ')', ' ', '\t']) == "0")
+}
+
+fn cpp_header(tree: &Tree, content: &str) -> bool {
+    // A namespace with declarations alone does not need method recovery.
+    // Preserve the existing declaration boundaries for those headers.
+    let mut todo = vec![(tree.root_node(), false)];
+    while let Some((node, in_namespace)) = todo.pop() {
+        match node.kind() {
+            "template_declaration"
+            | "alias_declaration"
+            | "using_declaration"
+            | "access_specifier" => return true,
+            "class_specifier" if node.child_by_field_name("body").is_some() => return true,
+            "function_definition"
+                if in_namespace
+                    || node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "field_declaration_list") =>
+            {
+                return true
+            }
+            // Macro-wrapped namespaces can disappear from the syntax tree.
+            // A qualified out-of-class definition establishes C++ by itself.
+            "function_definition"
+                if node.child_by_field_name("body").is_some_and(|body| {
+                    body.kind() == "compound_statement" && !body.has_error()
+                }) && node.child_by_field_name("declarator").is_some_and(|decl| {
+                    !decl.has_error()
+                        && super::cpp::declarator_name(node)
+                            .is_some_and(|name| name.kind() == "qualified_identifier")
+                }) =>
+            {
+                return true
+            }
+            // An unexpanded modifier before a namespace can turn the
+            // namespace into a malformed function. Its immediate body may
+            // still contain genuine C++ declarations. Do not descend into
+            // ordinary function bodies or assume an error means C++.
+            "function_definition" if node.has_error() => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for child in body.named_children(&mut cursor) {
+                        match child.kind() {
+                            "namespace_definition" | "template_declaration" => {
+                                todo.push((child, false))
+                            }
+                            "function_definition"
+                                if super::cpp::declarator_name(child)
+                                    .is_some_and(|name| name.kind() == "qualified_identifier") =>
+                            {
+                                return true
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ if inactive_branch(node, content) => {
+                todo.extend(
+                    node.child_by_field_name("alternative")
+                        .map(|n| (n, in_namespace)),
+                );
+            }
+            "translation_unit"
+            | "ERROR"
+            | "namespace_definition"
+            | "preproc_if"
+            | "preproc_elif"
+            | "preproc_else"
+            | "preproc_ifdef"
+            | "linkage_specification"
+            | "declaration_list"
+            | "class_specifier"
+            | "struct_specifier"
+            | "field_declaration_list" => {
+                let mut cursor = node.walk();
+                let inside = in_namespace || node.kind() == "namespace_definition";
+                todo.extend(node.named_children(&mut cursor).map(|n| (n, inside)));
+            }
+            _ => {}
+        }
+    }
+    false
 }

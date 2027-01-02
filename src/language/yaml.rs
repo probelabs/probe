@@ -126,7 +126,7 @@ impl LanguageImpl for YamlLanguage {
         );
 
         if debug_mode && acceptable {
-            println!(
+            eprintln!(
                 "DEBUG: YAML acceptable parent: {} at lines {}-{}",
                 node.kind(),
                 node.start_position().row + 1,
@@ -145,7 +145,7 @@ impl LanguageImpl for YamlLanguage {
             if let Some(key_text) = self.extract_key_text(node, source) {
                 if self.contains_test_keywords(&key_text) {
                     if debug_mode {
-                        println!("DEBUG: Test node detected (YAML): test-related key");
+                        eprintln!("DEBUG: Test node detected (YAML): test-related key");
                     }
                     return true;
                 }
@@ -155,7 +155,7 @@ impl LanguageImpl for YamlLanguage {
             let full_text = self.get_node_text(node, source);
             if self.contains_test_keywords(&full_text) {
                 if debug_mode {
-                    println!("DEBUG: Test node detected (YAML): test-related value");
+                    eprintln!("DEBUG: Test node detected (YAML): test-related value");
                 }
                 return true;
             }
@@ -166,7 +166,7 @@ impl LanguageImpl for YamlLanguage {
             let comment_text = self.get_node_text(node, source);
             if self.contains_test_keywords(&comment_text) {
                 if debug_mode {
-                    println!("DEBUG: Test node detected (YAML): test-related comment");
+                    eprintln!("DEBUG: Test node detected (YAML): test-related comment");
                 }
                 return true;
             }
@@ -180,7 +180,7 @@ impl LanguageImpl for YamlLanguage {
             let scalar_text = self.get_node_text(node, source);
             if self.contains_test_keywords(&scalar_text) {
                 if debug_mode {
-                    println!("DEBUG: Test node detected (YAML): test-related scalar");
+                    eprintln!("DEBUG: Test node detected (YAML): test-related scalar");
                 }
                 return true;
             }

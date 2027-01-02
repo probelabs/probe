@@ -874,7 +874,7 @@ pub fn add_special_term(term: &str) {
 
     // Debug output
     if std::env::var("PROBE_DEBUG").unwrap_or_default() == "1" {
-        println!("DEBUG: Added special term: {term}");
+        eprintln!("DEBUG: Added special term: {term}");
     }
 }
 
@@ -1201,7 +1201,7 @@ pub fn is_special_case(word: &str) -> bool {
     // Check if the word is in the static special case list
     if SPECIAL_CASE_WORDS.contains(&lowercase) {
         if debug_mode {
-            println!("DEBUG: Found static special case: {lowercase}");
+            eprintln!("DEBUG: Found static special case: {lowercase}");
         }
         return true;
     }
@@ -1223,13 +1223,13 @@ pub fn is_special_case(word: &str) -> bool {
     if special_terms.contains(&lowercase) {
         // Debug output
         if std::env::var("PROBE_DEBUG").unwrap_or_default() == "1" {
-            println!("DEBUG: Found dynamic special term: {lowercase}");
+            eprintln!("DEBUG: Found dynamic special term: {lowercase}");
         }
         return true;
     }
 
     if debug_mode && (lowercase == "github" || lowercase == "issue") {
-        println!(
+        eprintln!(
             "DEBUG: is_special_case(\"{word}\") = false, special_terms has {} items",
             special_terms.len()
         );
@@ -1965,11 +1965,12 @@ pub fn split_camel_case_with_config(input: &str, config: SimdConfig) -> Vec<Stri
 
     // Get all special case words and sort by length (longest first)
     // This ensures that longer matches like "ipv4" are checked before shorter ones like "ipv"
-    let mut special_cases: Vec<&String> = SPECIAL_CASE_WORDS.iter().collect();
-    special_cases.sort_by_key(|b| std::cmp::Reverse(b.len()));
-
-    // General special case handling
-    for special_case in special_cases {
+    static PREFIXES: Lazy<Vec<&String>> = Lazy::new(|| {
+        let mut words: Vec<_> = SPECIAL_CASE_WORDS.iter().collect();
+        words.sort_unstable_by_key(|word| std::cmp::Reverse(word.len()));
+        words
+    });
+    for &special_case in PREFIXES.iter() {
         if lowercase.starts_with(special_case) {
             // Find the corresponding part in the original input
             let _original_part = &input[0..special_case.len()];
@@ -1992,16 +1993,15 @@ pub fn split_camel_case_with_config(input: &str, config: SimdConfig) -> Vec<Stri
             return cached_splits.clone();
         }
 
-        // Check for common patterns in identifiers
-        let _potential_splits: Vec<String> = Vec::new();
+        // The first substring wins. HashSet order changes between processes,
+        // so prefer the longest exception, then break equal lengths by name.
+        static ORDERED_TERMS: Lazy<Vec<&str>> = Lazy::new(|| {
+            let mut terms: Vec<_> = EXCEPTION_TERMS.iter().map(String::as_str).collect();
+            terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            terms
+        });
 
-        // Use the exception terms from our centralized list
-        let common_terms = EXCEPTION_TERMS
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>();
-
-        for term in common_terms {
+        for &term in ORDERED_TERMS.iter() {
             if input.contains(term) && term != input {
                 let parts: Vec<&str> = input.split(term).collect();
                 if parts.len() > 1 {
@@ -2782,11 +2782,16 @@ pub fn tokenize(text: &str) -> Vec<String> {
     let mut processed_tokens = HashSet::with_capacity(tokens.len() * 2); // Pre-allocate HashSet capacity
     let mut result = Vec::with_capacity(tokens.len() * 2); // Allow for compound word expansion
 
-    // Process each token: filter stop words, apply stemming, and add to result if unique
-    for token in tokens {
-        // Always try to split using camel case rules, even for lowercase tokens
-        // This allows us to handle tokens that were already lowercased
-        let parts = split_camel_case_with_config(&token, SimdConfig::new());
+    // Negations are now complete. Identical spellings produce the same
+    // parts, and the output already keeps only their first occurrence.
+    // Preserve case here since camel-case boundaries affect splitting.
+    let config = SimdConfig::new();
+    let mut seen = HashSet::new();
+    for token in &tokens {
+        if !seen.insert(token.as_str()) {
+            continue;
+        }
+        let parts = split_camel_case_with_config(token, config);
 
         // Process each part
         for part in parts {
@@ -2852,6 +2857,22 @@ pub fn tokenize(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_spellings_keep_case_boundaries_and_late_negations() {
+        let once = tokenize("VehiclePlanner xmlParser xmlparser shipment -shipment");
+        let repeated = tokenize(
+            "VehiclePlanner VehiclePlanner xmlParser xmlParser xmlparser shipment shipment -shipment",
+        );
+        assert_eq!(once, repeated);
+        assert!(!repeated.iter().any(|word| word == "shipment"));
+    }
+
+    #[test]
+    fn lowercase_exception_prefers_complete_term_over_prefix() {
+        assert_eq!(split_camel_case("jsonpointer"), ["json", "pointer"]);
+        assert_eq!(split_camel_case("myjsonvalue"), ["my", "json", "value"]);
+    }
 
     #[test]
     fn test_split_camel_case() {

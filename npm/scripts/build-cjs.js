@@ -25,6 +25,17 @@ console.log('Building CommonJS modules...');
 
 // AI SDK 7 is ESM-only. Bundle it and its providers into both CommonJS entry
 // points so consumers never need to require an ESM dependency.
+// The bundled SDK resolves ../bin from its module URL. Both CommonJS
+// entry points must use the installed package's cjs/ directory as that base.
+function sdkLocation(relativeEntry) {
+  return {
+    banner: {
+      js: `"use strict";\nconst probeBundleUrl = require('node:url').pathToFileURL(require('node:path').resolve(__dirname, ${JSON.stringify(relativeEntry)})).href;`
+    },
+    define: { 'import.meta.url': 'probeBundleUrl' }
+  };
+}
+
 // Build main index file
 await esbuild.build({
   entryPoints: [join(npmDir, 'src/index.js')],
@@ -47,9 +58,7 @@ await esbuild.build({
     'util',
     'os'
   ],
-  define: {
-    'import.meta.url': '"file:///"'
-  }
+  ...sdkLocation('index.cjs')
 });
 
 // Build ProbeAgent separately
@@ -74,9 +83,7 @@ await esbuild.build({
     'util',
     'os'
   ],
-  define: {
-    'import.meta.url': '"file:///"'
-  }
+  ...sdkLocation('../index.cjs')
 });
 
 // Build simpleTelemetry module

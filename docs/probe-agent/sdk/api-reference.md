@@ -307,54 +307,43 @@ agent.events.on('toolCall', (event: ToolCallEvent) => {
 
 ## Direct Functions
 
+Import `search`, `query` and `extract` from `@probelabs/probe`. Each accepts an options object or positional arguments. The positional path defaults to the current directory. For the object form, supply `path` to search and query, and use `cwd` to resolve extract selectors.
+
+Each function returns text by default. With `format: 'json'` or `json: true`, check for a string before reading `results` and `summary`. A reply that cannot be parsed as JSON falls back to text.
+
 ### search()
 
-Semantic code search.
+Search for code using keywords or quoted identifiers. Start a session when you may need a second page. Repeat the query with the returned ID to skip blocks already shown.
 
 ```javascript
-const results = await search(
-  query: string,
-  path?: string,
-  options?: {
-    maxResults?: number;
-    timeout?: number;
-    allowTests?: boolean;
-  }
-): Promise<SearchResult[]>
+const page = await search({
+  path: './project', query: 'validateInput', session: 'new', format: 'json'
+})
+if (typeof page !== 'string' && page.session) {
+  // Only fetch another page when more evidence is needed.
+  const next = await search({
+    path: './project', query: 'validateInput', session: page.session, format: 'json'
+  })
+}
+const text = await search('validateInput', './project', { maxResults: 5 })
 ```
-
----
 
 ### query()
 
-AST-based pattern matching.
+Match a structural pattern. Omit the language to use native language detection.
 
 ```javascript
-const results = await query(
-  pattern: string,
-  path?: string,
-  options?: {
-    language?: string;
-    maxResults?: number;
-  }
-): Promise<QueryResult[]>
+const matches = await query({ pattern: 'validateInput($A)', path: './project', language: 'typescript', format: 'json' })
+const text = await query('validateInput($A)', './project', { language: 'typescript' })
 ```
-
----
 
 ### extract()
 
-Extract code blocks from files.
+Read a specific file, symbol or line range. Use a returned line number to distinguish definitions with the same name.
 
 ```javascript
-const code = await extract(
-  files: string[],
-  path?: string,
-  options?: {
-    contextLines?: number;
-    format?: 'plain' | 'markdown' | 'json' | 'xml';
-  }
-): Promise<ExtractResult>
+const code = await extract({ files: ['src/check.ts#validateInput'], cwd: './project', format: 'json' })
+const text = await extract(['src/check.ts:42'], './project', { contextLines: 2 })
 ```
 
 ---

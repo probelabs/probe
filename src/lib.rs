@@ -104,6 +104,15 @@
 // Allow internal modules to reference the crate by its library name
 extern crate self as probe_code;
 
+// The executable opts into fallible stdout writes. Keep normal Rust printing
+// (including test output capture) for library callers and the embedded daemon.
+#[doc(hidden)]
+pub static CLI_STDOUT_ERROR: std::sync::OnceLock<fn(std::io::Error) -> !> =
+    std::sync::OnceLock::new();
+
+#[macro_use]
+mod cli_stdout;
+
 pub mod bert_reranker;
 pub mod config;
 pub mod extract;

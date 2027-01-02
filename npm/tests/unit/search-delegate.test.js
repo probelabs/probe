@@ -55,6 +55,41 @@ describe('searchDelegate behavior', () => {
     jest.clearAllMocks();
   });
 
+  test.each([
+    ['Why does trimList lose the head?', {}, {}, 20],
+    ['How can a queued_item expire?', { maxResults: 8 }, {}, 8],
+    ['How can a queued_item expire?', {}, { exact: true }, undefined],
+    ['fetchValue OR dropValue', {}, {}, undefined],
+    ['how to use fetchValue path:src', {}, {}, undefined],
+  ])('sets the page size without replacing the budget for %s', async (query, options, request, pageSize) => {
+    const tool = searchTool({ searchDelegate: false, ...options });
+    for (const nextPage of [false, true]) {
+      mockSearch.mockResolvedValueOnce('File: api.ts\n8  const value = 0;\n');
+      await tool.execute({ query, nextPage, ...request });
+      const [sent] = mockSearch.mock.calls.at(-1);
+      expect(sent.maxResults).toBe(pageSize);
+      expect(sent.maxTokens).toBe(20000);
+      if (pageSize) expect(sent.query).toBe(query);
+    }
+    expect(mockSearch).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ['where is file:foo_bar.rs', 'where is file:foo_bar.rs'],
+    ['where is -foo_bar', 'where is -"foo_bar"'],
+    ['where is foo_bar|baz', 'where is "foo_bar"|baz'],
+    ['caller:pkg/api.ts#readFile', 'caller:pkg/api.ts#readFile'],
+    ['(notifyUser OR emitEvent) -path:third_party', '("notifyUser" OR "emitEvent") -path:third_party'],
+    ['limitDRL ?', '"limitDRL" ?'],
+    ['getUserData retry_count?', '"getUserData" "retry_count?"'],
+  ])('passes explicit syntax to the native search without paging it as prose for %s', async (query, expected) => {
+    mockSearch.mockResolvedValueOnce('File: api.ts\n8  const value = 0;\n');
+    await searchTool({ searchDelegate: false }).execute({ query });
+    const [sent] = mockSearch.mock.calls.at(-1);
+    expect(sent.query).toBe(expected);
+    expect(sent.maxResults).toBeUndefined();
+  });
+
   test('keeps code, top skipped paths and pagination without replaying the full skipped file table', async () => {
     const code = 'File: main.go\n42  func find() {}\n\nLimits applied:\n  Max tokens: 500\n\n' +
       'Skipped files due to limits: 1000\n\nRemaining files not shown:\n';

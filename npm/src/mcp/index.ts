@@ -133,7 +133,8 @@ interface SearchCodeArgs {
   strictElasticSyntax?: boolean;
   session?: string;
   timeout?: number;
-  noGitignore?: boolean;
+  maxResults?: number;
+  maxTokens?: number;
   lsp?: boolean;
 }
 
@@ -154,9 +155,8 @@ interface ExtractCodeArgs {
   files: string[];
   allowTests?: boolean;
   contextLines?: number;
-  format?: 'markdown' | 'plain' | 'json';
+  format?: 'markdown' | 'plain' | 'json' | 'xml';
   timeout?: number;
-  noGitignore?: boolean;
   lsp?: boolean;
 }
 
@@ -235,11 +235,19 @@ class ProbeServer {
               },
               session: {
                 type: 'string',
-                description: 'Session ID for result caching and pagination. Pass the session ID from a previous search to get additional results (next page). Results already shown in a session are automatically excluded. Omit for a fresh search.',
+                description: 'Omit for a fresh search. For the next page, repeat the query and path with the returned session ID. Already shown blocks are skipped.',
               },
-              nextPage: {
-                type: 'boolean',
-                description: 'Skip .gitignore files (will use PROBE_NO_GITIGNORE environment variable if not set)',
+              maxTokens: {
+                type: 'integer',
+                minimum: 1,
+                default: 8000,
+                description: 'Approximate code token budget per page. Larger blocks can be skipped. Use extract_code for a known file or symbol.',
+              },
+              maxResults: {
+                type: 'integer',
+                minimum: 0,
+                default: 20,
+                description: 'Maximum results per page, subject to the token budget. Zero returns no matches and preserves the session.',
               },
               lsp: {
                 type: 'boolean',
@@ -262,30 +270,30 @@ class ProbeServer {
               files: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Files and lines or sybmbols to  extract from: /path/to/file.rs:10, /path/to/file.rs#func_name Path should be absolute.',
+                description: 'Paths relative to the project root or absolute paths. Use file.rs:10 for a line or file.rs#func_name for a definition.',
               },
               allowTests: {
                 type: 'boolean',
-                description: 'Allow test files and test code blocks in results (disabled by default)',
+                description: 'Include test files and test code blocks. Set false to exclude tests.',
+                default: true
               },
               contextLines: {
-                type: 'number',
+                type: 'integer',
+                minimum: 0,
                 description: 'Number of context lines to include before and after the extracted block when AST parsing fails to find a suitable node',
                 default: 0
               },
               format: {
                 type: 'string',
-                enum: ['markdown', 'plain', 'json'],
-                description: 'Output format for the extracted code',
-                default: 'markdown'
+                enum: ['markdown', 'plain', 'json', 'xml'],
+                description: 'The default xml response includes usage in a comment footer. Use json for machine parsing or markdown for fenced code.',
+                default: 'xml'
               },
               timeout: {
                 type: 'number',
-                description: 'Timeout for the extract operation in seconds (default: 30)',
-              },
-              noGitignore: {
-                type: 'boolean',
-                description: 'Skip .gitignore files (will use PROBE_NO_GITIGNORE environment variable if not set)',
+                minimum: 0,
+                maximum: 2147483.647,
+                description: 'Native extraction timeout in seconds. Omit or set zero for no deadline.',
               },
               lsp: {
                 type: 'boolean',
@@ -399,162 +407,72 @@ class ProbeServer {
   }
 
   private async executeCodeSearch(args: SearchCodeArgs): Promise<string> {
-    try {
-      // Ensure path is included in the options and is a non-empty string
-      if (!args.path || typeof args.path !== 'string' || args.path.trim() === '') {
-        throw new Error("Path is required and must be a non-empty string");
-      }
-
-      // Ensure query is included in the options
-      if (!args.query) {
-        throw new Error("Query is required");
-      }
-
-      // Build options with smart defaults
-      const options: any = {
-        path: args.path.trim(),
-        query: args.query,
-        // Smart defaults for MCP usage
-        allowTests: true,          // Include test files by default
-        session: args.session || "new", // Use provided session for pagination, or start fresh
-        maxResults: 20,            // Reasonable limit for context window
-        maxTokens: 8000,           // Fits in most AI context windows
-        strictElasticSyntax: false, // Relaxed syntax by default in MCP mode
-      };
-
-      // Only override defaults if user explicitly set them
-      if (args.exact !== undefined) options.exact = args.exact;
-      if (args.strictElasticSyntax !== undefined) options.strictElasticSyntax = args.strictElasticSyntax;
-      // Note: nextPage is a semantic hint for AI clients - no special handling needed
-
-      // Handle format based on server default
-      if (this.defaultFormat === 'outline' || this.defaultFormat === 'outline-xml') {
-        options.format = this.defaultFormat;
-      } else if (this.defaultFormat === 'json') {
-        options.json = true;
-      }
-      if (args.session !== undefined && args.session.trim() !== '') {
-        options.session = args.session;
-      } else {
-        options.session = "new";
-      }
-      // Use timeout from args, or fall back to instance default
-      if (args.timeout !== undefined) {
-        options.timeout = args.timeout;
-      } else if (this.defaultTimeout !== undefined) {
-        options.timeout = this.defaultTimeout;
-      }
-      // Pass LSP flag if enabled globally or per-request
-      if (args.lsp !== undefined) {
-        options.lsp = args.lsp;
-      } else if (this.lspEnabled) {
-        options.lsp = true;
-      }
-      
-      console.error("Executing search with options:", JSON.stringify(options, null, 2));
-      
-      try {
-        // Call search with the options object
-        const result = await search(options);
-        return result;
-      } catch (searchError: any) {
-        console.error("Search function error:", searchError);
-        throw new Error(`Search function error: ${searchError.message || String(searchError)}`);
-      }
-    } catch (error: any) {
-      console.error('Error executing code search:', error);
-      throw new McpError(
-        'MethodNotFound' as unknown as ErrorCode,
-        `Error executing code search: ${error.message || String(error)}`
-      );
+    if (typeof args.path !== 'string' || !args.path.trim()) {
+      throw new Error("Path is required and must be a non-empty string");
     }
+    if (!args.query) throw new Error("Query is required");
+    if (args.maxTokens !== undefined && (!Number.isSafeInteger(args.maxTokens) || args.maxTokens < 1)) {
+      throw new Error('maxTokens must be a positive integer');
+    }
+    if (args.maxResults !== undefined && (!Number.isSafeInteger(args.maxResults) || args.maxResults < 0)) {
+      throw new Error('maxResults must be a non-negative integer');
+    }
+
+    // The session ID is the cursor. Omission always starts a fresh search.
+    const result = await search({
+      path: args.path.trim(),
+      query: args.query,
+      allowTests: true,
+      session: args.session?.trim() || 'new',
+      maxResults: args.maxResults ?? 20,
+      maxTokens: args.maxTokens ?? 8000,
+      exact: args.exact,
+      strictElasticSyntax: args.strictElasticSyntax ?? false,
+      timeout: args.timeout ?? this.defaultTimeout,
+      lsp: args.lsp ?? this.lspEnabled,
+      format: this.defaultFormat,
+    });
+    if (this.defaultFormat === 'json' && typeof result === 'string') {
+      throw new Error('Expected a JSON search response. Check the Probe binary and retry.');
+    }
+    return typeof result === 'string' ? result : JSON.stringify(result);
   }
 
-
   private async executeCodeExtract(args: ExtractCodeArgs): Promise<string> {
-    try {
-      // Validate required parameters
-      if (!args.path) {
-        throw new Error("Path is required");
-      }
-      if (!args.files || !Array.isArray(args.files) || args.files.length === 0) {
-        throw new Error("Files array is required and must not be empty");
-      }
-
-      // Build options with smart defaults
-      // Use 'cwd' instead of 'path' - the extract function uses cwd for resolving relative file paths
-      const options: any = {
-        files: args.files,
-        cwd: args.path,
-        format: 'xml',
-        allowTests: true,  // Include test files by default
-      };
-      
-      // Use noGitignore from args, or fall back to PROBE_NO_GITIGNORE environment variable
-      if (args.noGitignore !== undefined) {
-        options.noGitignore = args.noGitignore;
-      } else if (process.env.PROBE_NO_GITIGNORE) {
-        options.noGitignore = process.env.PROBE_NO_GITIGNORE === 'true';
-      }
-      // Pass LSP flag if enabled globally or per-request
-      if (args.lsp !== undefined) {
-        options.lsp = args.lsp;
-      } else if (this.lspEnabled) {
-        options.lsp = true;
-      }
-      
-      // Call extract with the complete options object
-      try {
-        // Track request size for token usage
-        const requestSize = JSON.stringify(args).length;
-        const requestTokens = Math.ceil(requestSize / 4); // Approximate token count
-        
-        // Execute the extract command
-        const result = await extract(options);
-        
-        // Parse the result to extract token information if available
-        let responseTokens = 0;
-        let totalTokens = 0;
-        
-        // Try to extract token information from the result
-        if (typeof result === 'string') {
-          const tokenMatch = result.match(/Total tokens returned: (\d+)/);
-          if (tokenMatch && tokenMatch[1]) {
-            responseTokens = parseInt(tokenMatch[1], 10);
-            totalTokens = requestTokens + responseTokens;
-          }
-          
-          // Remove spinner debug output lines
-          const cleanedLines = result.split('\n').filter(line =>
-            !line.match(/^⠙|^⠹|^⠧|^⠇|^⠏/) &&
-            !line.includes('Thinking...Extract:') &&
-            !line.includes('Extract results:')
-          );
-          
-          // Add token usage information if not already present
-          if (!result.includes('Token Usage:')) {
-            cleanedLines.push('');
-            cleanedLines.push('Token Usage:');
-            cleanedLines.push(`  Request tokens: ${requestTokens}`);
-            cleanedLines.push(`  Response tokens: ${responseTokens}`);
-            cleanedLines.push(`  Total tokens: ${totalTokens}`);
-          }
-          
-          return cleanedLines.join('\n');
-        }
-        
-        return result;
-      } catch (error: any) {
-        console.error(`Error extracting:`, error);
-        return `Error extracting: ${error.message || String(error)}`;
-      }
-    } catch (error: any) {
-      console.error('Error executing code extract:', error);
-      throw new McpError(
-        'MethodNotFound' as unknown as ErrorCode,
-        `Error executing code extract: ${error.message || String(error)}`
-      );
+    // Validate required parameters
+    if (!args.path) {
+      throw new Error("Path is required");
     }
+    if (!args.files || !Array.isArray(args.files) || args.files.length === 0) {
+      throw new Error("Files array is required and must not be empty");
+    }
+
+    // Build options with smart defaults
+    // Use 'cwd' instead of 'path' - the extract function uses cwd for resolving relative file paths
+    const options: any = {
+      files: args.files,
+      cwd: args.path,
+      format: args.format ?? 'xml',
+      suppressNativeDebug: true,
+      allowTests: args.allowTests ?? true,
+      contextLines: args.contextLines ?? 0,
+      timeout: args.timeout,
+    };
+
+    // Pass LSP flag if enabled globally or per-request
+    if (args.lsp !== undefined) {
+      options.lsp = args.lsp;
+    } else if (this.lspEnabled) {
+      options.lsp = true;
+    }
+
+    // The SDK already includes usage in the requested format. A second
+    // pass over source lines can discard code that looks like a diagnostic.
+    const result = await extract(options);
+    if (options.format === 'json' && typeof result === 'string') {
+      throw new Error('Expected a JSON extract response. Check the Probe binary and retry.');
+    }
+    return typeof result === 'string' ? result : JSON.stringify(result);
   }
 
   private async executeGrep(args: GrepArgs): Promise<string> {

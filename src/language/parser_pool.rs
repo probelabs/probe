@@ -130,15 +130,15 @@ pub fn smart_warm_parser_pool_for_directory(path: &Path) {
 
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
     if debug_mode {
-        println!("[DEBUG] Smart pre-warming detected languages: {detected_languages:?}");
+        eprintln!("[DEBUG] Smart pre-warming detected languages: {detected_languages:?}");
     }
 
     // Prioritize languages by usage frequency (most common first)
     let priority_order = [
         "rs", "js", "ts", "py", "go", "java", // Tier 1: Critical
         "cpp", "c", "jsx", "tsx", "rb", "php", "cs", // Tier 2: Common
-        "swift", "sol", "cr", "hs", "lhs", "h", "cc", "cxx", "hpp",
-        "hxx", "sh", "qml", // Tier 3: Specialized
+        "swift", "sol", "cr", "hs", "lhs", "h", "cc", "cxx", "hpp", "hxx", "sh",
+        "qml", // Tier 3: Specialized
     ];
 
     // Warm detected languages in priority order
@@ -147,7 +147,7 @@ pub fn smart_warm_parser_pool_for_directory(path: &Path) {
             if let Ok(parser) = get_pooled_parser(lang) {
                 return_pooled_parser(lang, parser);
                 if debug_mode {
-                    println!("[DEBUG] Pre-warmed parser for language: {lang}");
+                    eprintln!("[DEBUG] Pre-warmed parser for language: {lang}");
                 }
             }
         }
@@ -159,7 +159,7 @@ pub fn smart_warm_parser_pool_for_directory(path: &Path) {
             if let Ok(parser) = get_pooled_parser(lang) {
                 return_pooled_parser(lang, parser);
                 if debug_mode {
-                    println!("[DEBUG] Pre-warmed parser for additional language: {lang}");
+                    eprintln!("[DEBUG] Pre-warmed parser for additional language: {lang}");
                 }
             }
         }
@@ -205,7 +205,7 @@ pub fn get_pooled_parser(extension: &str) -> Result<Parser> {
         if let Some(parsers) = pool.get_mut(extension) {
             if let Some(parser) = parsers.pop() {
                 if debug_mode {
-                    println!("[DEBUG] Parser pool: Retrieved pooled parser for extension '{extension}' (pool size: {})", parsers.len());
+                    eprintln!("[DEBUG] Parser pool: Retrieved pooled parser for extension '{extension}' (pool size: {})", parsers.len());
                 }
                 return Ok(parser);
             }
@@ -214,7 +214,7 @@ pub fn get_pooled_parser(extension: &str) -> Result<Parser> {
 
     // No parser available in pool, create a new one
     if debug_mode {
-        println!("[DEBUG] Parser pool: Creating new parser for extension '{extension}'");
+        eprintln!("[DEBUG] Parser pool: Creating new parser for extension '{extension}'");
     }
 
     let language_impl = factory::get_language_impl(extension)
@@ -259,13 +259,13 @@ pub fn return_pooled_parser(extension: &str, parser: Parser) {
     if parsers.len() < max_parsers {
         parsers.push(parser);
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Parser pool: Returned parser for extension '{extension}' (pool size: {})",
                 parsers.len()
             );
         }
     } else if debug_mode {
-        println!("[DEBUG] Parser pool: Discarded parser for extension '{extension}' (pool at capacity: {})", parsers.len());
+        eprintln!("[DEBUG] Parser pool: Discarded parser for extension '{extension}' (pool at capacity: {})", parsers.len());
     }
 }
 
@@ -301,7 +301,7 @@ pub fn clear_parser_pool() {
 
     if debug_mode {
         let total_parsers: usize = pool.values().map(|v| v.len()).sum();
-        println!(
+        eprintln!(
             "[DEBUG] Parser pool: Clearing pool with {} parsers across {} languages",
             total_parsers,
             pool.len()
