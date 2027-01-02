@@ -38,6 +38,10 @@ fn test_merge_ranked_blocks() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
     let block2 = SearchResult {
@@ -67,6 +71,10 @@ fn test_merge_ranked_blocks() {
     tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
 };
 
@@ -98,6 +106,10 @@ fn test_merge_ranked_blocks() {
         tokenized_content: None,
         matched_lines: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 

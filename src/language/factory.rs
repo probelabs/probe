@@ -79,9 +79,9 @@ pub fn shebang_extension_for_path(path: &std::path::Path) -> Option<&'static str
 
 /// Factory function to get the appropriate language implementation based on file extension
 pub fn get_language_impl(extension: &str) -> Option<Box<dyn LanguageImpl>> {
-    match extension {
+    match super::extensions::grammar(extension) {
         "rs" => Some(Box::new(RustLanguage::new())),
-        "js" | "jsx" => Some(Box::new(JavaScriptLanguage::new())),
+        "js" | "jsx" | "mjs" | "cjs" => Some(Box::new(JavaScriptLanguage::new())),
         "ts" => Some(Box::new(TypeScriptLanguage::new_typescript())),
         "tsx" => Some(Box::new(TypeScriptLanguage::new_tsx())),
         "py" => Some(Box::new(PythonLanguage::new())),
@@ -128,7 +128,10 @@ mod tests {
             shebang_language_extension("#!/usr/bin/env -S bash -e"),
             Some("sh")
         );
-        assert_eq!(shebang_language_extension("#!/bin/bash -euo pipefail"), Some("sh"));
+        assert_eq!(
+            shebang_language_extension("#!/bin/bash -euo pipefail"),
+            Some("sh")
+        );
         assert_eq!(
             shebang_language_extension("#!/bin/sh\r"),
             Some("sh"),
@@ -157,10 +160,7 @@ mod tests {
     fn effective_extension_prefers_real_extension() {
         use std::path::Path;
         // Real extension wins; no sniffing needed.
-        assert_eq!(
-            effective_extension(Path::new("deploy.sh"), None),
-            "sh"
-        );
+        assert_eq!(effective_extension(Path::new("deploy.sh"), None), "sh");
         assert_eq!(
             effective_extension(Path::new("deploy.sh"), Some("#!/usr/bin/python3")),
             "sh",
@@ -168,10 +168,7 @@ mod tests {
         );
         // Extensionless + shell shebang -> synthetic "sh".
         assert_eq!(
-            effective_extension(
-                Path::new("bin/omarchy-menu"),
-                Some("#!/usr/bin/env bash")
-            ),
+            effective_extension(Path::new("bin/omarchy-menu"), Some("#!/usr/bin/env bash")),
             "sh"
         );
         // Extensionless without shell shebang -> unaffected.

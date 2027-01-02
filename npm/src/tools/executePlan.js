@@ -6,9 +6,9 @@
  */
 
 import { tool } from 'ai';
-import { executePlanSchema, cleanupExecutePlanSchema, parseAndResolvePaths } from './common.js';
+import { executePlanSchema, cleanupExecutePlanSchema, parseTargets, parseAndResolvePaths, parseSearchRoots } from './common.js';
 import { createDSLRuntime } from '../agent/dsl/runtime.js';
-import { search } from '../search.js';
+import { search, searchPage } from '../search.js';
 import { query } from '../query.js';
 import { extract } from '../extract.js';
 import { delegate } from '../delegate.js';
@@ -89,21 +89,19 @@ function buildToolImplementations(configOptions, planSessionId) {
   const sessionId = planSessionId || configOptions.sessionId;
   const tools = {};
 
+  function searchPath(input) {
+    const roots = parseSearchRoots(input, cwd);
+    return roots.length === 1 ? roots[0] : roots;
+  }
+
   tools.search = {
     execute: async (params) => {
       try {
-        let searchPaths;
-        if (params.path) {
-          searchPaths = parseAndResolvePaths(params.path, cwd);
-        }
-        if (!searchPaths || searchPaths.length === 0) {
-          searchPaths = [cwd || '.'];
-        }
-        // Allow maxTokens to be passed through (null = unlimited, undefined = default 20000)
+        // Let the SDK apply the default when maxTokens is null.
         const maxTokens = params.maxTokens !== undefined ? params.maxTokens : 20000;
         return await search({
           query: params.query,
-          path: searchPaths.join(' '),
+          path: searchPath(params.path),
           cwd,
           allowTests: true,
           exact: params.exact || false,
@@ -113,71 +111,82 @@ function buildToolImplementations(configOptions, planSessionId) {
           timeout: 60,
         });
       } catch (e) {
-        return `Search error: ${e.message}`;
+        return `ERROR: Search error: ${e.message}`;
       }
     },
   };
 
-  // searchAll: auto-paginating search that retrieves ALL results
-  // Calls search() repeatedly with same sessionId until no more results
+  // Page through results within the requested limits.
+  // Give each scan its own cursor. A prior search in this plan may have
+  // consumed the first page of the same query.
   tools.searchAll = {
     execute: async (params) => {
+      let allResults = '';
       try {
-        let searchPaths;
-        if (params.path) {
-          searchPaths = parseAndResolvePaths(params.path, cwd);
+        const roots = searchPath(params.path);
+        const maxTokensPerPage = params.maxTokensPerPage ?? 20000;
+        if (!Number.isSafeInteger(maxTokensPerPage) || maxTokensPerPage < 1) {
+          return 'ERROR: SearchAll error: maxTokensPerPage must be a positive integer.';
         }
-        if (!searchPaths || searchPaths.length === 0) {
-          searchPaths = [cwd || '.'];
+        const maxPages = params.maxPages ?? 50;
+        if (!Number.isSafeInteger(maxPages) || maxPages < 1) {
+          return 'ERROR: SearchAll error: maxPages must be a positive integer.';
         }
-        const pathStr = searchPaths.join(' ');
-        const maxTokensPerPage = params.maxTokensPerPage || 20000;
-        const maxPages = params.maxPages || 50; // Safety limit
 
-        let allResults = '';
+        const scanSession = generatePlanSessionId(configOptions.sessionId);
         let pageCount = 0;
+        let previousPage;
 
         while (pageCount < maxPages) {
-          const pageResult = await search({
+          const { text: pageResult, cacheFailed } = await searchPage({
             query: params.query,
-            path: pathStr,
+            path: roots,
             cwd,
             allowTests: true,
             exact: params.exact || false,
             json: false,
             maxTokens: maxTokensPerPage,
-            session: sessionId,
+            session: scanSession,
             timeout: 60,
           });
 
           pageCount++;
 
-          // Check if we got results
-          if (!pageResult || pageResult.trim().length === 0) {
-            break;
+          if (!pageResult?.trim()) {
+            if (!allResults) return 'ERROR: SearchAll error: Empty response. Retry the search.';
+            return allResults + '\n\n[Warning: Empty search response. Results may be incomplete. Retry the search.]';
           }
 
-          // Check for "All results retrieved" or "No results found" signals
-          if (pageResult.includes('All results retrieved') ||
-              pageResult.includes('No results found') ||
-              pageResult.includes('No matching code blocks found')) {
-            // Include this final page if it has content beyond the message
-            if (pageResult.trim().length > 50) {
-              allResults += (allResults ? '\n\n' : '') + pageResult;
-            }
-            break;
+          // A failed session read can replay the last page without a diagnostic.
+          if (pageResult === previousPage) {
+            return allResults + '\n\n[Warning: Search repeated a page. Results may be incomplete. Check the session cache and retry.]';
           }
-
+          previousPage = pageResult;
           allResults += (allResults ? '\n\n' : '') + pageResult;
+
+          if (cacheFailed) {
+            return allResults + '\n\n[Warning: Unable to save search progress. Results may be incomplete. Check the session cache and retry.]';
+          }
+
+          // The continuation hint quotes "All results retrieved". Match a
+          // standalone terminal status, never the hint or numbered source.
+          const hasResults = /^Found [1-9]\d* search results?$/m.test(pageResult);
+          const exhausted = /^(?:✓ )?All results retrieved(?:\.| for this query\..*)?$/m.test(pageResult);
+          const empty = /^No (?:results|matching code blocks) found\.?$/m.test(pageResult);
+          // Project configuration can set max_results to zero even for a valid page budget.
+          const zeroLimit = /^The result limit is zero\. Set --max-results to 1 or higher to see matches\.$/m.test(pageResult);
+          const limited = /^Matches skipped by search limits\. No matching code blocks found within budget\.$/m.test(pageResult);
+          if (!hasResults && (exhausted || empty || limited || zeroLimit)) {
+            return allResults;
+          }
         }
 
-        if (pageCount >= maxPages) {
-          allResults += `\n\n[Warning: Reached maximum page limit (${maxPages}). Some results may be omitted.]`;
-        }
-
-        return allResults || 'No results found.';
+        return `${allResults}\n\n[Warning: Reached maximum page limit (${maxPages}). Some results may be omitted.]`;
       } catch (e) {
-        return `SearchAll error: ${e.message}`;
+        if (allResults) {
+          return allResults + '\n\n[Warning: A later search request failed. Results may be incomplete. Retry the search.]';
+        }
+        return `ERROR: SearchAll error: ${e.message}`;
       }
     },
   };
@@ -198,7 +207,7 @@ function buildToolImplementations(configOptions, planSessionId) {
           allowTests: params.allow_tests ?? true,
         });
       } catch (e) {
-        return `Query error: ${e.message}`;
+        return `ERROR: Query error: ${e.message}`;
       }
     },
   };
@@ -207,16 +216,27 @@ function buildToolImplementations(configOptions, planSessionId) {
     execute: async (params) => {
       try {
         if (!params.targets && !params.input_content) {
-          return 'Extract error: no file path provided. Usage: extract("path/to/file.md")';
+          return 'ERROR: Extract error: no file path provided. Usage: extract("path/to/file.md")';
+        }
+        const literal = params.exact_lines || params.bounded_lines;
+        // An unquoted plan argument can be one file with spaces. Honor explicit
+        // quoting and range lists without splitting that existing call form.
+        let files;
+        if (params.targets) {
+          files = literal || /(?:^\s*|[\\/])["']/.test(params.targets)
+            ? parseTargets(params.targets, literal)
+            : [params.targets];
         }
         return await extract({
-          files: params.targets ? [params.targets] : undefined,
-          content: params.input_content || undefined,
+          files,
+          exactLines: params.exact_lines,
+          boundedLines: params.bounded_lines,
+          content: literal ? params.input_content : params.input_content || undefined,
           cwd,
           allowTests: params.allow_tests ?? true,
         });
       } catch (e) {
-        return `Extract error: ${e.message}`;
+        return `ERROR: Extract error: ${e.message}`;
       }
     },
   };
@@ -232,7 +252,7 @@ function buildToolImplementations(configOptions, planSessionId) {
         files.sort();
         return files;
       } catch (e) {
-        return `listFiles error: ${e.message}`;
+        return `ERROR: listFiles error: ${e.message}`;
       }
     },
   };
@@ -438,9 +458,9 @@ ${lastError}
 
 RULES REMINDER:
 - search(query) is KEYWORD SEARCH — pass a search query, NOT a filename. Use extract(filepath) to read file contents.
-- search(query, path) — the path argument must be a STRING, not an object. Use field.file_path, not field.
-- search() returns up to 20K tokens by default. Use search(query, path, {maxTokens: null}) for unlimited, or searchAll(query) to auto-paginate ALL results.
-- search(), searchAll(), query(), extract(), listFiles(), bash() all return STRINGS, not arrays.
+- search(query, path) — the path argument must be a STRING, not an object. Use field.file_path. Separate multiple paths with commas and double-quote paths containing commas.
+- search() uses an approximate 20K token budget by default. Setting maxTokens to null keeps the default. searchAll() pages up to maxPages (default 50). Large blocks may be skipped. Check warnings and use extract() for a known file or symbol.
+- search(), searchAll(), query(), extract() and bash() return strings. listFiles() returns an array of paths on success.
 - Use chunk(stringData) to split a string into an array of chunks.
 - Use map(array, fn) only with arrays. Do NOT pass strings to map().
 - Do NOT use .map(), .forEach(), .filter(), .join() — use for..of loops instead.
@@ -645,7 +665,7 @@ function formatSuccess(result, description, attempt, outputBuffer) {
 export function getExecutePlanToolDefinition(availableFunctions = []) {
   const funcList = availableFunctions.length > 0
     ? availableFunctions.join(', ')
-    : 'search, query, extract, LLM, map, chunk, batch, listFiles, bash, log, range, flatten, unique, groupBy, parseJSON, storeSet, storeGet, storeAppend, storeKeys, storeGetAll, output';
+    : 'search, searchAll, query, extract, LLM, map, chunk, batch, listFiles, bash, log, range, flatten, unique, groupBy, parseJSON, storeSet, storeGet, storeAppend, storeKeys, storeGetAll, output';
 
   return `## execute_plan
 Description: Execute a JavaScript DSL program to orchestrate tool calls. Use for batch processing, large data analysis, and multi-step workflows where intermediate data is large.
@@ -788,8 +808,8 @@ return table;
 ${funcList}
 
 **Return types — IMPORTANT:**
-- \`search(query)\` → **keyword search** — pass a search query (e.g. "error handling"), NOT a filename. Returns a **string** (matching code snippets, up to 20K tokens by default). Use \`{maxTokens: null}\` for unlimited.
-- \`searchAll(query)\` → **exhaustive keyword search** — auto-paginates to retrieve ALL matching results. Returns a **string** (all matching code snippets concatenated). Use for bulk analysis.
+- \`search(query)\` → **keyword search** — pass a search query (e.g. "error handling"), NOT a filename. Returns a **string**. search() uses an approximate 20K token budget by default. Setting maxTokens to null keeps the default.
+- \`searchAll(query)\` → returns a **string**. searchAll() pages up to maxPages (default 50). Large blocks may be skipped. Check warnings and use extract() for a known file or symbol.
 - \`query(pattern)\` → **AST search** — pass a tree-sitter pattern. Returns a **string** (matching code elements).
 - \`extract(targets)\` → **read file contents** — pass a file path like "src/main.js" or "src/main.js:42". Use this to read specific files found by listFiles(). Returns a **string**.
 - \`listFiles(pattern)\` → **list files** — pass a glob pattern like "**/*.md". Returns an **array** of file path strings. Use directly with \`for (const f of listFiles("**/*.md"))\`.

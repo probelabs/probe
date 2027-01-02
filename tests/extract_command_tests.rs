@@ -253,6 +253,10 @@ fn test_format_and_print_extraction_results() {
         matched_lines: None,
         tokenized_content: None,
         lsp_info: None,
+        context_role: None,
+        owner_resolution: None,
+        deferred_reads: Default::default(),
+        call_site: None,
         parent_context: None,
     };
 
@@ -667,6 +671,73 @@ fn test() {
 }
 
 #[test]
+fn explicit_ranges_keep_requested_lines_when_ast_blocks_cover_only_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invoice.py");
+    let source = "def invoice(number):\n    number += 1\n    return number * 2";
+    fs::write(&path, source).unwrap();
+
+    let lines: Vec<_> = source.lines().collect();
+    for (start, end, allow_tests) in [(1, 2, true), (2, 3, true), (1, 3, false), (0, 99, false)] {
+        let result = process_file_for_extraction(
+            &path,
+            Some(start),
+            Some(end),
+            None,
+            allow_tests,
+            0,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let (first, last) = result.lines;
+        assert!(first <= start.max(1) && last >= end.min(3));
+        assert_eq!(result.code, lines[first - 1..last].join("\n"));
+    }
+}
+
+#[test]
+fn explicit_ranges_preserve_test_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("billing.rs");
+    let source = "fn bill() -> i32 {\n    55\n}\n\n#[test]\nfn test_bill() {\n    assert_eq!(bill(), 55);\n}";
+    fs::write(&path, source).unwrap();
+
+    for allow_tests in [false, true] {
+        let result = process_file_for_extraction(
+            &path,
+            Some(1),
+            Some(8),
+            None,
+            allow_tests,
+            0,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(result.code.contains("fn bill()"));
+        assert_eq!(result.code.contains("fn test_bill()"), allow_tests);
+    }
+}
+
+#[test]
+fn empty_files_have_no_selectable_lines() {
+    use probe_code::extract::process_file_for_extraction_multi;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty.py");
+    fs::write(&path, "").unwrap();
+    for end in [None, Some(2)] {
+        let hits =
+            process_file_for_extraction_multi(&path, Some(1), end, None, true, 0, None, false)
+                .unwrap();
+        assert!(hits.is_empty());
+    }
+}
+
+#[test]
 fn test_process_file_for_extraction_with_range() {
     // Create a temporary file for testing
     let temp_dir = tempfile::tempdir().unwrap();
@@ -780,18 +851,14 @@ struct Point {
     println!("Current directory: {:?}", std::env::current_dir().unwrap());
     println!("File path: {file_path:?}");
 
-    // Get the project root directory (where Cargo.toml is)
-    let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    println!("Project directory: {project_dir:?}");
-
-    // Run the extract command using the probe test binary from the project directory
+    // Run the extract command from the project directory
     let output = Command::new(env!("CARGO_BIN_EXE_probe"))
         .args([
             "extract",
             file_path.to_string_lossy().as_ref(),
             "--allow-tests", // Add this flag to ensure test files are included
         ])
-        .current_dir(&project_dir) // Ensure we're in the project directory
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 
@@ -815,9 +882,6 @@ struct Point {
     // Note: We don't check for "struct Point" here anymore since the extract command
     // might only extract the function and not the struct depending on the AST parsing
 
-    // Get the project root directory (where Cargo.toml is)
-    let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Run with a line number
     let output = Command::new(env!("CARGO_BIN_EXE_probe"))
         .args([
@@ -825,7 +889,7 @@ struct Point {
             &format!("{}:3", file_path.to_string_lossy()),
             "--allow-tests", // Add this flag to ensure test files are included
         ])
-        .current_dir(&project_dir) // Ensure we're in the project directory
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 
@@ -838,9 +902,6 @@ struct Point {
     assert!(stdout.contains("fn main()"));
     assert!(stdout.contains("Hello, world!"));
 
-    // Get the project root directory (where Cargo.toml is)
-    let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Run with a different format
     let output = Command::new(env!("CARGO_BIN_EXE_probe"))
         .args([
@@ -850,7 +911,7 @@ struct Point {
             "markdown",
             "--allow-tests", // Add this flag to ensure test files are included
         ])
-        .current_dir(&project_dir) // Ensure we're in the project directory
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 
@@ -861,9 +922,6 @@ struct Point {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("## File:"));
 
-    // Get the project root directory (where Cargo.toml is)
-    let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Run with a line range
     let output = Command::new(env!("CARGO_BIN_EXE_probe"))
         .args([
@@ -871,7 +929,7 @@ struct Point {
             &format!("{}:2-7", file_path.to_string_lossy()),
             "--allow-tests", // Add this flag to ensure test files are included
         ])
-        .current_dir(&project_dir) // Ensure we're in the project directory
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 
@@ -986,9 +1044,6 @@ fn main() {
         "Ampersands should be properly escaped in JSON"
     );
 
-    // Get the project root directory (where Cargo.toml is)
-    let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Run with a line number and JSON format
     let output = Command::new(env!("CARGO_BIN_EXE_probe"))
         .args([
@@ -998,7 +1053,7 @@ fn main() {
             "json",
             "--allow-tests", // Add this flag to ensure test files are included
         ])
-        .current_dir(&project_dir) // Ensure we're in the project directory
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 
@@ -1335,6 +1390,7 @@ fn main() {
             "xml",
             "--allow-tests", // Add this flag to ensure test files are included
         ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 
@@ -1413,9 +1469,6 @@ fn main() {
         );
     }
 
-    // Get the project root directory (where Cargo.toml is)
-    let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Run with a line number and XML format
     let output = Command::new(env!("CARGO_BIN_EXE_probe"))
         .args([
@@ -1425,7 +1478,7 @@ fn main() {
             "xml",
             "--allow-tests", // Add this flag to ensure test files are included
         ])
-        .current_dir(&project_dir) // Ensure we're in the project directory
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("Failed to execute command");
 

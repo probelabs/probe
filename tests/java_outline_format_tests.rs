@@ -352,7 +352,7 @@ public class LargeFunctionTest {
     let ctx = TestContext::new();
     let output = ctx.run_probe(&[
         "search",
-        "largeFunction",
+        "largeFunctionWithGaps",
         test_file.to_str().unwrap(),
         "--format",
         "outline",
@@ -456,59 +456,33 @@ public class KeywordHighlightingTest {
 
     fs::write(&test_file, content)?;
 
+    // Language keywords can be stop words in ranked search. Check literal
+    // source lines so a match in the CLI header or help text cannot pass.
     let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "public",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--allow-tests",
-    ])?;
-
-    // Verify Java keywords are highlighted/preserved in outline format
-    assert!(
-        output.contains("public"),
-        "Missing 'public' keyword in outline - output: {}",
-        output
-    );
-    assert!(
-        output.contains("class") || output.contains("interface"),
-        "Missing class/interface keywords in outline - output: {}",
-        output
-    );
-
-    // Test with different keyword searches
-    let abstract_output = ctx.run_probe(&[
-        "search",
-        "abstract",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--allow-tests",
-    ])?;
-
-    assert!(
-        abstract_output.contains("abstract"),
-        "Missing 'abstract' keyword highlighting - output: {}",
-        abstract_output
-    );
-
-    // Test with control flow keywords
-    let if_output = ctx.run_probe(&[
-        "search",
-        "if",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-        "--allow-tests",
-    ])?;
-
-    assert!(
-        if_output.contains("if"),
-        "Missing 'if' keyword in control flow outline - output: {}",
-        if_output
-    );
+    for (keyword, expected) in [
+        ("public", "public class KeywordHighlightingTest {"),
+        (
+            "abstract",
+            "public abstract class AbstractProcessor implements Runnable {",
+        ),
+        ("if", "if (flag) {"),
+    ] {
+        let output = ctx.run_probe(&[
+            "search",
+            keyword,
+            test_file.to_str().unwrap(),
+            "--format",
+            "outline",
+            "--allow-tests",
+            "--exact",
+        ])?;
+        assert!(
+            output.lines().any(|line| line
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+                == expected),
+            "Missing source for {keyword} in {output}"
+        );
+    }
 
     Ok(())
 }
@@ -599,7 +573,7 @@ public class ArrayCollectionTruncationTest {
     let ctx = TestContext::new();
     let output = ctx.run_probe(&[
         "search",
-        "LARGE_INT_ARRAY",
+        "LARGE_INT_ARRAY OR List",
         test_file.to_str().unwrap(),
         "--format",
         "outline",
@@ -608,7 +582,7 @@ public class ArrayCollectionTruncationTest {
 
     // Verify arrays/collections are shown in outline
     assert!(
-        output.contains("LARGE_INT_ARRAY") || output.contains("int[]"),
+        output.contains("int[] LARGE_INT_ARRAY"),
         "Missing array declaration in outline - output: {}",
         output
     );
@@ -621,7 +595,7 @@ public class ArrayCollectionTruncationTest {
     );
 
     assert!(
-        output.contains("public") && output.contains("List"),
+        output.contains("public List<"),
         "Missing 'public' keyword and 'List' type with collections - output: {}",
         output
     );
@@ -637,7 +611,7 @@ public class ArrayCollectionTruncationTest {
     ])?;
 
     assert!(
-        list_output.contains("List"),
+        list_output.contains("List<"),
         "Missing 'List' keyword in collection search - output: {}",
         list_output
     );
@@ -653,7 +627,7 @@ public class ArrayCollectionTruncationTest {
     ])?;
 
     assert!(
-        map_output.contains("Map"),
+        map_output.contains("Map<"),
         "Missing 'Map' keyword in collection search - output: {}",
         map_output
     );
@@ -825,7 +799,7 @@ public class ModernJavaProcessor {
     let ctx = TestContext::new();
     let output = ctx.run_probe(&[
         "search",
-        "Shape",
+        "Shape OR Person OR stream",
         test_file.to_str().unwrap(),
         "--format",
         "outline",
@@ -834,16 +808,14 @@ public class ModernJavaProcessor {
 
     // Test sealed class detection
     assert!(
-        output.contains("sealed") || output.contains("Shape"),
+        output.contains("sealed class Shape"),
         "Missing sealed class in outline - output: {}",
         output
     );
 
     // Test modern features are recognized
     assert!(
-        output.contains("Optional")
-            || output.contains("CompletableFuture")
-            || output.contains("stream"),
+        output.contains("record Person(") && output.contains(".stream()"),
         "Missing modern Java features in outline - output: {}",
         output
     );
@@ -859,7 +831,7 @@ public class ModernJavaProcessor {
     ])?;
 
     assert!(
-        record_output.contains("record"),
+        record_output.contains("public record "),
         "Missing 'record' keyword search in outline - output: {}",
         record_output
     );
@@ -875,7 +847,7 @@ public class ModernJavaProcessor {
     ])?;
 
     assert!(
-        sealed_output.contains("sealed"),
+        sealed_output.contains("sealed class Shape"),
         "Missing 'sealed' keyword search in outline - output: {}",
         sealed_output
     );
@@ -891,7 +863,7 @@ public class ModernJavaProcessor {
     ])?;
 
     assert!(
-        stream_output.contains("stream"),
+        stream_output.contains(".stream()"),
         "Missing 'stream' keyword in modern features outline - output: {}",
         stream_output
     );
@@ -1326,7 +1298,7 @@ public class NestedControlFlowTest {
     let ctx = TestContext::new();
     let output = ctx.run_probe(&[
         "search",
-        "processComplexData",
+        "processComplexData OR processWithExceptionHandling",
         test_file.to_str().unwrap(),
         "--format",
         "outline",
@@ -1335,14 +1307,14 @@ public class NestedControlFlowTest {
 
     // Verify nested control flow structures are shown
     assert!(
-        output.contains("for") || output.contains("if") || output.contains("switch"),
+        output.contains("for (") || output.contains("if (") || output.contains("switch ("),
         "Missing nested control flow keywords in outline - output: {}",
         output
     );
 
     // Verify exception handling structures
     assert!(
-        output.contains("try") || output.contains("catch") || output.contains("finally"),
+        output.contains("try {") || output.contains("catch (") || output.contains("finally {"),
         "Missing exception handling keywords in outline - output: {}",
         output
     );
@@ -1369,7 +1341,7 @@ public class NestedControlFlowTest {
     ])?;
 
     assert!(
-        switch_output.contains("switch"),
+        switch_output.contains("switch ("),
         "Missing 'switch' keyword in nested control flow outline - output: {}",
         switch_output
     );
@@ -1601,8 +1573,7 @@ public class FunctionSizeTest {
     // Verify the outline shows function structure appropriately
     assert!(
         small_output.contains("public static") && large_output.contains("public static"),
-        "Missing access modifiers in function outline - output: {}",
-        format!("{small_output}\n{large_output}")
+        "Missing access modifiers in function outline - output: {small_output}\n{large_output}"
     );
 
     Ok(())

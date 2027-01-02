@@ -55,7 +55,7 @@ impl LanguageImpl for JavaLanguage {
                             let annotation_text = annotation.utf8_text(source).unwrap_or("");
                             if annotation_text.contains("@Test") {
                                 if debug_mode {
-                                    println!("DEBUG: Test node detected (Java): @Test method");
+                                    eprintln!("DEBUG: Test node detected (Java): @Test method");
                                 }
                                 return true;
                             }

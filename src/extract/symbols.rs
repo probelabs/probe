@@ -14,8 +14,8 @@ use crate::language::{factory::get_language_impl, get_pooled_parser, return_pool
 
 /// Maximum nesting depth for recursive symbol collection.
 /// Prevents excessive output and stack depth for deeply nested structures.
-/// Depth 3 covers: module → class/impl → method, which handles all common patterns.
-const MAX_SYMBOL_DEPTH: usize = 3;
+/// Namespaces and modules can nest several levels before a class.
+const MAX_SYMBOL_DEPTH: usize = 8;
 
 /// A node in the symbol tree.
 #[derive(Debug, Clone, Serialize)]
@@ -64,28 +64,29 @@ pub fn extract_symbols_with_options(path: &Path, options: &SymbolOptions) -> Res
 
     let extension = crate::language::factory::effective_extension(path, content.lines().next());
 
-    let language_impl = get_language_impl(extension);
     let user_text_extension = matches_text_extension(extension, &options.text_extensions);
     let automatic_text_extension = is_standard_text_extension(extension);
     if user_text_extension || (!options.strict && automatic_text_extension) {
         return Ok(extract_plain_text_symbols(path, &content));
     }
-    if language_impl.is_none() {
+
+    let (extension, header) = crate::language::tree_cache::extraction_header(extension, &content)?;
+    let Some(language_impl) = get_language_impl(extension) else {
         if options.strict {
             return Err(anyhow::anyhow!("Unsupported file extension: {}", extension));
         }
         return Ok(extract_plain_text_symbols(path, &content));
-    }
+    };
 
-    let language_impl = language_impl.expect("checked language implementation presence");
-
-    let mut parser = get_pooled_parser(extension)
-        .map_err(|_| anyhow::anyhow!("Failed to get parser for extension: {}", extension))?;
-
-    let tree = parser
-        .parse(&content, None)
-        .ok_or_else(|| anyhow::anyhow!("Failed to parse file: {:?}", path))?;
-
+    let tree = if let Some(tree) = header {
+        tree
+    } else {
+        let mut parser = get_pooled_parser(extension)
+            .map_err(|_| anyhow::anyhow!("Failed to get parser for extension: {}", extension))?;
+        let tree = parser.parse(&content, None);
+        return_pooled_parser(extension, parser);
+        tree.ok_or_else(|| anyhow::anyhow!("Failed to parse file: {:?}", path))?
+    };
     let root = tree.root_node();
     let source = content.as_bytes();
 
@@ -99,8 +100,6 @@ pub fn extract_symbols_with_options(path: &Path, options: &SymbolOptions) -> Res
     if is_c_like_extension(extension) {
         merge_recovered_c_like_functions(&mut symbols, source);
     }
-
-    return_pooled_parser(extension, parser);
 
     Ok(FileSymbols {
         file: path.to_string_lossy().to_string(),
@@ -154,7 +153,12 @@ pub(crate) fn matches_text_extension(extension: &str, text_extensions: &[String]
 fn is_container_node(kind: &str) -> bool {
     matches!(
         kind,
-        "impl_item"
+        "class"
+            | "module"
+            | "namespace_definition"
+            | "class_specifier"
+            | "struct_specifier"
+            | "impl_item"
             | "trait_item"
             | "mod_item"
             | "class_declaration"
@@ -162,7 +166,6 @@ fn is_container_node(kind: &str) -> bool {
             | "interface_declaration"
             | "namespace_declaration"
             | "module_declaration"
-            | "module"
             | "contract_declaration"
             | "library_declaration"
             | "class_def"
@@ -171,7 +174,6 @@ fn is_container_node(kind: &str) -> bool {
             | "enum_def"
             | "lib_def"
             | "union_def"
-            | "class"
             | "instance"
             | "class_declarations"
             | "instance_declarations"
@@ -206,7 +208,25 @@ fn collect_symbols(
             continue;
         }
 
-        if lang.is_symbol_node(&child) {
+        // An export wrapper is not the exported symbol. Descend only
+        // when it owns a declaration, never into default expressions.
+        if child.kind() == "export_statement"
+            && child
+                .child_by_field_name("declaration")
+                .is_some_and(|decl| lang.is_symbol_node(&decl))
+        {
+            symbols.extend(collect_symbols(&child, source, lang, allow_tests, depth));
+            continue;
+        }
+        if child.kind() == "template_declaration" && depth < MAX_SYMBOL_DEPTH {
+            symbols.extend(collect_symbols(
+                &child,
+                source,
+                lang,
+                allow_tests,
+                depth + 1,
+            ));
+        } else if lang.is_symbol_node(&child) {
             let semantic_child = semantic_symbol_node(&child, lang, source).unwrap_or(child);
             let signature = if let Some(signature) = lang.get_symbol_signature(&child, source) {
                 signature
@@ -320,6 +340,9 @@ fn collect_children_symbols(
 
 /// Extract a symbol name from an AST node.
 fn extract_symbol_name(node: &Node, source: &[u8]) -> String {
+    if let Some((_, name)) = super::symbol_finder::method_name(*node, source) {
+        return name.to_string();
+    }
     if node.kind() == "function_definition" {
         if let Some(name) = extract_c_like_function_name(node, source) {
             return name;
@@ -461,7 +484,10 @@ pub(crate) struct RecoveredCLikeFunction {
 }
 
 pub(crate) fn is_c_like_extension(extension: &str) -> bool {
-    matches!(extension, "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hxx")
+    matches!(
+        extension,
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"
+    )
 }
 
 fn merge_recovered_c_like_functions(symbols: &mut Vec<SymbolNode>, source: &[u8]) {
@@ -1054,6 +1080,31 @@ int set_acl(void)
             "missing set_acl, got: {:?}",
             names
         );
+    }
+
+    #[test]
+    fn symbols_include_ruby_members_and_exported_declarations() {
+        let ruby = create_temp_file(
+            "module M\n  class C\n    def self.build; end\n    def [](k); end\n  end\nend",
+            "rb",
+        );
+        let result = extract_symbols(ruby.path(), false).unwrap();
+        let methods = &result.symbols[0].children[0].children;
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].name, "build");
+        assert_eq!(methods[0].kind, "method");
+        assert_eq!(methods[1].name, "[]");
+        for ext in ["js", "ts"] {
+            let file = create_temp_file(
+                "export function run() {}\nexport default class Box { open() {} }",
+                ext,
+            );
+            let list = extract_symbols(file.path(), false).unwrap().symbols;
+            assert_eq!(list[0].name, "run");
+            assert_eq!(list[0].kind, "function");
+            assert_eq!(list[1].name, "Box");
+            assert_eq!(list[1].children[0].name, "open");
+        }
     }
 
     #[test]

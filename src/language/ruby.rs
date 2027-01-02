@@ -168,7 +168,7 @@ impl LanguageImpl for RubyLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("test_") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Ruby): test_ method");
+                            eprintln!("DEBUG: Test node detected (Ruby): test_ method");
                         }
                         return true;
                     }
@@ -182,7 +182,7 @@ impl LanguageImpl for RubyLanguage {
                     if name == "describe" || name == "it" || name == "context" || name == "specify"
                     {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Ruby): {name} block");
+                            eprintln!("DEBUG: Test node detected (Ruby): {name} block");
                         }
                         return true;
                     }

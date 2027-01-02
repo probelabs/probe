@@ -137,12 +137,15 @@ The Probe MCP server provides the following tools:
 
 ### search_code
 
-Search code in a specified directory using Elasticsearch-like query syntax with session-based caching.
+With `probe mcp`, omit `session` for a fresh search. For the next page, repeat the same query and path with the returned `session` ID. Sending `nextPage` alone starts a fresh search. When a result points to a specific definition, use `extract_code` to read it.
+
+Direct MCP search defaults to 20 results and approximately 8,000 code tokens per page. Set `maxResults` and `maxTokens` independently. A zero result limit preserves the session. Use a positive integer token budget. Large blocks may be skipped and the response also contains metadata.
 
 ```json
 {
   "path": "/path/to/your/project",
   "query": "authentication flow",
+  "maxResults": 40,
   "maxTokens": 20000
 }
 ```
@@ -176,24 +179,23 @@ Pattern syntax:
 
 ### extract_code
 
-Extract code blocks from files based on file paths and optional line numbers.
+Use `extract_code` after a search to read a function or class. Pass the absolute project root in `path` and select files by line number or symbol. For example, a tool call can request a JSON response.
 
 ```json
 {
   "path": "/path/to/your/project",
-  "files": ["/path/to/your/project/src/main.rs:42"],
-  "prompt": "engineer",
-  "instructions": "Explain this function"
+  "files": ["src/main.rs:42"],
+  "format": "json"
 }
 ```
 
-The extract_code tool supports the following parameters:
-- `path`: The base directory to search in
-- `files`: Array of file paths to extract from (can include line numbers with colon, e.g., "file.rs:42")
-- `prompt`: Optional system prompt template for LLM models ("engineer", "architect", or path to file)
-- `instructions`: Optional user instructions for LLM models
-- `contextLines`: Number of context lines to include (default: 0)
-- `format`: Output format (default: "json")
+With `probe mcp`, omitting `format` returns XML, as in earlier releases. The server's `--format` option controls search responses only. Both `extract_code` and the legacy `extract` alias accept `xml`, `markdown`, `plain` and `json`. For programmatic use, request JSON, check `isError` and decode the text once. The separate `probe agent --mcp` server retains its own XML response.
+
+**XML clients.** The usage footer now appears in an XML comment after the root. Read the token count from `summary/total_tokens`. An XML parser joins adjacent CDATA sections when the source contains `]]>`. Clients that split raw text on the old footer or CDATA ending should use an XML parser.
+
+Use paths relative to `path` or absolute paths. For a known definition, try `src/table.cpp#Table::get`. If several overloads share a name, select a returned start line with `src/table.cpp:42`. Test files are included by default. Set `allowTests` to `false` to exclude them. For a text fallback, `contextLines` adds nearby lines and defaults to zero. Set `timeout` in seconds to bound the native extraction. Omission or zero leaves it unbounded.
+
+Explicit extraction can return files listed in `.gitignore`. Built-in path exclusions still apply. The legacy `noGitignore` field has no effect on extraction.
 
 ### symbols_code
 

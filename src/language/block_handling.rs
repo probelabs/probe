@@ -13,7 +13,7 @@ pub fn merge_code_blocks(
 
             if block.start_row <= last.end_row + threshold {
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Merging blocks: {} ({}-{}) with {} ({}-{})",
                         last.node_type,
                         last.start_row + 1,
@@ -34,12 +34,12 @@ pub fn merge_code_blocks(
     }
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: After merging: {len} blocks",
             len = merged_blocks.len()
         );
         for (i, block) in merged_blocks.iter().enumerate() {
-            println!(
+            eprintln!(
                 "DEBUG:   Block {}: type={}, lines={}-{}",
                 i + 1,
                 block.node_type,

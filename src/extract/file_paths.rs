@@ -127,7 +127,7 @@ pub fn extract_file_paths_from_git_diff(text: &str, allow_tests: bool) -> Vec<Fi
             let is_test = is_test_file(file_path);
             if !is_ignored_by_gitignore(file_path) && (allow_tests || !is_test) {
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "[DEBUG] Adding file with {} changed lines: {file_path:?}",
                         changed_lines.len()
                     );
@@ -147,9 +147,9 @@ pub fn extract_file_paths_from_git_diff(text: &str, allow_tests: bool) -> Vec<Fi
                 processed_files.insert(file_path.to_string_lossy().to_string());
             } else if debug_mode {
                 if is_ignored_by_gitignore(file_path) {
-                    println!("[DEBUG] Skipping ignored file: {file_path:?}");
+                    eprintln!("[DEBUG] Skipping ignored file: {file_path:?}");
                 } else if !allow_tests && is_test {
-                    println!("[DEBUG] Skipping test file: {file_path:?}");
+                    eprintln!("[DEBUG] Skipping test file: {file_path:?}");
                 }
             }
         }
@@ -180,7 +180,7 @@ pub fn extract_file_paths_from_git_diff(text: &str, allow_tests: bool) -> Vec<Fi
             current_file_lines = HashSet::new(); // Reset lines for the new file
 
             if debug_mode {
-                println!("[DEBUG] Found file in git diff: {file_path:?}");
+                eprintln!("[DEBUG] Found file in git diff: {file_path:?}");
             }
 
             i += 1;
@@ -197,7 +197,7 @@ pub fn extract_file_paths_from_git_diff(text: &str, allow_tests: bool) -> Vec<Fi
                     .unwrap_or(1);
 
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "[DEBUG] Found hunk for file {file_path:?}: parsing for actual changed lines"
                     );
                 }
@@ -220,7 +220,7 @@ pub fn extract_file_paths_from_git_diff(text: &str, allow_tests: bool) -> Vec<Fi
                     if hunk_line.starts_with('+') && !hunk_line.starts_with("+++") {
                         // This is an added/modified line in the new version
                         if debug_mode {
-                            println!("[DEBUG] Found changed line at {current_line}: {hunk_line}");
+                            eprintln!("[DEBUG] Found changed line at {current_line}: {hunk_line}");
                         }
                         current_file_lines.insert(current_line);
                     }
@@ -267,7 +267,7 @@ pub fn extract_file_paths_from_git_diff(text: &str, allow_tests: bool) -> Vec<Fi
 /// - Optional line numbers after a colon (e.g., file.rs:10)
 /// - Optional line ranges after a colon (e.g., file.rs:1-60)
 /// - File paths with line and column numbers (e.g., file.rs:10:42)
-/// - File paths with symbol references (e.g., file.rs#function_name)
+/// - Ranges with diagnostic columns (e.g., file.rs:10:4-12:8)
 /// - File paths with symbol references (e.g., file.rs#function_name)
 /// - Paths can be wrapped in backticks, single quotes, or double quotes
 ///
@@ -352,19 +352,20 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
     let text = &preprocessed_text;
 
     if debug_mode {
-        println!("[DEBUG] Original text length: {}", text.len());
-        println!("[DEBUG] Preprocessed text: {text:?}");
+        eprintln!("[DEBUG] Original text length: {}", text.len());
+        eprintln!("[DEBUG] Preprocessed text: {text:?}");
     }
 
-    // First, try to match file paths with symbol references (e.g., file.rs#function_name)
-    // Allow more flexible word boundaries including after punctuation and symbols
+    // Each qualifier needs a following identifier. A sentence-ending dot or
+    // colon is punctuation, not part of the selector.
     let file_symbol_regex =
-        Regex::new(r"(?:^|[\s\r\n\*\(\)\[\]\{\}<>:;,!?])([a-zA-Z0-9_\-./\*\{\}]+\.[a-zA-Z0-9]+)#([a-zA-Z0-9_]+)")
+        Regex::new(r"(?:^|[\s\r\n\*\(\)\[\]\{\}<>:;,!?])([a-zA-Z0-9_\-./\*\{\}]+\.[a-zA-Z0-9]+)#(\w+(?:(?:\.|::|\\)\w+)*)")
             .unwrap();
 
     for cap in file_symbol_regex.captures_iter(text) {
-        let file_path = cap.get(1).unwrap().as_str();
-        let symbol = cap.get(2).unwrap().as_str();
+        let offset = cap.get(1).unwrap().start();
+        let file_path = &cap[1];
+        let symbol = normalize_symbol(&cap[2]);
 
         // We don't skip symbol references for the same file path
         // This allows multiple symbols from the same file to be extracted
@@ -381,12 +382,12 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                         let path_str = entry.to_string_lossy().to_string();
                         processed_paths.insert(path_str.clone());
                         // Pass the symbol name directly instead of using environment variables
-                        results.push((entry, None, None, Some(symbol.to_string()), None));
+                        results.push((offset, (entry, None, None, Some(symbol.clone()), None)));
                     } else if debug_mode {
                         if is_ignored_by_gitignore(&entry) {
-                            println!("DEBUG: Skipping ignored file: {entry:?}");
+                            eprintln!("DEBUG: Skipping ignored file: {entry:?}");
                         } else if !allow_tests && is_test {
-                            println!("DEBUG: Skipping test file: {entry:?}");
+                            eprintln!("DEBUG: Skipping test file: {entry:?}");
                         }
                     }
                 }
@@ -399,18 +400,18 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                     if !is_ignored_by_gitignore(&resolved_path) && (allow_tests || !is_test) {
                         processed_paths.insert(file_path.to_string());
                         // Pass the symbol name directly instead of using environment variables
-                        results.push((resolved_path, None, None, Some(symbol.to_string()), None));
+                        results.push((offset, (resolved_path, None, None, Some(symbol), None)));
                     } else if debug_mode {
                         if is_ignored_by_gitignore(&resolved_path) {
-                            println!("DEBUG: Skipping ignored file: {file_path:?}");
+                            eprintln!("DEBUG: Skipping ignored file: {file_path:?}");
                         } else if !allow_tests && is_test {
-                            println!("DEBUG: Skipping test file: {file_path:?}");
+                            eprintln!("DEBUG: Skipping test file: {file_path:?}");
                         }
                     }
                 }
                 Err(err) => {
                     if debug_mode {
-                        println!("DEBUG: Failed to resolve path '{file_path}': {err}");
+                        eprintln!("DEBUG: Failed to resolve path '{file_path}': {err}");
                     }
 
                     // Fall back to the original path
@@ -419,12 +420,12 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                     if !is_ignored_by_gitignore(&path) && (allow_tests || !is_test) {
                         processed_paths.insert(file_path.to_string());
                         // Pass the symbol name directly instead of using environment variables
-                        results.push((path, None, None, Some(symbol.to_string()), None));
+                        results.push((offset, (path, None, None, Some(symbol), None)));
                     } else if debug_mode {
                         if is_ignored_by_gitignore(&path) {
-                            println!("DEBUG: Skipping ignored file: {file_path:?}");
+                            eprintln!("DEBUG: Skipping ignored file: {file_path:?}");
                         } else if !allow_tests && is_test {
-                            println!("DEBUG: Skipping test file: {file_path:?}");
+                            eprintln!("DEBUG: Skipping test file: {file_path:?}");
                         }
                     }
                 }
@@ -432,160 +433,54 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
         }
     }
 
-    // Next, try to match file paths with line ranges (e.g., file.rs:1-60)
-    // Allow more flexible word boundaries including after punctuation and symbols
-    let file_range_regex = Regex::new(
-        r"(?:^|[\s\r\n\*\(\)\[\]\{\}<>:;,!?])([a-zA-Z0-9_\-./\*\{\}]+\.[a-zA-Z0-9]+):(\d+)-(\d+)",
+    // Consume the entire location in one pass so a range never also yields
+    // its first line. Diagnostic columns do not change the requested line.
+    let location_regex = Regex::new(
+        r"(?:^|[\s\r\n\*\(\)\[\]\{\}<>:;,!?])([a-zA-Z0-9_\-./\*\{\}]+\.[a-zA-Z0-9]+):(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?",
     )
     .unwrap();
-
-    for cap in file_range_regex.captures_iter(text) {
-        let file_path = cap.get(1).unwrap().as_str();
-
-        // Skip if we've already processed this path with a symbol reference
-        if processed_paths.contains(file_path) {
+    let mut seen_spans = HashSet::new();
+    for cap in location_regex.captures_iter(text) {
+        let offset = cap.get(1).unwrap().start();
+        let file_path = &cap[1];
+        // Only the bare-path pass should skip a previously mentioned file.
+        // Even an overflowing line number must not turn into a whole-file read.
+        processed_paths.insert(file_path.to_owned());
+        let Ok(start) = cap[2].parse::<usize>() else {
             continue;
-        }
+        };
+        let Ok(end) = cap.get(3).map(|m| m.as_str().parse::<usize>()).transpose() else {
+            continue;
+        };
 
-        let start_line = cap.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
-        let end_line = cap.get(3).and_then(|m| m.as_str().parse::<usize>().ok());
-
-        if let (Some(start), Some(end)) = (start_line, end_line) {
-            // Handle glob pattern
-            if file_path.contains('*') || file_path.contains('{') {
-                if let Ok(paths) = glob(file_path) {
-                    for entry in paths.flatten() {
-                        // Check if the file should be ignored or is a test file
-                        let is_test = is_test_file(&entry);
-                        let should_include =
-                            !is_ignored_by_gitignore(&entry) && (allow_tests || !is_test);
-                        if should_include {
-                            processed_paths.insert(entry.to_string_lossy().to_string());
-                            results.push((entry, Some(start), Some(end), None, None));
-                        } else if debug_mode {
-                            if is_ignored_by_gitignore(&entry) {
-                                println!("DEBUG: Skipping ignored file: {entry:?}");
-                            } else if !allow_tests && is_test {
-                                println!("DEBUG: Skipping test file: {entry:?}");
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Check if the path needs special resolution
-                match resolve_path(file_path) {
-                    Ok(resolved_path) => {
-                        let is_test = is_test_file(&resolved_path);
-                        if !is_ignored_by_gitignore(&resolved_path) && (allow_tests || !is_test) {
-                            processed_paths.insert(file_path.to_string());
-                            results.push((resolved_path, Some(start), Some(end), None, None));
-                        } else if debug_mode {
-                            if is_ignored_by_gitignore(&resolved_path) {
-                                println!("DEBUG: Skipping ignored file: {file_path:?}");
-                            } else if !allow_tests && is_test {
-                                println!("DEBUG: Skipping test file: {file_path:?}");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if debug_mode {
-                            println!("DEBUG: Failed to resolve path '{file_path}': {err}");
-                        }
-
-                        // Fall back to the original path
-                        let path = PathBuf::from(file_path);
-                        let is_test = is_test_file(&path);
-                        if !is_ignored_by_gitignore(&path) && (allow_tests || !is_test) {
-                            processed_paths.insert(file_path.to_string());
-                            results.push((path, Some(start), Some(end), None, None));
-                        } else if debug_mode {
-                            if is_ignored_by_gitignore(&path) {
-                                println!("DEBUG: Skipping ignored file: {file_path:?}");
-                            } else if !allow_tests && is_test {
-                                println!("DEBUG: Skipping test file: {file_path:?}");
-                            }
-                        }
-                    }
-                }
+        let mut add_span = |path: PathBuf| {
+            if !seen_spans.insert((path.clone(), start, end)) {
+                return;
             }
-        }
-    }
+            if is_ignored_by_gitignore(&path) || (!allow_tests && is_test_file(&path)) {
+                if debug_mode {
+                    eprintln!("DEBUG: Skipping ignored or excluded file: {path:?}");
+                }
+                return;
+            }
+            processed_paths.insert(path.to_string_lossy().into_owned());
+            results.push((offset, (path, Some(start), end, None, None)));
+        };
 
-    // Then, try to match file paths with single line numbers (and optional column numbers)
-    // Allow more flexible word boundaries including after punctuation and symbols
-    let file_line_regex =
-        Regex::new(r"(?:^|[\s\r\n\*\(\)\[\]\{\}<>:;,!?])([a-zA-Z0-9_\-./\*\{\}]+\.[a-zA-Z0-9]+):(\d+)(?::\d+)?")
-            .unwrap();
-
-    for cap in file_line_regex.captures_iter(text) {
-        let file_path = cap.get(1).unwrap().as_str();
-
-        // Skip if we've already processed this path with a symbol reference or line range
-        if processed_paths.contains(file_path) {
-            continue;
-        }
-
-        let line_num = cap.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
-
-        // Handle glob pattern
         if file_path.contains('*') || file_path.contains('{') {
             if let Ok(paths) = glob(file_path) {
                 for entry in paths.flatten() {
-                    let path_str = entry.to_string_lossy().to_string();
-                    if !processed_paths.contains(&path_str) {
-                        // Check if the file should be ignored or is a test file
-                        let is_test = is_test_file(&entry);
-                        let should_include =
-                            !is_ignored_by_gitignore(&entry) && (allow_tests || !is_test);
-                        if should_include {
-                            processed_paths.insert(path_str);
-                            results.push((entry, line_num, None, None, None));
-                        } else if debug_mode {
-                            if is_ignored_by_gitignore(&entry) {
-                                println!("DEBUG: Skipping ignored file: {entry:?}");
-                            } else if !allow_tests && is_test {
-                                println!("DEBUG: Skipping test file: {entry:?}");
-                            }
-                        }
-                    }
+                    add_span(entry);
                 }
             }
         } else {
-            // Check if the path needs special resolution
-            match resolve_path(file_path) {
-                Ok(path) => {
-                    let is_test = is_test_file(&path);
-                    if !is_ignored_by_gitignore(&path) && (allow_tests || !is_test) {
-                        processed_paths.insert(file_path.to_string());
-                        results.push((path, line_num, None, None, None));
-                    } else if debug_mode {
-                        if is_ignored_by_gitignore(&path) {
-                            println!("DEBUG: Skipping ignored file: {file_path:?}");
-                        } else if !allow_tests && is_test {
-                            println!("DEBUG: Skipping test file: {file_path:?}");
-                        }
-                    }
+            let path = resolve_path(file_path).unwrap_or_else(|err| {
+                if debug_mode {
+                    eprintln!("DEBUG: Failed to resolve path '{file_path}': {err}");
                 }
-                Err(err) => {
-                    if debug_mode {
-                        println!("DEBUG: Failed to resolve path '{file_path}': {err}");
-                    }
-
-                    // Fall back to the original path
-                    let path = PathBuf::from(file_path);
-                    let is_test = is_test_file(&path);
-                    if !is_ignored_by_gitignore(&path) && (allow_tests || !is_test) {
-                        processed_paths.insert(file_path.to_string());
-                        results.push((path, line_num, None, None, None));
-                    } else if debug_mode {
-                        if is_ignored_by_gitignore(&path) {
-                            println!("DEBUG: Skipping ignored file: {file_path:?}");
-                        } else if !allow_tests && is_test {
-                            println!("DEBUG: Skipping test file: {file_path:?}");
-                        }
-                    }
-                }
-            }
+                PathBuf::from(file_path)
+            });
+            add_span(path);
         }
     }
 
@@ -599,6 +494,7 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
             .unwrap();
 
     for cap in simple_file_regex.captures_iter(text) {
+        let offset = cap.get(2).unwrap().start();
         // Combine the optional drive letter (group 1) with the path (group 2)
         let drive = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         let path_part = cap.get(2).unwrap().as_str();
@@ -606,7 +502,7 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
         let file_path = file_path.as_str();
 
         if debug_mode {
-            println!("DEBUG: simple_file_regex matched: '{file_path}'");
+            eprintln!("DEBUG: simple_file_regex matched: '{file_path}'");
         }
 
         // Skip if we've already processed this path with a symbol, line number, or range
@@ -623,12 +519,12 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                                 !is_ignored_by_gitignore(&entry) && (allow_tests || !is_test);
                             if should_include {
                                 processed_paths.insert(path_str);
-                                results.push((entry, None, None, None, None));
+                                results.push((offset, (entry, None, None, None, None)));
                             } else if debug_mode {
                                 if is_ignored_by_gitignore(&entry) {
-                                    println!("DEBUG: Skipping ignored file: {entry:?}");
+                                    eprintln!("DEBUG: Skipping ignored file: {entry:?}");
                                 } else if !allow_tests && is_test {
-                                    println!("DEBUG: Skipping test file: {entry:?}");
+                                    eprintln!("DEBUG: Skipping test file: {entry:?}");
                                 }
                             }
                         }
@@ -637,7 +533,7 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
             } else {
                 // Check if the path needs special resolution
                 if debug_mode {
-                    println!("DEBUG: Attempting to resolve path: '{file_path}'");
+                    eprintln!("DEBUG: Attempting to resolve path: '{file_path}'");
                 }
                 match resolve_path(file_path) {
                     Ok(path) => {
@@ -659,7 +555,7 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                             // Apply our file path validation
                             if !is_likely_file_path(file_path) {
                                 if debug_mode {
-                                    println!("DEBUG: Skipping '{file_path}' - appears to be a code construct, not a file path");
+                                    eprintln!("DEBUG: Skipping '{file_path}' - appears to be a code construct, not a file path");
                                 }
                                 continue;
                             }
@@ -670,7 +566,7 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                                 && !file_path.contains('\\')
                             {
                                 if debug_mode {
-                                    println!("DEBUG: Skipping non-existent path that doesn't look like a file: {file_path:?}");
+                                    eprintln!("DEBUG: Skipping non-existent path that doesn't look like a file: {file_path:?}");
                                 }
                                 continue;
                             }
@@ -678,19 +574,19 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
 
                         let is_test = is_test_file(&path);
                         if !is_ignored_by_gitignore(&path) && (allow_tests || !is_test) {
-                            results.push((path, None, None, None, None));
+                            results.push((offset, (path, None, None, None, None)));
                             processed_paths.insert(file_path.to_string());
                         } else if debug_mode {
                             if is_ignored_by_gitignore(&path) {
-                                println!("DEBUG: Skipping ignored file: {file_path:?}");
+                                eprintln!("DEBUG: Skipping ignored file: {file_path:?}");
                             } else if !allow_tests && is_test {
-                                println!("DEBUG: Skipping test file: {file_path:?}");
+                                eprintln!("DEBUG: Skipping test file: {file_path:?}");
                             }
                         }
                     }
                     Err(err) => {
                         if debug_mode {
-                            println!("DEBUG: Failed to resolve path '{file_path}': {err}");
+                            eprintln!("DEBUG: Failed to resolve path '{file_path}': {err}");
                         }
 
                         // Fall back to the original path, but validate it first
@@ -702,20 +598,20 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
                             {
                                 let is_test = is_test_file(&path);
                                 if !is_ignored_by_gitignore(&path) && (allow_tests || !is_test) {
-                                    results.push((path, None, None, None, None));
+                                    results.push((offset, (path, None, None, None, None)));
                                     processed_paths.insert(file_path.to_string());
                                 } else if debug_mode {
                                     if is_ignored_by_gitignore(&path) {
-                                        println!("DEBUG: Skipping ignored file: {file_path:?}");
+                                        eprintln!("DEBUG: Skipping ignored file: {file_path:?}");
                                     } else if !allow_tests && is_test {
-                                        println!("DEBUG: Skipping test file: {file_path:?}");
+                                        eprintln!("DEBUG: Skipping test file: {file_path:?}");
                                     }
                                 }
                             } else if debug_mode {
-                                println!("DEBUG: Skipping non-existent path that doesn't look like a file: {file_path:?}");
+                                eprintln!("DEBUG: Skipping non-existent path that doesn't look like a file: {file_path:?}");
                             }
                         } else if debug_mode {
-                            println!("DEBUG: Skipping '{file_path}' - appears to be a code construct, not a file path");
+                            eprintln!("DEBUG: Skipping '{file_path}' - appears to be a code construct, not a file path");
                         }
                     }
                 }
@@ -723,7 +619,14 @@ pub fn extract_file_paths_from_text(text: &str, allow_tests: bool) -> Vec<FilePa
         }
     }
 
-    results
+    // Parse bare paths last so explicit targets take precedence. Restore
+    // mention order across passes, retaining expansion order within a glob.
+    results.sort_by_key(|(offset, _)| *offset);
+    results.into_iter().map(|(_, target)| target).collect()
+}
+
+fn normalize_symbol(symbol: &str) -> String {
+    symbol.replace("::", ".").replace('\\', ".")
 }
 
 /// Parse a file path with optional line number or range (e.g., "file.rs:10" or "file.rs:1-60")
@@ -754,7 +657,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
     // PHP: \ -> . (e.g., "App\Service\User" -> "App.Service.User")
     let cleaned_input = if let Some(hash_pos) = cleaned_input.find('#') {
         let (file_part, symbol_part) = cleaned_input.split_at(hash_pos + 1);
-        let converted_symbol = symbol_part.replace("::", ".").replace("\\", ".");
+        let converted_symbol = normalize_symbol(symbol_part);
         format!("{}{}", &file_part[..hash_pos + 1], converted_symbol)
     } else {
         // No symbol part, just replace :: (but not \ to avoid breaking Windows paths)
@@ -792,14 +695,14 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
             match resolve_path(file_part) {
                 Ok(resolved_path) => {
                     let is_test = is_test_file(&resolved_path);
-                    if allow_tests || !is_test {
+                    if !is_ignored_by_gitignore(&resolved_path) && (allow_tests || !is_test) {
                         // Symbol can be a simple name or a dot-separated path (e.g., "Class.method")
                         results.push((resolved_path, None, None, Some(symbol.to_string()), None));
                     }
                 }
                 Err(err) => {
                     if std::env::var("PROBE_DEBUG").unwrap_or_default() == "1" {
-                        println!("DEBUG: Failed to resolve path '{file_part}': {err}");
+                        eprintln!("DEBUG: Failed to resolve path '{file_part}': {err}");
                     }
 
                     // Fall back to the original path if it exists
@@ -810,7 +713,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                             results.push((path, None, None, Some(symbol.to_string()), None));
                         }
                     } else if debug_mode {
-                        println!("DEBUG: Path does not exist: {file_part}");
+                        eprintln!("DEBUG: Path does not exist: {file_part}");
                     }
                 }
             }
@@ -851,7 +754,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                 }
                 Err(err) => {
                     if debug_mode {
-                        println!("DEBUG: Failed to resolve path '{file_part}': {err}");
+                        eprintln!("DEBUG: Failed to resolve path '{file_part}': {err}");
                     }
 
                     // Fall back to the original path
@@ -865,8 +768,22 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
             return results;
         }
 
-        // Check if it's a range (contains a hyphen)
-        if let Some((start_str, end_str)) = line_spec.split_once('-') {
+        // A diagnostic may also include columns on each endpoint. Ignore
+        // the columns, retaining the entire line span just as stdin does.
+        let range = line_spec.split_once('-').or_else(|| {
+            let (_, tail) = rest.split_once(':')?;
+            let (column, end) = tail.split_once('-')?;
+            let end = end.split(':').next()?;
+            if column.is_empty()
+                || !column.bytes().all(|b| b.is_ascii_digit())
+                || end.is_empty()
+                || !end.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            Some((line_spec, end))
+        });
+        if let Some((start_str, end_str)) = range {
             let start_num = start_str.parse::<usize>().ok();
             let end_num = end_str.parse::<usize>().ok();
 
@@ -923,7 +840,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                             }
                             Err(err) => {
                                 if std::env::var("PROBE_DEBUG").unwrap_or_default() == "1" {
-                                    println!("DEBUG: Failed to resolve path '{file_part}': {err}");
+                                    eprintln!("DEBUG: Failed to resolve path '{file_part}': {err}");
                                 }
 
                                 // Fall back to the original path if it exists
@@ -933,7 +850,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                                         results.push((path, Some(start), Some(end), None, None));
                                     }
                                 } else if debug_mode {
-                                    println!("DEBUG: Path does not exist: {file_part}");
+                                    eprintln!("DEBUG: Path does not exist: {file_part}");
                                 }
                             }
                         }
@@ -997,7 +914,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                             }
                             Err(err) => {
                                 if std::env::var("PROBE_DEBUG").unwrap_or_default() == "1" {
-                                    println!("DEBUG: Failed to resolve path '{file_part}': {err}");
+                                    eprintln!("DEBUG: Failed to resolve path '{file_part}': {err}");
                                 }
 
                                 // Fall back to the original path if it exists
@@ -1017,7 +934,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                                         ));
                                     }
                                 } else if debug_mode {
-                                    println!("DEBUG: Path does not exist: {file_part}");
+                                    eprintln!("DEBUG: Path does not exist: {file_part}");
                                 }
                             }
                         }
@@ -1062,7 +979,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                     Err(err) => {
                         // If resolution fails, log the error and try with the original path
                         if debug_mode {
-                            println!("DEBUG: Failed to resolve path '{cleaned_input}': {err}");
+                            eprintln!("DEBUG: Failed to resolve path '{cleaned_input}': {err}");
                         }
 
                         // Fall back to the original path if it exists
@@ -1072,7 +989,7 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
                                 results.push((path, None, None, None, None));
                             }
                         } else if debug_mode {
-                            println!("DEBUG: Path does not exist: {cleaned_input}");
+                            eprintln!("DEBUG: Path does not exist: {cleaned_input}");
                         }
                     }
                 }
@@ -1083,22 +1000,39 @@ pub fn parse_file_with_line(input: &str, allow_tests: bool) -> Vec<FilePathInfo>
     results
 }
 
-// Thread-local storage for the custom ignore patterns
+// File arguments, pasted text and diffs all use the same discovery
+// helpers. Restore the caller's policy even on an early return.
 thread_local! {
     static CUSTOM_IGNORES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NO_GITIGNORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Set custom ignore patterns for the current thread
-pub fn set_custom_ignores(patterns: &[String]) {
-    CUSTOM_IGNORES.with(|cell| {
-        let mut ignores = cell.borrow_mut();
-        ignores.clear();
-        ignores.extend(patterns.iter().cloned());
-    });
+pub(super) struct IgnoreScope {
+    patterns: Vec<String>,
+    no_gitignore: bool,
 }
 
-/// Check if a file should be ignored according to .gitignore rules
-fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
+impl IgnoreScope {
+    pub(super) fn enter(patterns: &[String], no_gitignore: bool) -> Self {
+        Self {
+            patterns: CUSTOM_IGNORES.replace(patterns.to_vec()),
+            no_gitignore: NO_GITIGNORE.replace(no_gitignore),
+        }
+    }
+}
+
+impl Drop for IgnoreScope {
+    fn drop(&mut self) {
+        CUSTOM_IGNORES.set(std::mem::take(&mut self.patterns));
+        NO_GITIGNORE.set(self.no_gitignore);
+    }
+}
+
+pub(super) fn is_ignored_by_gitignore(path: &std::path::Path) -> bool {
+    is_ignored_path(path, NO_GITIGNORE.get())
+}
+
+pub(super) fn is_ignored_path(path: &std::path::Path, no_gitignore: bool) -> bool {
     // Check if debug mode is enabled
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
@@ -1112,8 +1046,6 @@ fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
         "/node_modules/",
         "/vendor/",
         "/target/", // target directory (Rust)
-        "/dist/",
-        "/build/",
         "/.git/",
         "/.svn/",
         "/.hg/",
@@ -1127,8 +1059,6 @@ fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
         "node_modules/",
         "vendor/",
         "target/",
-        "dist/",
-        "build/",
         ".git/",
         ".svn/",
         ".hg/",
@@ -1137,18 +1067,37 @@ fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
         "__pycache__/",
     ];
 
-    // Get custom ignore patterns
-    let mut custom_patterns = Vec::new();
-    CUSTOM_IGNORES.with(|cell| {
-        let ignores = cell.borrow();
-        custom_patterns.extend(ignores.iter().cloned());
-    });
+    let custom_patterns = CUSTOM_IGNORES.with(|cell| cell.borrow().clone());
+    if path_str
+        .rsplit_once('/')
+        .is_some_and(|(dirs, _)| dirs.split('/').any(|s| matches!(s, "build" | "dist")))
+    {
+        let Ok(absolute) = std::path::absolute(path) else {
+            return true;
+        };
+        let Some(root) = crate::search::file_list_cache::packaged_source_root(&absolute) else {
+            return true;
+        };
+        // An absolute target may have been copied from an earlier search
+        // rooted at this package, while extract runs from its parent.
+        if let Ok(relative) = absolute.strip_prefix(root) {
+            if custom_patterns
+                .iter()
+                .any(|pattern| glob::Pattern::new(pattern).is_ok_and(|g| g.matches_path(relative)))
+            {
+                return true;
+            }
+        }
+        if super::ranges::package_ignored(&absolute, root, no_gitignore).unwrap_or(true) {
+            return true;
+        }
+    }
 
     // Check if the path contains any of the common ignore directory patterns
     for pattern in &common_directory_patterns {
         if path_str.contains(pattern) {
             if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: File {path:?} is ignored (contains directory pattern '{pattern}')"
                 );
             }
@@ -1160,7 +1109,7 @@ fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
     for pattern in &common_root_directory_patterns {
         if path_str.starts_with(pattern) {
             if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: File {path:?} is ignored (starts with directory pattern '{pattern}')"
                 );
             }
@@ -1180,7 +1129,7 @@ fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
         || path_lowercase.ends_with("/__pycache__")
     {
         if debug_mode {
-            println!("DEBUG: File {path:?} is ignored (ends with ignore directory)");
+            eprintln!("DEBUG: File {path:?} is ignored (ends with ignore directory)");
         }
         return true;
     }
@@ -1189,7 +1138,7 @@ fn is_ignored_by_gitignore(path: &PathBuf) -> bool {
     for pattern in &custom_patterns {
         if path_str.contains(pattern) {
             if debug_mode {
-                println!("DEBUG: File {path:?} is ignored (contains custom pattern '{pattern}')");
+                eprintln!("DEBUG: File {path:?} is ignored (contains custom pattern '{pattern}')");
             }
             return true;
         }
@@ -1320,6 +1269,128 @@ mod tests {
             .find(|(path, _, _, _, _)| path.to_string_lossy() == "tests/test.rs");
         assert!(test_result.is_some());
         assert_eq!(test_result.unwrap().3.as_ref().unwrap(), "test_func");
+    }
+
+    #[test]
+    fn stdin_preserves_distinct_locations_in_one_file() {
+        for (input, expected) in [
+            (
+                "core.go:78-79\ncore.go:275-276\ncore.go:78-79\n",
+                vec![(78, Some(79)), (275, Some(276))],
+            ),
+            (
+                "core.go:78\ncore.go:275\ncore.go:78:9\n",
+                vec![(78, None), (275, None)],
+            ),
+            (
+                "core.go:78:4, core.go:78-79, core.go:78-80, core.go:78",
+                vec![(78, None), (78, Some(79)), (78, Some(80))],
+            ),
+            (
+                "core.go:3:1-8:9, core.go:5:4-10:8, core.go:3-8",
+                vec![(3, Some(8)), (5, Some(10))],
+            ),
+        ] {
+            let paths = extract_file_paths_from_text(input, true);
+            let spans: Vec<_> = paths
+                .iter()
+                .map(|(path, start, end, _, _)| {
+                    assert_eq!(path, &PathBuf::from("core.go"));
+                    (start.unwrap(), *end)
+                })
+                .collect();
+            assert_eq!(spans, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn stdin_preserves_mention_order_across_bare_paths_spans_and_symbols() {
+        let text = "See **src/z.py:9:4**, then [handler](../src/a.py#Outer.Inner.run), \
+                    ~~src/m.rs~~ and src/z.py:3-5. Last: src/z.py#finish.";
+        assert_eq!(
+            extract_file_paths_from_text(text, true),
+            vec![
+                (PathBuf::from("src/z.py"), Some(9), None, None, None),
+                (
+                    PathBuf::from("../src/a.py"),
+                    None,
+                    None,
+                    Some("Outer.Inner.run".into()),
+                    None,
+                ),
+                (PathBuf::from("src/m.rs"), None, None, None, None),
+                (PathBuf::from("src/z.py"), Some(3), Some(5), None, None),
+                (
+                    PathBuf::from("src/z.py"),
+                    None,
+                    None,
+                    Some("finish".into()),
+                    None,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn stdin_qualified_symbols_match_positional_selectors() {
+        for target in [
+            "./src/main.rs#Thing::run",
+            "src/item.py#Outer.Item.load",
+            r"src/user.php#App\Services\User::find",
+        ] {
+            let input = format!("See {target}. Next step:");
+            let pasted = extract_file_paths_from_text(&input, true);
+            assert_eq!(pasted.len(), 1, "{target}");
+            assert_eq!(pasted, parse_file_with_line(target, true), "{target}");
+        }
+    }
+
+    #[test]
+    fn stdin_file_uri_keeps_the_qualified_selector_and_location_order() {
+        let text = "file:///src/z.py:9:4 and file:///src/z.py#Owner.run";
+        let paths = extract_file_paths_from_text(text, true);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].0, PathBuf::from("///src/z.py"));
+        assert_eq!(paths[0].0, paths[1].0);
+        assert_eq!(paths[0].1, Some(9));
+        assert_eq!(paths[1].3.as_deref(), Some("Owner.run"));
+    }
+
+    #[test]
+    fn stdin_keeps_explicit_targets_without_adding_bare_mentions() {
+        let input = "src/lib.rs and `src/lib.rs:4-6`, src/lib.rs#entry, src/lib.rs:8:3; \
+                     src/lib.rs, src/main.rs, src/main.rs. locals.nodes and each.value";
+        let paths = extract_file_paths_from_text(input, true);
+        assert_eq!(paths.len(), 4);
+        assert!(paths.contains(&(
+            PathBuf::from("src/lib.rs"),
+            None,
+            None,
+            Some("entry".into()),
+            None
+        )));
+        assert!(paths.contains(&(PathBuf::from("src/lib.rs"), Some(4), Some(6), None, None)));
+        assert!(paths.contains(&(PathBuf::from("src/lib.rs"), Some(8), None, None, None)));
+        assert!(paths.contains(&(PathBuf::from("src/main.rs"), None, None, None, None)));
+    }
+
+    #[test]
+    fn stdin_filters_ignored_and_test_paths_for_every_span() {
+        let input = "src/parser_test.go:9 src/parser_test.go:12-15 \
+                     vendor/lib.go:8 vendor/lib.go:10-11";
+        assert!(extract_file_paths_from_text(input, false).is_empty());
+        let paths = extract_file_paths_from_text(input, true);
+        assert_eq!(paths.len(), 2);
+        assert!(paths
+            .iter()
+            .all(|entry| entry.0 == PathBuf::from("src/parser_test.go")));
+    }
+
+    #[test]
+    fn stdin_does_not_expand_overflowing_locations_to_whole_files() {
+        let huge = format!("{}0", usize::MAX);
+        let input = format!("src/lib.rs:{huge} src/main.rs:5-{huge}");
+        assert!(extract_file_paths_from_text(&input, true).is_empty());
     }
 
     #[test]

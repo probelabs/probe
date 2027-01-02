@@ -1,6 +1,13 @@
-use glob::Pattern;
+use glob::{MatchOptions, Pattern};
 use std::collections::HashSet;
 use std::path::Path;
+
+fn path_options(require_literal_separator: bool) -> MatchOptions {
+    MatchOptions {
+        require_literal_separator,
+        ..MatchOptions::new()
+    }
+}
 
 /// Search filters extracted from query hints like file:, ext:, type:, etc.
 #[derive(Debug, Clone, Default)]
@@ -17,6 +24,8 @@ pub struct SearchFilters {
     pub languages: Vec<String>,
     /// Exact filenames (from filename: hints or auto-detected)
     pub exact_filenames: Vec<String>,
+    /// Each negated field independently excludes matching files.
+    pub exclusions: Vec<SearchFilters>,
 }
 
 impl SearchFilters {
@@ -33,6 +42,42 @@ impl SearchFilters {
             && self.dir_patterns.is_empty()
             && self.languages.is_empty()
             && self.exact_filenames.is_empty()
+            && self.exclusions.is_empty()
+    }
+
+    // Positive values of one field are alternatives. Only diagnose an
+    // impossible field if every alternative is unsupported. Do not echo
+    // untrusted query text or suggest broadening an intentional filter.
+    pub(super) fn unsupported_scope_hint(&self) -> Option<&'static str> {
+        if !self.file_types.is_empty()
+            && self
+                .file_types
+                .iter()
+                .all(|v| get_extensions_for_type(v).is_none())
+        {
+            return Some("No searchable files in this scope. Probe read `type:` as a file filter and recognized none of its values. Correct the file type or, for code examples, rephrase without the colon.");
+        }
+        if !self.languages.is_empty()
+            && self
+                .languages
+                .iter()
+                .all(|v| get_extensions_for_language(v).is_none())
+        {
+            return Some("No searchable files in this scope. Probe read `lang:` or `language:` as a file filter and recognized none of its values. Correct the language or, for code examples, rephrase without the colon.");
+        }
+        None
+    }
+
+    fn add_operand(&mut self, field: &str, values: Vec<String>, excluded: bool) {
+        if excluded {
+            let mut restriction = Self::new();
+            restriction.add_filter(field, values);
+            if !restriction.is_empty() {
+                self.exclusions.push(restriction);
+            }
+        } else {
+            self.add_filter(field, values);
+        }
     }
 
     /// Add a filter based on field name and values
@@ -96,7 +141,69 @@ impl SearchFilters {
 
     /// Check if a file path matches all active filters
     pub fn matches_file(&self, path: &Path) -> bool {
-        // Check exact filenames first (most specific)
+        self.matches_under(path, Path::new(""))
+    }
+
+    pub(super) fn matches_under(&self, path: &Path, root: &Path) -> bool {
+        if self.exclusions.iter().any(|f| f.matches_under(path, root)) {
+            return false;
+        }
+        // File and directory restrictions apply even to exact filename hits.
+        // Relative patterns must not depend on the checkout's parent directory.
+        let subject = |pattern: &str| {
+            if Path::new(pattern).is_absolute() {
+                path
+            } else {
+                match path.strip_prefix(root) {
+                    Ok(relative) if relative.as_os_str().is_empty() => {
+                        path.file_name().map(Path::new).unwrap_or(path)
+                    }
+                    Ok(relative) => relative,
+                    Err(_) => path,
+                }
+            }
+        };
+        if !self.file_patterns.is_empty()
+            && !self.file_patterns.iter().any(|pattern| {
+                let file = subject(pattern);
+                let glob = pattern.strip_prefix("./").unwrap_or(pattern);
+                // Bare *.py historically searches every directory. Once the
+                // caller specifies a directory, only ** may cross separators.
+                Pattern::new(glob).is_ok_and(|p| {
+                    p.matches_path_with(
+                        file,
+                        path_options(pattern.contains(std::path::is_separator)),
+                    )
+                })
+            })
+        {
+            return false;
+        }
+        if !self.dir_patterns.is_empty()
+            && !self.dir_patterns.iter().any(|pattern| {
+                let file = subject(pattern);
+                let glob = pattern
+                    .strip_prefix("./")
+                    .unwrap_or(pattern)
+                    .trim_end_matches(std::path::is_separator);
+                let anchored = pattern.contains(std::path::is_separator);
+                let Ok(compiled) = Pattern::new(glob) else {
+                    return false;
+                };
+                file.ancestors().skip(1).any(|dir| {
+                    if anchored {
+                        compiled.matches_path_with(dir, path_options(true))
+                    } else {
+                        dir.file_name()
+                            .is_some_and(|part| compiled.matches_path(Path::new(part)))
+                    }
+                })
+            })
+        {
+            return false;
+        }
+
+        // Exact filenames retain precedence over extension and type hints.
         if !self.exact_filenames.is_empty() {
             if let Some(filename) = path.file_name() {
                 let filename_str = filename.to_string_lossy();
@@ -119,45 +226,6 @@ impl SearchFilters {
                 }
             } else {
                 return false; // No extension, but extension filter specified
-            }
-        }
-
-        // Check file patterns (glob matching)
-        if !self.file_patterns.is_empty() {
-            let path_str = path.to_string_lossy();
-            let matches_pattern = self.file_patterns.iter().any(|pattern| {
-                match Pattern::new(pattern) {
-                    Ok(glob_pattern) => glob_pattern.matches(&path_str),
-                    Err(_) => {
-                        // If pattern is invalid, fall back to simple substring matching
-                        path_str.contains(pattern)
-                    }
-                }
-            });
-            if !matches_pattern {
-                return false;
-            }
-        }
-
-        // Check directory patterns
-        if !self.dir_patterns.is_empty() {
-            let _path_str = path.to_string_lossy();
-            let matches_dir = self.dir_patterns.iter().any(|pattern| {
-                // Check if any parent directory matches the pattern
-                if let Some(parent) = path.parent() {
-                    let parent_str = parent.to_string_lossy();
-                    match Pattern::new(pattern) {
-                        Ok(glob_pattern) => {
-                            glob_pattern.matches(&parent_str) || parent_str.contains(pattern)
-                        }
-                        Err(_) => parent_str.contains(pattern),
-                    }
-                } else {
-                    false
-                }
-            });
-            if !matches_dir {
-                return false;
             }
         }
 
@@ -247,12 +315,12 @@ fn simplify_ast(
             field: Some(field_name),
             keywords,
             required: _,
-            excluded: _,
+            excluded,
             exact: _,
             ..
         } if is_filter_field(&field_name) => {
             // This is a filter term - extract it and return None to remove from AST
-            filters.add_filter(&field_name, keywords);
+            filters.add_operand(&field_name, keywords, excluded);
             None
         }
         Expr::Term { .. } => {
@@ -300,7 +368,7 @@ fn simplify_ast_with_autodetect(
         } => {
             if is_filter_field(&field_name) {
                 // This is a filter term - extract it and return None to remove from AST
-                filters.add_filter(&field_name, keywords);
+                filters.add_operand(&field_name, keywords, excluded);
                 None
             } else {
                 // Not a recognized filter field - keep it
@@ -366,7 +434,7 @@ fn simplify_ast_with_autodetect(
 }
 
 /// Check if a field name is a recognized filter field
-fn is_filter_field(field_name: &str) -> bool {
+pub(super) fn is_filter_field(field_name: &str) -> bool {
     matches!(
         field_name.to_lowercase().as_str(),
         "file"
@@ -449,9 +517,14 @@ pub fn is_filename_like(term: &str) -> bool {
         return true;
     }
 
-    // Check for dotfiles (e.g., .gitignore, .env)
-    if term.starts_with('.') && !term.contains('/') && term.len() > 1 {
-        return true;
+    // A leading dot also begins member access. Only infer simple dotfile
+    // names so quoted calls and expressions stay in the content query.
+    // Explicit filename: operands bypass this heuristic.
+    if let Some(name) = term.strip_prefix('.') {
+        return name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
     }
 
     // Check for common filename patterns without extension
@@ -469,14 +542,17 @@ pub fn is_filename_like(term: &str) -> bool {
         "cargo.toml",
         "package.json",
     ];
-    if common_files
-        .iter()
-        .any(|f| term_lower == *f || term_lower.starts_with(f))
-    {
-        return true;
-    }
-
-    false
+    // A filename filter removes every other file before content matching.
+    // Keep variants like Dockerfile.dev and LICENSE-MIT, but never turn a
+    // longer identifier (license_key, readMessage) into a filename.
+    common_files.iter().any(|base| {
+        term_lower.strip_prefix(base).is_some_and(|rest| {
+            rest.is_empty()
+                || (rest.starts_with(['.', '-'])
+                    && rest.len() > 1
+                    && !rest.contains(char::is_whitespace))
+        })
+    })
 }
 
 /// Normalize language names to standard forms
@@ -502,27 +578,19 @@ fn normalize_language_name(lang: &str) -> String {
 fn get_extensions_for_type(file_type: &str) -> Option<HashSet<String>> {
     let mut extensions = HashSet::new();
 
+    use crate::language::extensions::{JAVASCRIPT, PYTHON, TYPESCRIPT};
     match file_type.to_lowercase().as_str() {
-        "rust" => {
+        "rust" | "rs" => {
             extensions.insert("rs".to_string());
         }
-        "js" | "javascript" => {
-            extensions.insert("js".to_string());
-            extensions.insert("jsx".to_string());
-            extensions.insert("mjs".to_string());
-            extensions.insert("cjs".to_string());
-        }
-        "ts" | "typescript" => {
-            extensions.insert("ts".to_string());
-            extensions.insert("tsx".to_string());
-        }
-        "python" | "py" => {
-            extensions.insert("py".to_string());
-            extensions.insert("pyi".to_string());
-            extensions.insert("pyw".to_string());
-        }
+        "js" | "javascript" => extensions.extend(JAVASCRIPT.iter().copied().map(String::from)),
+        "ts" | "typescript" => extensions.extend(TYPESCRIPT.iter().copied().map(String::from)),
+        "python" | "py" => extensions.extend(PYTHON.iter().copied().map(String::from)),
         "java" => {
             extensions.insert("java".to_string());
+        }
+        "csharp" | "cs" => {
+            extensions.insert("cs".to_string());
         }
         "c" => {
             extensions.insert("c".to_string());
@@ -758,18 +826,43 @@ mod tests {
         // Dotfiles
         assert!(is_filename_like(".gitignore"));
         assert!(is_filename_like(".env"));
+        assert!(is_filename_like(".editorconfig"));
+        assert!(is_filename_like(".env.local-dev"));
+        assert!(!is_filename_like(".read("));
+        assert!(!is_filename_like(".items[0]"));
 
         // Common files without extensions
         assert!(is_filename_like("Makefile"));
         assert!(is_filename_like("Dockerfile"));
         assert!(is_filename_like("README"));
+        assert!(is_filename_like("Dockerfile.dev"));
+        assert!(is_filename_like("LICENSE-MIT"));
 
         // Not filenames
         assert!(!is_filename_like("error"));
         assert!(!is_filename_like("function"));
         assert!(!is_filename_like("search term"));
+        assert!(!is_filename_like("license_key"));
+        assert!(!is_filename_like("readMessage"));
+        assert!(!is_filename_like("noticeable"));
+        assert!(!is_filename_like("license key"));
         assert!(!is_filename_like(""));
         assert!(!is_filename_like("   "));
+    }
+
+    #[test]
+    fn exact_identifiers_are_not_implicit_file_filters() {
+        use crate::search::elastic_query::parse_query;
+        for (query, exact) in [
+            ("license_key", true),
+            (r#""readMessage""#, false),
+            (r#"Where is "license_key" validated?"#, false),
+        ] {
+            let ast = parse_query(query, exact).unwrap();
+            let (filters, expr) = SearchFilters::extract_and_simplify_with_autodetect(ast.clone());
+            assert!(filters.is_empty(), "{query}");
+            assert_eq!(expr, Some(ast));
+        }
     }
 
     #[test]
@@ -787,12 +880,11 @@ mod tests {
     fn test_filename_filter_integration_with_ast() {
         use crate::search::elastic_query::parse_query;
 
-        // Test explicit filename: directive with quoted term to prevent tokenization
+        // A quoted filename is a single filter value.
         let ast = parse_query("filename:\"SWE_TASK.txt\"", false).unwrap();
         let (filters, simplified) = SearchFilters::extract_and_simplify_with_autodetect(ast);
 
         // The filename directive should extract the filename
-        // Note: Without quotes, parser splits on _ into multiple keywords
         assert!(!filters.exact_filenames.is_empty());
         assert!(simplified.is_none()); // Filter was extracted, no content search
 

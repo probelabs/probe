@@ -242,9 +242,10 @@ fn extract_symbol_info(
         "declaration_command" => ("declaration", vec!["variable_name", "identifier"]),
 
         // QML (tree-sitter-qmljs)
-        "ui_object_definition" | "ui_object_definition_binding" => {
-            ("object", vec!["identifier", "nested_identifier", "type_identifier"])
-        }
+        "ui_object_definition" | "ui_object_definition_binding" => (
+            "object",
+            vec!["identifier", "nested_identifier", "type_identifier"],
+        ),
         "ui_inline_component" => ("component", vec!["identifier"]),
         "ui_property" => ("property", vec!["identifier"]),
         "ui_signal" => ("signal", vec!["identifier"]),

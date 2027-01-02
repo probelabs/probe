@@ -257,7 +257,7 @@ impl LanguageImpl for HtmlLanguage {
             let tag_name = self
                 .get_tag_name(node)
                 .unwrap_or_else(|| node.kind().to_string());
-            println!(
+            eprintln!(
                 "DEBUG: HTML acceptable parent: {} ({}) at lines {}-{}",
                 tag_name,
                 node.kind(),
@@ -275,7 +275,7 @@ impl LanguageImpl for HtmlLanguage {
         // Check for test-related attributes
         if self.has_test_attributes(node, source) {
             if debug_mode {
-                println!("DEBUG: Test node detected (HTML): test-related attributes");
+                eprintln!("DEBUG: Test node detected (HTML): test-related attributes");
             }
             return true;
         }
@@ -285,7 +285,7 @@ impl LanguageImpl for HtmlLanguage {
             && self.has_test_content(node, source)
         {
             if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: Test node detected (HTML): test-related {}",
                     node.kind()
                 );
@@ -296,7 +296,7 @@ impl LanguageImpl for HtmlLanguage {
         // Check for test-related script or style content (for regular elements)
         if self.is_test_script_or_style(node, source) {
             if debug_mode {
-                println!("DEBUG: Test node detected (HTML): test-related script/style");
+                eprintln!("DEBUG: Test node detected (HTML): test-related script/style");
             }
             return true;
         }
@@ -313,7 +313,7 @@ impl LanguageImpl for HtmlLanguage {
                 ) && self.has_test_content(node, source)
                 {
                     if debug_mode {
-                        println!(
+                        eprintln!(
                             "DEBUG: Test node detected (HTML): test-related content in {}",
                             tag_name
                         );

@@ -54,7 +54,7 @@ impl LanguageImpl for GoLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("Test") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Go): Test function");
+                            eprintln!("DEBUG: Test node detected (Go): Test function");
                         }
                         return true;
                     }
@@ -205,7 +205,7 @@ impl LanguageImpl for GoLanguage {
         let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Finding parent function for {node_kind}",
                 node_kind = node.kind()
             );
@@ -216,7 +216,7 @@ impl LanguageImpl for GoLanguage {
         while let Some(parent) = current.parent() {
             if parent.kind() == "function_declaration" || parent.kind() == "method_declaration" {
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Found parent function: {parent_kind}",
                         parent_kind = parent.kind()
                     );
@@ -227,7 +227,7 @@ impl LanguageImpl for GoLanguage {
         }
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: No parent function found for {node_kind}",
                 node_kind = node.kind()
             );

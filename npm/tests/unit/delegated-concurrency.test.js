@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
 
-jest.unstable_mockModule(new URL('../../src/search.js', import.meta.url).pathname, () => ({ search: async () => 'fixture data' }));
+jest.unstable_mockModule(new URL('../../src/search.js', import.meta.url).pathname, () => ({
+  search: async () => 'fixture data',
+  searchPage: async () => ({ text: 'fixture data', cacheFailed: false })
+}));
 const { ProbeAgent } = await import('../../src/agent/ProbeAgent.js');
 const { createTools } = await import('../../src/agent/tools.js');
 

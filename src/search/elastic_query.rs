@@ -169,7 +169,7 @@ impl Expr {
                 self.check_all_required_terms_present(matched_terms, term_indices);
             if !all_required_terms_present {
                 if debug_mode {
-                    println!("DEBUG: Query failed - required terms missing");
+                    eprintln!("DEBUG: Query failed - required terms missing");
                 }
                 return false;
             }
@@ -248,7 +248,7 @@ impl Expr {
                     has_required_anywhere,
                 );
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: AND => left={}, right={}, result={}",
                         lval,
                         rval,
@@ -272,7 +272,7 @@ impl Expr {
                 );
 
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: OR => left={}, right={}, result={}",
                         lval,
                         rval,
@@ -404,7 +404,7 @@ impl Expr {
             }
             let required_terms = collect_required(self);
             if debug_mode && !required_terms.is_empty() {
-                println!("DEBUG: Required terms (ignoring negatives): {required_terms:?}");
+                eprintln!("DEBUG: Required terms (ignoring negatives): {required_terms:?}");
             }
             // Pre-compute lowercase required terms to avoid repeated allocations
             let lowercase_required: Vec<String> =
@@ -415,7 +415,7 @@ impl Expr {
                 if let Some(&idx) = term_indices.get(lowercase_term) {
                     if !matched_terms.contains(&idx) {
                         if debug_mode {
-                            println!("DEBUG: Missing required term '{original_term}' (idx={idx})");
+                            eprintln!("DEBUG: Missing required term '{original_term}' (idx={idx})");
                         }
                         return false;
                     }
@@ -430,10 +430,10 @@ impl Expr {
         let has_required_anywhere = self.has_required_term();
 
         if debug_mode {
-            println!("DEBUG: Evaluating => {self:?}");
-            println!("DEBUG: matched_terms => {matched_terms:?}");
-            println!("DEBUG: term_indices => {term_indices:?}");
-            println!("DEBUG: Expression has_required_anywhere? {has_required_anywhere}");
+            eprintln!("DEBUG: Evaluating => {self:?}");
+            eprintln!("DEBUG: matched_terms => {matched_terms:?}");
+            eprintln!("DEBUG: term_indices => {term_indices:?}");
+            eprintln!("DEBUG: Expression has_required_anywhere? {has_required_anywhere}");
         }
 
         // Delegate final checks to our helper, which references has_required_anywhere
@@ -538,10 +538,96 @@ fn make_term(
     }
 }
 
+// In a prose question a spaced infix sign inside a Markdown code span
+// belongs to the example. Treating the next word as a mandatory or
+// excluded operand can eliminate even an exact symbol match. Keep the
+// original spelling for the session, explicit prefixes and quoted text.
+fn inline_arithmetic(query: &str) -> Option<String> {
+    if !query.trim_end().ends_with('?')
+        || !query.contains(['+', '-'])
+        || !query.contains('`')
+        || query.contains(['"', '\\'])
+        || query.contains("``")
+        || query.matches('`').count() % 2 != 0
+    {
+        return None;
+    }
+    let mut result = None;
+    let mut offset = 0;
+    for (i, part) in query.split('`').enumerate() {
+        if i % 2 == 1 && !part.contains(['\r', '\n']) {
+            for (at, sign) in part.match_indices(['+', '-']) {
+                let left = &part[..at];
+                let right = &part[at + sign.len()..];
+                if left.ends_with(char::is_whitespace)
+                    && right.starts_with(char::is_whitespace)
+                    && left
+                        .trim_end()
+                        .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | ')' | ']'))
+                    && right
+                        .trim_start()
+                        .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '('))
+                {
+                    let pos = offset + at;
+                    result
+                        .get_or_insert_with(|| query.to_owned())
+                        .replace_range(pos..pos + 1, " ");
+                }
+            }
+        }
+        offset += part.len() + 1;
+    }
+    result
+}
+
+// A quoted term prefixed with + or - is a content constraint. A quoted
+// field operand belongs to its field, not to filename autodetection.
+fn scope_operands(tokens: &[Token]) -> Result<(bool, bool), ParseError> {
+    let mut field = false;
+    let mut inferred = false;
+    let mut previous: Option<&Token> = None;
+    for (i, token) in tokens.iter().enumerate() {
+        match (previous, token) {
+            (Some(Token::Ident(name)), Token::Colon) if super::filters::is_filter_field(name) => {
+                // A quoted empty string is a real operand in code
+                // examples. A missing operand or empty list is not.
+                let present = match tokens.get(i + 1) {
+                    Some(Token::QuotedString(value)) if value.is_empty() => true,
+                    Some(Token::Ident(value) | Token::QuotedString(value)) => {
+                        value.split(',').any(|part| !part.trim().is_empty())
+                    }
+                    _ => false,
+                };
+                if !present {
+                    return Err(ParseError::Generic("Expected a file filter operand".into()));
+                }
+                field = true
+            }
+            (Some(Token::Plus | Token::Minus | Token::Colon), _) => {}
+            (_, Token::QuotedString(value)) if super::filters::is_filename_like(value) => {
+                inferred = true
+            }
+            _ => {}
+        }
+        previous = Some(token);
+    }
+    Ok((field, inferred))
+}
+
 /// Tokenize input string into a vector of tokens
+#[cfg(test)]
 fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
-    let mut chars = input.chars().peekable();
     let mut tokens = Vec::new();
+    tokenize_into(input, false, &mut tokens)?;
+    Ok(tokens)
+}
+
+fn tokenize_into(
+    input: &str,
+    long_options: bool,
+    tokens: &mut Vec<Token>,
+) -> Result<(), ParseError> {
+    let mut chars = input.chars().peekable();
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     while let Some(&ch) = chars.peek() {
@@ -554,20 +640,89 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 chars.next();
             }
             '-' => {
-                tokens.push(Token::Minus);
                 chars.next();
+                // A long option in a command example is one operand. Two
+                // unary exclusions would trigger the identifier-only parser
+                // fallback and discard even explicit filename filters.
+                let mut rest = chars.clone();
+                if long_options
+                    && rest.next() == Some('-')
+                    && rest.peek().is_some_and(char::is_ascii_alphabetic)
+                {
+                    let mut flag = String::from("--");
+                    while let Some(ch) =
+                        rest.next_if(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    {
+                        flag.push(ch);
+                    }
+                    chars = rest;
+                    tokens.push(Token::QuotedString(flag));
+                } else {
+                    tokens.push(Token::Minus);
+                }
             }
             '(' => {
-                tokens.push(Token::LParen);
                 chars.next();
+                // An empty call has no Boolean operands. Parsing it as a
+                // group would discard quotes, filters and exclusions in
+                // the identifier-only fallback. Preserve nonempty groups.
+                if chars.peek() == Some(&')')
+                    && matches!(
+                        tokens.last(),
+                        Some(Token::Ident(_) | Token::QuotedString(_))
+                    )
+                {
+                    chars.next();
+                    if let Some(Token::Ident(name)) = tokens.last() {
+                        // Stemming copy() to "copi" or is_empty() to "empti"
+                        // can miss all matches. Keep qualified names splittable.
+                        if name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            let name = name.clone();
+                            tokens.pop();
+                            tokens.push(Token::QuotedString(name));
+                        }
+                    }
+                } else {
+                    tokens.push(Token::LParen);
+                }
             }
             ')' => {
                 tokens.push(Token::RParen);
                 chars.next();
             }
             ':' => {
-                tokens.push(Token::Colon);
                 chars.next();
+                // A colon after a quoted filename introducing another
+                // clause is punctuation. Do not truncate the query there.
+                if chars.peek().is_some_and(|c| c.is_whitespace())
+                    && matches!(tokens.last(), Some(Token::QuotedString(value)) if super::filters::is_filename_like(value))
+                {
+                    continue;
+                }
+                // Infix namespace separators are consumed in lex_identifier.
+                // A leading :: or a generic call like parse::<T>() must not
+                // start a field and silently terminate the rest of the query.
+                if chars.peek() == Some(&':') {
+                    chars.next();
+                } else {
+                    // A path, glob or extension list is one literal operand.
+                    // Word tokenization would split directories and stem names.
+                    let filter = matches!(tokens.last(), Some(Token::Ident(name))
+                        if super::filters::is_filter_field(name));
+                    tokens.push(Token::Colon);
+                    if filter {
+                        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                        let mut value = String::new();
+                        while let Some(c) = chars
+                            .next_if(|c| !c.is_whitespace() && !matches!(c, '"' | '(' | ')' | '|'))
+                        {
+                            value.push(c);
+                        }
+                        if !value.is_empty() {
+                            tokens.push(Token::Ident(value));
+                        }
+                    }
+                }
             }
             '"' => {
                 chars.next(); // consume the opening quote
@@ -589,7 +744,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 } else {
                     // Skip unknown characters
                     if debug_mode {
-                        println!("DEBUG: Skipping unknown character '{ch}'");
+                        eprintln!("DEBUG: Skipping unknown character '{ch}'");
                     }
                     chars.next();
                 }
@@ -602,7 +757,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             "No valid tokens found in input".to_string(),
         ));
     }
-    Ok(tokens)
+    Ok(())
 }
 
 /// Lex a quoted string, allowing `\"` to escape quotes
@@ -636,6 +791,21 @@ fn lex_identifier(chars: &mut Peekable<Chars>) -> String {
         if ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '-' {
             buf.push(ch);
             chars.next();
+        } else if ch == ':' {
+            // A namespace separator belongs to the same search operand.
+            // Treating it as two field delimiters silently discards the
+            // member and every following term, including scope filters.
+            let mut tail = chars.clone();
+            tail.next();
+            if tail.next() != Some(':')
+                || !tail
+                    .peek()
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+            {
+                break;
+            }
+            buf.push_str("::");
+            *chars = tail;
         } else {
             break;
         }
@@ -683,7 +853,7 @@ impl Parser {
     fn parse_or_expr(&mut self) -> Result<Expr, ParseError> {
         let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
         if debug_mode {
-            println!("DEBUG: parse_or_expr => pos={pos}", pos = self.pos);
+            eprintln!("DEBUG: parse_or_expr => pos={pos}", pos = self.pos);
         }
 
         let mut left = self.parse_and_expr()?;
@@ -693,7 +863,7 @@ impl Parser {
             let right = self.parse_and_expr()?;
             left = Expr::Or(Box::new(left), Box::new(right));
             if debug_mode {
-                println!("DEBUG: OR => {left:?}");
+                eprintln!("DEBUG: OR => {left:?}");
             }
         }
         Ok(left)
@@ -702,7 +872,7 @@ impl Parser {
     fn parse_and_expr(&mut self) -> Result<Expr, ParseError> {
         let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
         if debug_mode {
-            println!("DEBUG: parse_and_expr => pos={pos}", pos = self.pos);
+            eprintln!("DEBUG: parse_and_expr => pos={pos}", pos = self.pos);
         }
 
         let mut left = self.parse_factor()?;
@@ -715,7 +885,7 @@ impl Parser {
                     let right = self.parse_factor()?;
                     left = Expr::And(Box::new(left), Box::new(right));
                     if debug_mode {
-                        println!("DEBUG: AND => {left:?}");
+                        eprintln!("DEBUG: AND => {left:?}");
                     }
                 }
                 // If we see "OR", break so parse_or_expr can handle it
@@ -727,7 +897,7 @@ impl Parser {
                     let right = self.parse_factor()?;
                     left = Expr::And(Box::new(left), Box::new(right));
                     if debug_mode {
-                        println!("DEBUG: forced AND => {left:?}");
+                        eprintln!("DEBUG: forced AND => {left:?}");
                     }
                 }
                 // Otherwise (Ident, QuotedString, LParen) => implicit combos
@@ -737,7 +907,7 @@ impl Parser {
                     // The + and - operators only affect individual terms, not the combination logic
                     left = Expr::Or(Box::new(left), Box::new(right));
                     if debug_mode {
-                        println!("DEBUG: implicit OR => {left:?}");
+                        eprintln!("DEBUG: implicit OR => {left:?}");
                     }
                 }
                 _ => break,
@@ -787,8 +957,14 @@ impl Parser {
             ..
         } = primary_expr
         {
-            // If exact or excluded => skip further tokenization
-            let final_keywords = if exact || excluded {
+            // Filter values are not search terms. Never stem them or add
+            // path components to the process-wide special term vocabulary.
+            let final_keywords = if field
+                .as_deref()
+                .is_some_and(super::filters::is_filter_field)
+            {
+                keywords
+            } else if exact || excluded {
                 // Mark them special (no splitting)
                 for kw in &keywords {
                     add_special_term(kw);
@@ -808,7 +984,7 @@ impl Parser {
             };
 
             if debug_mode {
-                println!("DEBUG: parse_prefixed_term => required={required}, excluded={excluded}, final_keywords={final_keywords:?}");
+                eprintln!("DEBUG: parse_prefixed_term => required={required}, excluded={excluded}, final_keywords={final_keywords:?}");
             }
 
             Ok(make_term(final_keywords, field, required, excluded, exact))
@@ -827,7 +1003,7 @@ impl Parser {
                 let val = s.clone();
                 self.next();
                 if debug_mode {
-                    println!("DEBUG: QuotedString => {val}");
+                    eprintln!("DEBUG: QuotedString => {val}");
                 }
                 Ok(make_term(vec![val], None, false, false, true))
             }
@@ -837,7 +1013,7 @@ impl Parser {
                     unreachable!()
                 };
                 if debug_mode {
-                    println!("DEBUG: Ident => {first}");
+                    eprintln!("DEBUG: Ident => {first}");
                 }
                 if let Some(Token::Colon) = self.peek() {
                     self.next(); // consume colon
@@ -896,46 +1072,94 @@ pub fn parse_query(input: &str, exact: bool) -> Result<Expr, ParseError> {
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     if debug_mode {
-        println!("DEBUG: parse_query('{input}', exact={exact})");
+        eprintln!("DEBUG: parse_query('{input}', exact={exact})");
     }
 
     // If exact search is enabled, treat the entire query as a single term
     if exact {
         if debug_mode {
-            println!("DEBUG: Exact search enabled, treating query as a single term");
+            eprintln!("DEBUG: Exact search enabled, treating query as a single term");
         }
         return Ok(make_term(vec![input.to_string()], None, false, false, true));
     }
 
     // Tokenize
-    let tokens_result = tokenize(input);
-    if debug_mode {
-        println!("DEBUG: Tokens => {tokens_result:?}");
+    let normalized = inline_arithmetic(input);
+    let source = normalized.as_deref().unwrap_or(input);
+    let mut tokens = Vec::new();
+    if let Err(error) = tokenize_into(source, false, &mut tokens) {
+        if scope_operands(&tokens)? != (false, false) {
+            return Err(error);
+        }
+        let cleaned_input = input
+            .chars()
+            .filter(|&c| c.is_alphanumeric() || c.is_whitespace() || c == '_' || c == '.')
+            .collect::<String>();
+        if cleaned_input.trim().is_empty() {
+            return Err(ParseError::Generic("No valid tokens found".to_string()));
+        }
+        let keywords = cleaned_input
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<String>>();
+        return Ok(make_term(keywords, None, false, false, false));
     }
 
-    // If tokenization fails => fallback
-    let tokens = match tokens_result {
-        Ok(ts) => ts,
-        Err(_) => {
-            let cleaned_input = input
-                .chars()
-                .filter(|&c| c.is_alphanumeric() || c.is_whitespace() || c == '_' || c == '.')
-                .collect::<String>();
-            if cleaned_input.trim().is_empty() {
-                return Err(ParseError::Generic("No valid tokens found".to_string()));
+    // In an explicit list of alternatives a language keyword is intentional.
+    // Preserve it even if normal prose tokenization drops it as a stop word.
+    if input.contains('|')
+        && input.split('|').all(|part| {
+            !part.trim().is_empty() && part.trim().chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+    {
+        for token in &mut tokens {
+            if let Token::Ident(s) = token {
+                if custom_tokenize(s).is_empty() {
+                    *token = Token::QuotedString(s.clone());
+                }
             }
-            let keywords = cleaned_input
-                .split_whitespace()
-                .map(|s| s.to_lowercase())
-                .collect::<Vec<String>>();
-            return Ok(make_term(keywords, None, false, false, false));
         }
-    };
+    }
 
+    // A field without an operand can otherwise parse as an empty
+    // term and disappear during filter extraction.
+    if source.contains(':') {
+        scope_operands(&tokens)?;
+    }
     // Parse into AST
     let mut parser = Parser::new(tokens);
     let parsed = parser.parse_expr();
 
+    if parsed.is_err()
+        || (parser.peek().is_some()
+            && scope_operands(&parser.tokens[parser.pos..])? != (false, false))
+    {
+        // Never let recovery turn a scoped search into a repository-wide
+        // bag of words. This includes fields after an unmatched delimiter.
+        let (field, inferred) = scope_operands(&parser.tokens)?;
+        if field || inferred {
+            // Path constraints intersect an exact basename. Other fields
+            // (notably ext:) can be overridden by basename precedence.
+            // Do not turn a failed parse into a conflicting selection.
+            let conflict = field && inferred && parser.tokens.windows(2).any(|pair| {
+                matches!(pair,[Token::Ident(key),Token::Colon] if super::filters::is_filter_field(key)
+                    && !matches!(key.to_ascii_lowercase().as_str(),"path"|"file"|"dir"|"directory"))
+            });
+            if parsed.is_err() && source.contains("--") && !conflict {
+                let mut retry_tokens = Vec::new();
+                tokenize_into(source, true, &mut retry_tokens)?;
+                if scope_operands(&retry_tokens)? != (field, inferred) {
+                    return Err(ParseError::Generic("Ambiguous file filter".into()));
+                }
+                let mut retry = Parser::new(retry_tokens);
+                let expression = retry.parse_expr()?;
+                if retry.peek().is_none() {
+                    return Ok(expression);
+                }
+            }
+            return Err(ParseError::Generic("Incomplete scoped query".into()));
+        }
+    }
     if parsed.is_err() {
         // If parse fails => fallback to any Ident tokens
         let idents = parser
@@ -954,8 +1178,34 @@ pub fn parse_query(input: &str, exact: bool) -> Result<Expr, ParseError> {
         return Ok(make_term(idents, None, false, false, false));
     }
 
-    // Otherwise success
-    Ok(parsed.unwrap())
+    let expression = parsed?;
+    // Only a whole, unadorned identifier is an unambiguous request for
+    // the word itself. A keyword inside prose can still be a stop word.
+    if let ([Token::Ident(word)], Expr::Term { keywords, .. }) =
+        (parser.tokens.as_slice(), &expression)
+    {
+        if word == input.trim() && word.chars().all(char::is_alphabetic) {
+            let original = word.to_lowercase();
+            match keywords.as_slice() {
+                [] if super::tokenization::is_programming_stop_word(&original) => {
+                    return Ok(make_term(vec![word.clone()], None, false, false, true));
+                }
+                // A stem such as "galleri" matches "galleries" but cannot
+                // match "gallery" in source. Keep both spellings searchable.
+                [stem] if !original.contains(stem.as_str()) => {
+                    return Ok(make_term(
+                        vec![original, stem.clone()],
+                        None,
+                        false,
+                        false,
+                        false,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(expression)
 }
 
 /// Backward compatibility wrapper for parse_query

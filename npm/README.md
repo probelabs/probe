@@ -19,7 +19,7 @@ npm install @probelabs/probe
 npm install -g @probelabs/probe
 ```
 
-During installation, the package will automatically download the appropriate probe binary for your platform.
+When npm runs the postinstall script, Probe extracts the matching binary from the release package. Outside CI, Probe can also download it if extraction fails. In CI, postinstall skips downloads. If install scripts are disabled, verify the CLI with `probe --version` before running an offline job.
 
 ## Features
 
@@ -183,7 +183,7 @@ When installed globally, the `probe` command will be available directly from the
 probe search "function" /path/to/your/project
 
 # Query for specific code structures
-probe query "function $NAME($$$PARAMS) $$$BODY" /path/to/your/project
+probe query 'function $NAME($$$PARAMS) $$$BODY' /path/to/your/project
 
 # Extract code blocks
 probe extract /path/to/your/project/src/main.js:42
@@ -715,6 +715,8 @@ For complete documentation, examples, and troubleshooting, see [docs/CLAUDE_CODE
 
 ## API Reference
 
+The direct SDK functions also accept `search(query, path, options)`, `query(pattern, path, options)` and `extract(files, path, options)`. Omitting the positional path uses the current directory. For relative extract selectors, the second argument plays the same role as `cwd` in the object form. The positional options are `maxResults`, `timeout` and `allowTests` for search, `language` and `maxResults` for query, and `contextLines` and `format` for extract. Other keys are ignored. Use the options object for sessions, token budgets and JSON responses. A JSON request can return text if the binary emits an unparseable response. TypeScript callers should check `typeof response === 'string'` before reading `response.results`.
+
 ### Search
 
 ```javascript
@@ -745,8 +747,8 @@ const results = await search({
 
 #### Parameters
 
-- `path` (required): Path to search in
-- `query` (required): Search query or queries (string or array of strings)
+- `path` accepts one literal path or an array such as `["packages/api", "shared code"]`. Reuse the same array of roots when paging. The raw Vercel search tool and plan functions accept a string such as `'"a,b", shared code'` with commas between roots.
+- `query` (required): Search query. For compatibility, an array uses only its first string
 - `filesOnly`: Only output file paths
 - `ignore`: Patterns to ignore (array of strings)
 - `excludeFilenames`: Exclude filenames from search
@@ -799,7 +801,15 @@ const results = await query({
   - `forceDownload`: Force download even if binary exists
   - `version`: Specific version to download
 
+Use the options object shown above. Pass a nonempty string for each ignore pattern. The SDK passes arguments directly to the native CLI, preserving spaces and leading dashes. If you override the executable, use the matching native release.
+
+Wildcards are scoped to the query path. Use `src/*.ts` for files directly under `src`, `src/**/*.ts` for nested files too, and a trailing slash for directories only. A leading `./` anchors a wildcard pattern. Repeated leading `./` segments have the same effect. Plain strings without glob syntax still exclude paths by substring.
+
+For an existing path containing a literal `[`, use an explicit relative path such as `./pages/[id].ts`. With no `*` or `?`, the exact file or directory takes precedence over a character class or substring, even for an unmatched opening bracket. A query under `project` with `./project/pages/[id].ts` excludes the nested path if it exists. Otherwise the matcher can consume one prefix naming the query root.
+
 ### Extract
+
+To read a C or C++ definition, use a selector such as `buffer.c#allocate` or `table.cpp#Table::get`. Qualify a method with its enclosing type and namespace to narrow the results. Multiple overloads can still match. Check the returned code before treating a text fallback as a definition. If necessary, use a line selector from search, such as `table.cpp:42`.
 
 ```javascript
 import { extract } from '@probelabs/probe';
@@ -820,6 +830,25 @@ const results = await extract({
   }
 });
 ```
+
+#### Reading line ranges
+
+Ordinary extraction returns the enclosing code block. To follow a range suggested
+by search, use `exactLines`. When you only know the start, use `boundedLines`
+with an estimated end. Each start must exist. The latter mode stops at EOF.
+
+```javascript
+const exact = await extract({ files: ['src/main.js:42-61'], exactLines: true });
+const nearby = await extract(['src/main.js:42-600'], '.', { boundedLines: true });
+```
+
+Choose one mode and omit extra context. Each range can contain up to 256 KiB of
+source. Probe can skip up to 16 MiB to reach its first line. Invalid ranges fail
+the batch before returning any code.
+
+The agent tool accepts `{ targets: 'src/main.js:42-61', exact_lines: true }` or
+`{ targets: 'src/main.js:42-600', bounded_lines: true }`. The standalone MCP
+`extract_code` tool takes `path`, a `files` array and the camelCase options shown above.
 
 #### Parameters
 

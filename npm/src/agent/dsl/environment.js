@@ -7,7 +7,7 @@
  */
 
 import {
-  searchSchema,
+  rawSearchSchema,
   searchAllSchema,
   querySchema,
   extractSchema,
@@ -16,7 +16,7 @@ import {
 
 // Map of native tool names to their Zod schemas
 const NATIVE_TOOL_SCHEMAS = {
-  search: searchSchema,
+  search: rawSearchSchema,
   searchAll: searchAllSchema,
   query: querySchema,
   extract: extractSchema,

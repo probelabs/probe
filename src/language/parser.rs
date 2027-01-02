@@ -90,11 +90,14 @@ impl SparseLineMap {
     }
 
     /// Check if a line is within any populated range
-    #[allow(dead_code)]
     fn is_populated(&self, line: usize) -> bool {
+        // build_sparse_line_map records disjoint ranges in ascending order.
+        let i = self
+            .populated_ranges
+            .partition_point(|&(_, end)| end < line);
         self.populated_ranges
-            .iter()
-            .any(|&(start, end)| line >= start && end >= line)
+            .get(i)
+            .is_some_and(|&(start, _)| start <= line)
     }
 
     /// Get total number of mappings stored
@@ -125,6 +128,27 @@ fn calculate_content_hash(content: &str) -> u64 {
     hash
 }
 
+/// Tree-sitter ends are exclusive. A node ending at column zero does
+/// not cover the next line, even if that line is past EOF. Keep empty
+/// nodes on their own row. Both line maps and cached spans use inclusive rows.
+pub(crate) fn inclusive_end_row(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row - 1
+    } else {
+        end.row
+    }
+}
+
+/// Keep the raw span for choosing between overlapping nodes. For example,
+/// a file that includes a trailing newline is wider than its only declaration,
+/// even when both cover the same physical lines.
+fn node_specificity(node: Node<'_>, start_row: usize) -> usize {
+    let rows = node.end_position().row.saturating_sub(start_row) + 1;
+    let bytes = node.end_byte().saturating_sub(node.start_byte());
+    rows * 1000 + bytes / 100
+}
+
 /// A version of NodeInfo without lifetimes for caching
 #[derive(Clone, Debug)]
 struct CachedNodeInfo {
@@ -142,7 +166,7 @@ struct CachedNodeInfo {
     context_node_rows: Option<(usize, usize)>,
     context_node_kind: Option<String>,
     context_node_is_test: Option<bool>, // Test status of the context node (if any)
-    // specificity: usize, // Specificity of the original node assignment - REMOVED (unused)
+    specificity: usize,
     // Parent function info (if applicable)
     parent_node_type: Option<String>,
     parent_start_row: Option<usize>,
@@ -161,28 +185,15 @@ impl CachedNodeInfo {
     fn from_node_info(
         info: &NodeInfo<'_>,
         language_impl: &dyn LanguageImpl,
-        content: &[u8],
+        context_test: Option<bool>,
         allow_tests: bool,
     ) -> Self {
-        // Determine the representative node based on the same logic used in the live processing path
-        let mut rep_node = info.node; // Default to self
-                                      // let mut is_merged = false; // Removed unused variable
-
-        if info.is_comment {
+        let mut rep_node = info.node;
+        if (info.is_comment || !info.is_test) && !allow_tests && context_test == Some(false) {
             if let Some(ctx) = info.context_node {
-                if !allow_tests && !language_impl.is_test_node(&ctx, content) {
-                    rep_node = ctx; // Context represents the merged block
-                                    // is_merged = true; // Removed assignment to unused variable
-                }
-            }
-        } else if !info.is_test {
-            if let Some(ctx) = info.context_node {
-                if !allow_tests && !language_impl.is_test_node(&ctx, content) {
-                    rep_node = ctx; // Use context ancestor
-                }
+                rep_node = ctx;
             }
         }
-        // If info.is_test is true, rep_node remains info.node
 
         // Get parent function info if applicable (e.g., for struct_type nodes)
         let parent_info = if rep_node.kind() == "struct_type" {
@@ -191,7 +202,7 @@ impl CachedNodeInfo {
                 .map(|parent_node| {
                     let parent_type = parent_node.kind().to_string();
                     let parent_start = parent_node.start_position().row;
-                    let parent_end = parent_node.end_position().row;
+                    let parent_end = inclusive_end_row(parent_node);
                     (parent_type, parent_start, parent_end)
                 })
         } else {
@@ -201,17 +212,12 @@ impl CachedNodeInfo {
         // Check if original node is acceptable
         let original_acceptable = language_impl.is_acceptable_parent(&info.node);
 
-        // Check if context node is a test node
-        let context_test = info
-            .context_node
-            .map(|ctx| language_impl.is_test_node(&ctx, content));
-
         CachedNodeInfo {
             // Original node details
             start_byte: info.node.start_byte(),
             end_byte: info.node.end_byte(),
             start_row: info.node.start_position().row,
-            end_row: info.node.end_position().row,
+            end_row: inclusive_end_row(info.node),
             node_kind: info.node.kind().to_string(),
             is_comment: info.is_comment,
             is_test: info.is_test, // Original node test status
@@ -220,10 +226,10 @@ impl CachedNodeInfo {
             context_node_bytes: info.context_node.map(|n| (n.start_byte(), n.end_byte())),
             context_node_rows: info
                 .context_node
-                .map(|n| (n.start_position().row, n.end_position().row)),
+                .map(|n| (n.start_position().row, inclusive_end_row(n))),
             context_node_kind: info.context_node.map(|n| n.kind().to_string()),
             context_node_is_test: context_test, // Context node test status
-            // specificity: info.specificity, // Original node specificity - REMOVED (unused)
+            specificity: info.specificity,
             // Parent function info
             parent_node_type: parent_info.as_ref().map(|(t, _, _)| t.clone()),
             parent_start_row: parent_info.as_ref().map(|(_, s, _)| *s),
@@ -289,234 +295,114 @@ fn should_update_line_map<'a>(
     }
 }
 
-/// Gets the previous sibling of a node in the AST
-fn find_prev_sibling(node: Node<'_>) -> Option<Node<'_>> {
-    let parent = node.parent()?;
-
-    let mut cursor = parent.walk();
-    let mut prev_child = None;
-
-    for child in parent.children(&mut cursor) {
-        if child.id() == node.id() {
-            return prev_child;
-        }
-        prev_child = Some(child);
-    }
-
-    None // No previous sibling found
-}
-
 /// Find first acceptable node in a subtree
 fn find_acceptable_child<'a>(node: Node<'a>, language_impl: &dyn LanguageImpl) -> Option<Node<'a>> {
+    // Walk descendants in preorder. A comment can precede a deeply
+    // nested expression, even when the selected rows themselves are flat.
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    if !cursor.goto_first_child() {
+        return None;
+    }
+    loop {
+        let child = cursor.node();
         if language_impl.is_acceptable_parent(&child) {
             return Some(child);
         }
-
-        // Recursive search
-        if let Some(acceptable) = find_acceptable_child(child, language_impl) {
-            return Some(acceptable);
-        }
-    }
-
-    None // No acceptable child found
-}
-
-/// Finds the immediate next node that follows a given node in the AST
-fn find_immediate_next_node(node: Node<'_>) -> Option<Node<'_>> {
-    let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
-
-    // First try direct next sibling
-    if let Some(next) = node.next_sibling() {
-        if debug_mode {
-            eprintln!(
-                "DEBUG: Found immediate next sibling: type='{}', lines={}-{}",
-                next.kind(),
-                next.start_position().row + 1,
-                next.end_position().row + 1
-            );
-        }
-        return Some(next);
-    }
-
-    // If no direct sibling, check parent's next sibling
-    if let Some(parent) = node.parent() {
-        if let Some(next_parent) = parent.next_sibling() {
-            if debug_mode {
-                eprintln!(
-                    "DEBUG: Found parent's next sibling: type='{}', lines={}-{}",
-                    next_parent.kind(),
-                    next_parent.start_position().row + 1,
-                    next_parent.end_position().row + 1
-                );
-            }
-            return Some(next_parent);
-        }
-    }
-
-    if debug_mode {
-        eprintln!("DEBUG: No immediate next node found");
-    }
-    None
-}
-
-/// Helper function to find the context node for a comment.
-/// This is a comprehensive implementation that handles all comment context finding strategies.
-fn find_comment_context_node<'a>(
-    comment_node: Node<'a>,
-    language_impl: &dyn LanguageImpl,
-    debug_mode: bool,
-) -> Option<Node<'a>> {
-    let start_row = comment_node.start_position().row;
-
-    if debug_mode {
-        eprintln!(
-            "DEBUG: Finding context for comment at lines {}-{}: {}",
-            comment_node.start_position().row + 1,
-            comment_node.end_position().row + 1,
-            comment_node.kind()
-        );
-    }
-
-    // Strategy 1: Try to find next non-comment sibling first (most common case for doc comments)
-    let mut current_sibling = comment_node.next_sibling();
-
-    // Skip over any comment siblings to find the next non-comment sibling
-    while let Some(sibling) = current_sibling {
-        if sibling.kind() == "comment"
-            || sibling.kind() == "line_comment"
-            || sibling.kind() == "block_comment"
-            || sibling.kind() == "doc_comment"
-            || sibling.kind() == "//"
-        {
-            // This is another comment, move to the next sibling
-            current_sibling = sibling.next_sibling();
+        if cursor.goto_first_child() {
             continue;
         }
-
-        // Found a non-comment sibling
-        if language_impl.is_acceptable_parent(&sibling) {
-            if debug_mode {
-                eprintln!(
-                    "DEBUG: Found next non-comment sibling for comment at line {}: type='{}', lines={}-{}",
-                    start_row + 1,
-                    sibling.kind(),
-                    sibling.start_position().row + 1,
-                    sibling.end_position().row + 1
-                );
-            }
-            return Some(sibling);
-        } else {
-            // If next sibling isn't acceptable, check its children
-            if let Some(child) = find_acceptable_child(sibling, language_impl) {
-                if debug_mode {
-                    eprintln!(
-                        "DEBUG: Found acceptable child in next non-comment sibling for comment at line {}: type='{}', lines={}-{}",
-                        start_row + 1,
-                        child.kind(),
-                        child.start_position().row + 1,
-                        child.end_position().row + 1
-                    );
-                }
-                return Some(child);
-            }
-        }
-
-        // If we get here, this non-comment sibling wasn't acceptable, try the next one
-        current_sibling = sibling.next_sibling();
-    }
-
-    // Strategy 2: If no acceptable next sibling, try previous sibling (for trailing comments)
-    // But only if the comment is at the end of a block or if there's no next sibling
-    // This helps ensure comments are associated with the code that follows them when possible
-    let has_next_sibling = comment_node.next_sibling().is_some();
-
-    if !has_next_sibling {
-        if let Some(prev_sibling) = find_prev_sibling(comment_node) {
-            if language_impl.is_acceptable_parent(&prev_sibling) {
-                if debug_mode {
-                    eprintln!(
-                        "DEBUG: Found previous sibling for comment at line {}: type='{}', lines={}-{}",
-                        start_row + 1,
-                        prev_sibling.kind(),
-                        prev_sibling.start_position().row + 1,
-                        prev_sibling.end_position().row + 1
-                    );
-                }
-                return Some(prev_sibling);
-            } else {
-                // If previous sibling isn't acceptable, check its children
-                if let Some(child) = find_acceptable_child(prev_sibling, language_impl) {
-                    if debug_mode {
-                        eprintln!(
-                            "DEBUG: Found acceptable child in previous sibling for comment at line {}: type='{}', lines={}-{}",
-                            start_row + 1,
-                            child.kind(),
-                            child.start_position().row + 1,
-                            child.end_position().row + 1
-                        );
-                    }
-                    return Some(child);
-                }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() || cursor.node() == node {
+                return None;
             }
         }
     }
-
-    // Strategy 3: Check parent chain
-    let mut current = comment_node;
-    while let Some(parent) = current.parent() {
-        if language_impl.is_acceptable_parent(&parent) {
-            if debug_mode {
-                eprintln!(
-                    "DEBUG: Found parent for comment at line {}: type='{}', lines={}-{}",
-                    start_row + 1,
-                    parent.kind(),
-                    parent.start_position().row + 1,
-                    parent.end_position().row + 1
-                );
-            }
-            return Some(parent);
-        }
-        current = parent;
-    }
-
-    // Strategy 4: Look for any immediate next node
-    if let Some(next_node) = find_immediate_next_node(comment_node) {
-        if language_impl.is_acceptable_parent(&next_node) {
-            if debug_mode {
-                eprintln!(
-                    "DEBUG: Using immediate next acceptable node: type='{}', lines={}-{}",
-                    next_node.kind(),
-                    next_node.start_position().row + 1,
-                    next_node.end_position().row + 1
-                );
-            }
-            return Some(next_node);
-        }
-
-        // Look for acceptable child in the next node
-        if let Some(child) = find_acceptable_child(next_node, language_impl) {
-            if debug_mode {
-                eprintln!(
-                    "DEBUG: Found acceptable child in next node: type='{}', lines={}-{}",
-                    child.kind(),
-                    child.start_position().row + 1,
-                    child.end_position().row + 1
-                );
-            }
-            return Some(child);
-        }
-    }
-
-    if debug_mode {
-        eprintln!("DEBUG: No related node found for the comment");
-    }
-    None
 }
 
-/// Build a sparse line map that only processes nodes intersecting with requested lines plus buffer
-/// This is the core optimization that avoids expensive full-tree traversal
+fn is_comment(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "comment" | "line_comment" | "block_comment" | "doc_comment" | "//"
+    )
+}
+
+fn acceptable_context<'tree>(
+    node: Node<'tree>,
+    language: &dyn LanguageImpl,
+) -> Option<Node<'tree>> {
+    if language.is_acceptable_parent(&node) {
+        Some(node)
+    } else {
+        find_acceptable_child(node, language)
+    }
+}
+
+/// Child traversal visits comments in source order. Reuse the first eligible
+/// declaration to their right until traversal reaches it. An exhausted scan
+/// stays exhausted, even for flat error trees with thousands of siblings.
+/// Tree-sitter's next_sibling() can walk from the parent for every lookup.
+struct CommentContexts<'nodes, 'tree> {
+    children: &'nodes [Node<'tree>],
+    parent: Node<'tree>,
+    ancestor: Option<Node<'tree>>,
+    next: usize,
+    target: Option<Node<'tree>>,
+}
+
+impl<'nodes, 'tree> CommentContexts<'nodes, 'tree> {
+    fn new(
+        children: &'nodes [Node<'tree>],
+        parent: Node<'tree>,
+        ancestor: Option<Node<'tree>>,
+    ) -> Self {
+        Self {
+            children,
+            parent,
+            ancestor,
+            next: 0,
+            target: None,
+        }
+    }
+
+    fn for_comment(&mut self, index: usize, language: &dyn LanguageImpl) -> Option<Node<'tree>> {
+        // Prefer the first following non-comment sibling or its first
+        // acceptable descendant. Skip intervening annotations and punctuation.
+        if self.next <= index {
+            self.next = index + 1;
+            self.target = None;
+            while let Some(&candidate) = self.children.get(self.next) {
+                if !is_comment(candidate) {
+                    self.target = acceptable_context(candidate, language);
+                    if self.target.is_some() {
+                        break;
+                    }
+                }
+                self.next += 1;
+            }
+        }
+        if self.target.is_some() {
+            return self.target;
+        }
+
+        // Only a trailing comment may attach to the preceding sibling.
+        let immediate = self.children.get(index + 1).copied();
+        if immediate.is_none() && index > 0 {
+            if let Some(previous) = acceptable_context(self.children[index - 1], language) {
+                return Some(previous);
+            }
+        }
+        // The traversal already carries the nearest acceptable ancestor.
+        // As a last resort inspect the immediate sibling or the parent's next.
+        self.ancestor.or_else(|| {
+            immediate
+                .or_else(|| self.parent.next_sibling())
+                .and_then(|node| acceptable_context(node, language))
+        })
+    }
+}
+
+/// Map only the requested rows. Traversal still sees ancestors and all siblings
+/// for comment attachment, even when their own rows are outside the map.
 #[allow(clippy::too_many_arguments)]
 fn build_sparse_line_map<'a>(
     root_node: Node<'a>,
@@ -525,40 +411,20 @@ fn build_sparse_line_map<'a>(
     content: &[u8],
     allow_tests: bool,
     debug_mode: bool,
+    extract_functions: bool,
 ) -> SparseLineMap {
-    // Create buffer zones around requested lines for context
-    const BUFFER_SIZE: usize = 10;
+    // The lookup and cache coverage checks use zero-based rows.
+    let mut rows: Vec<_> = line_numbers
+        .iter()
+        .map(|line| line.saturating_sub(1))
+        .collect();
+    rows.sort_unstable();
     let mut target_ranges: Vec<(usize, usize)> = Vec::new();
-
-    // Convert line numbers to ranges with buffer
-    let mut sorted_lines: Vec<usize> = line_numbers.iter().cloned().collect();
-    sorted_lines.sort();
-
-    if debug_mode {
-        eprintln!(
-            "DEBUG: SPARSE OPTIMIZATION - Building sparse line map for {} lines",
-            sorted_lines.len()
-        );
-    }
-
-    // Build contiguous ranges with buffer
-    if !sorted_lines.is_empty() {
-        let mut range_start = sorted_lines[0].saturating_sub(BUFFER_SIZE);
-        let mut range_end = sorted_lines[0] + BUFFER_SIZE;
-
-        for &line in &sorted_lines[1..] {
-            let buffered_start = line.saturating_sub(BUFFER_SIZE);
-            let buffered_end = line + BUFFER_SIZE;
-
-            if buffered_start <= range_end + BUFFER_SIZE {
-                range_end = buffered_end;
-            } else {
-                target_ranges.push((range_start, range_end));
-                range_start = buffered_start;
-                range_end = buffered_end;
-            }
+    for row in rows {
+        match target_ranges.last_mut() {
+            Some((_, end)) if row <= *end + 1 => *end = row,
+            _ => target_ranges.push((row, row)),
         }
-        target_ranges.push((range_start, range_end));
     }
 
     let base_offset = target_ranges.first().map(|(start, _)| *start).unwrap_or(0);
@@ -578,8 +444,8 @@ fn build_sparse_line_map<'a>(
         content,
         allow_tests,
         debug_mode,
-        None, // Initial ancestor context is None
         &target_ranges,
+        extract_functions,
     );
 
     // Mark all target ranges as populated
@@ -594,133 +460,197 @@ fn build_sparse_line_map<'a>(
     sparse_map
 }
 
-/// Process a node for sparse line map construction - only processes nodes intersecting target ranges
+/// Traverse in source order without using one stack frame per AST level.
+/// Target ranges are sorted and disjoint.
 #[allow(clippy::too_many_arguments)]
-fn process_node_sparse<'a>(
-    node: Node<'a>,
+fn process_node_sparse(
+    root: Node<'_>,
     sparse_map: &mut SparseLineMap,
     language_impl: &dyn LanguageImpl,
     content: &[u8],
     allow_tests: bool,
     debug_mode: bool,
-    current_ancestor: Option<Node<'a>>,
     target_ranges: &[(usize, usize)],
+    extract_functions: bool,
 ) {
-    let start_row = node.start_position().row;
-    let end_row = node.end_position().row;
-
-    // Buffered ranges are sorted and disjoint. Pass only intersecting ranges
-    // down the tree, even for a sparse query with thousands of distant hits.
-    let first = target_ranges.partition_point(|&(_, end)| end < start_row);
-    let tail = &target_ranges[first..];
-    let target_ranges = &tail[..tail.partition_point(|&(start, _)| start <= end_row)];
-    if target_ranges.is_empty() {
-        if debug_mode {
-            eprintln!(
-                "DEBUG: SPARSE - Skipping node '{}' at lines {}-{} (no intersection)",
-                node.kind(),
-                start_row + 1,
-                end_row + 1
-            );
-        }
-        return; // Skip this entire subtree
-    }
-
-    // Process this node since it intersects with target ranges
-    let is_comment = node.kind() == "comment"
-        || node.kind() == "line_comment"
-        || node.kind() == "block_comment"
-        || node.kind() == "doc_comment"
-        || node.kind() == "//";
-
-    let is_test = !allow_tests && language_impl.is_test_node(&node, content);
-    let line_coverage = end_row.saturating_sub(start_row) + 1;
-    let byte_coverage = node.end_byte().saturating_sub(node.start_byte());
-    let specificity = line_coverage * 1000 + (byte_coverage / 100);
-
-    // Determine context node
-    let context_node = if is_comment {
-        find_comment_context_node(node, language_impl, debug_mode)
-    } else if !language_impl.is_acceptable_parent(&node) {
-        current_ancestor
-    } else {
-        None
-    };
-
-    for &(range_start, range_end) in target_ranges {
-        for line in start_row.max(range_start)..=end_row.min(range_end) {
-            // Check if we should update using the original logic
-            let should_update = if let Some(existing) = sparse_map.get(line) {
-                // Recreate the original should_update_line_map logic
-                // Special case: If current mapping is a comment with context, and new node is the context, don't replace
-                if existing.is_comment && existing.context_node_kind.is_some() {
-                    // This gets complex to check without the actual nodes, so we'll use specificity
-                    specificity
-                        < (existing.end_row.saturating_sub(existing.start_row) + 1) * 1000
-                            + (existing.end_byte.saturating_sub(existing.start_byte) / 100)
-                } else if is_comment && context_node.is_some() {
-                    // If new node is a comment with context, it's more specific
-                    true
-                } else {
-                    specificity
-                        < (existing.end_row.saturating_sub(existing.start_row) + 1) * 1000
-                            + (existing.end_byte.saturating_sub(existing.start_byte) / 100)
-                }
-            } else {
-                true // No existing mapping
-            };
-
-            if should_update {
-                let cached_info = CachedNodeInfo::from_node_info(
-                    &NodeInfo {
-                        node,
-                        is_comment,
-                        context_node,
-                        is_test,
-                        specificity,
-                    },
-                    language_impl,
-                    content,
-                    allow_tests,
+    let mut context_tests = HashMap::new();
+    let mut pending = vec![(root, None, None, 0, false)];
+    let mut children = Vec::new();
+    while let Some((node, current_ancestor, comment_context, first, inside_test)) = pending.pop() {
+        let start_row = node.start_position().row;
+        let end_row = inclusive_end_row(node);
+        let ranges = &target_ranges[first..];
+        if ranges.first().is_none_or(|&(start, _)| start > end_row) {
+            if debug_mode {
+                eprintln!(
+                    "DEBUG: SPARSE - Skipping node '{}' at lines {}-{} (no intersection)",
+                    node.kind(),
+                    start_row + 1,
+                    end_row + 1
                 );
-                sparse_map.insert(line, cached_info);
+            }
+            continue;
+        }
+        let comment_node = is_comment(node);
+        let acceptable = language_impl.is_acceptable_parent(&node);
 
-                if debug_mode {
-                    eprintln!(
-                        "DEBUG: SPARSE - Stored mapping for line {}: type='{}', is_comment={}, context={:?}",
-                        line + 1,
-                        node.kind(),
-                        is_comment,
-                        context_node.map(|n| n.kind())
+        let is_test = inside_test || (!allow_tests && language_impl.is_test_node(&node, content));
+        let specificity = node_specificity(node, start_row);
+
+        // Determine context node
+        let context_node = if comment_node {
+            comment_context
+        } else if !acceptable {
+            // A module-level JS/TS binding starts with const/let/var.
+            // Use its direct callable as the context for the header only.
+            // Leave other bindings, exports and nested hits unchanged.
+            current_ancestor.or_else(|| {
+                if extract_functions || !matches!(node.kind(), "const" | "let" | "var") {
+                    return None;
+                }
+                let decl = node.parent()?;
+                if !matches!(decl.kind(), "lexical_declaration" | "variable_declaration")
+                    || decl.parent()?.kind() != "program"
+                {
+                    return None;
+                }
+                super::javascript::callable_name(decl)?;
+                let value = super::javascript::callable_value(decl.named_child(0)?)?;
+                (value.start_position().row == start_row).then_some(value)
+            })
+        } else {
+            None
+        };
+
+        // Iterate only the intersections. Deep nodes often span the same
+        // thousands of lines while just a few requested rows are relevant.
+        for &(lo, hi) in ranges.iter().take_while(|&&(lo, _)| lo <= end_row) {
+            for line in start_row.max(lo)..=end_row.min(hi) {
+                // Preserve the first equally specific node, except that a
+                // contextual comment takes precedence over ordinary code.
+                let should_update = sparse_map.get(line).is_none_or(|existing| {
+                    (comment_node
+                        && context_node.is_some()
+                        && !(existing.is_comment && existing.context_node_kind.is_some()))
+                        || specificity < existing.specificity
+                });
+                if should_update {
+                    // Many comments and descendant lines share a single context.
+                    // Classifying it can require walking every preceding attribute.
+                    // Keep the memo local to this traversal and tree.
+                    let context_test = context_node.map(|ctx| {
+                        *context_tests
+                            .entry(ctx)
+                            .or_insert_with(|| language_impl.is_test_node(&ctx, content))
+                    });
+                    // A comment can point into a filtered declaration even
+                    // when the comment itself is outside that declaration.
+                    let context_node = context_node.filter(|_| {
+                        !extract_functions
+                            || allow_tests
+                            || !(is_test || context_test == Some(true))
+                    });
+                    let cached_info = CachedNodeInfo::from_node_info(
+                        &NodeInfo {
+                            node,
+                            is_comment: comment_node,
+                            context_node,
+                            is_test,
+                            specificity,
+                        },
+                        language_impl,
+                        context_test,
+                        allow_tests,
                     );
+                    sparse_map.insert(line, cached_info);
+
+                    if debug_mode {
+                        eprintln!(
+                            "DEBUG: SPARSE - Stored mapping for line {}: type='{}', is_comment={}, context={:?}",
+                            line + 1,
+                            node.kind(),
+                            comment_node,
+                            context_node.map(|n| n.kind())
+                        );
+                    }
                 }
             }
         }
-    }
 
-    // Determine ancestor for children
-    let next_ancestor = if language_impl.is_acceptable_parent(&node) {
-        Some(node)
-    } else {
-        current_ancestor
-    };
+        // Determine ancestor for children
+        let next_ancestor = if acceptable {
+            Some(node)
+        } else {
+            current_ancestor
+        };
 
-    // Process children recursively
-    let mut cursor = node.walk();
-    let mut children: Vec<Node> = node.children(&mut cursor).collect();
-    children.sort_by_key(|child| (child.start_byte(), child.end_byte()));
-
-    for child in children {
-        process_node_sparse(
-            child,
-            sparse_map,
-            language_impl,
-            content,
-            allow_tests,
-            debug_mode,
-            next_ancestor,
-            target_ranges,
-        );
+        if node.child_count() == 0 {
+            continue;
+        }
+        children.clear();
+        children.extend(node.children(&mut node.walk()));
+        children.sort_by_key(|child| (child.start_byte(), child.end_byte()));
+        let mut contexts = CommentContexts::new(&children, node, next_ancestor);
+        // Look up comment targets in ascending sibling order to preserve the
+        // forward-only context cache, then push for left-to-right depth first.
+        let base = pending.len();
+        let mut offset = first;
+        for (index, &child) in children.iter().enumerate() {
+            // Child start positions are monotone. Keep all siblings available
+            // to comment lookup, but queue only intersecting subtrees.
+            let row = child.start_position().row;
+            if target_ranges.get(offset).is_some_and(|&(_, end)| end < row) {
+                offset += target_ranges[offset..].partition_point(|&(_, end)| end < row);
+            }
+            if target_ranges
+                .get(offset)
+                .is_none_or(|&(start, _)| start > inclusive_end_row(child))
+            {
+                if debug_mode {
+                    pending.push((
+                        child,
+                        next_ancestor,
+                        None,
+                        offset,
+                        extract_functions && is_test,
+                    ));
+                }
+                continue;
+            }
+            let comment = if is_comment(child) {
+                // A trailing comment on the callable's opening line belongs
+                // to that callable, even when its first statement contains
+                // a more specific property or nested function.
+                next_ancestor
+                    .filter(|owner| {
+                        extract_functions
+                            && (owner.start_position().row == row
+                                || (node.kind() == "statement_block"
+                                    && node.start_position().row == row))
+                            && (matches!(
+                                owner.kind(),
+                                "function_definition"
+                                    | "method_definition"
+                                    | "function_declaration"
+                                    | "function_expression"
+                                    | "arrow_function"
+                                    | "generator_function"
+                                    | "generator_function_declaration"
+                            ) || super::javascript::callable_name(*owner).is_some())
+                    })
+                    .or_else(|| contexts.for_comment(index, language_impl))
+            } else {
+                None
+            };
+            pending.push((
+                child,
+                next_ancestor,
+                comment,
+                offset,
+                extract_functions && is_test,
+            ));
+        }
+        pending[base..].reverse();
     }
 }
 
@@ -738,11 +668,12 @@ fn process_node<'a>(
     allow_tests: bool,
     debug_mode: bool,
     current_ancestor: Option<Node<'a>>, // The nearest acceptable ancestor found so far
+    siblings: Option<(&mut CommentContexts<'_, 'a>, usize)>,
     target_line_ranges: &[(usize, usize)], // OPTIMIZATION: Ranges of lines we actually need to process
     line_map_base_offset: usize,           // OPTIMIZATION: Base offset for the line_map indexing
 ) {
     let start_row = node.start_position().row;
-    let end_row = node.end_position().row;
+    let end_row = inclusive_end_row(node);
 
     // OPTIMIZATION: Early filtering - skip nodes that don't intersect with any target line ranges
     let mut intersects_target = false;
@@ -774,25 +705,18 @@ fn process_node<'a>(
     }
 
     // Determine node type and test status
-    let is_comment = node.kind() == "comment"
-        || node.kind() == "line_comment"
-        || node.kind() == "block_comment"
-        || node.kind() == "doc_comment"
-        || node.kind() == "//"; // Example for some languages
+    let is_comment = is_comment(node);
 
     // Check if the node itself represents test code
     let is_test = !allow_tests && language_impl.is_test_node(&node, content);
 
     // Calculate node specificity (smaller is more specific)
-    let line_coverage = end_row.saturating_sub(start_row) + 1;
-    let byte_coverage = node.end_byte().saturating_sub(node.start_byte());
-    let specificity = line_coverage * 1000 + (byte_coverage / 100); // Example specificity calculation
+    let specificity = node_specificity(node, start_row);
 
     // Determine the context_node for this node
     let context_node = if is_comment {
         // For comments, find the related code node (e.g., the function it documents)
-        // This function might still need to look up/around, but doesn't use the ancestor cache.
-        find_comment_context_node(node, language_impl, debug_mode)
+        siblings.and_then(|(contexts, index)| contexts.for_comment(index, language_impl))
     } else {
         // For non-comments, if the node itself isn't an acceptable block boundary,
         // use the ancestor context passed down. Otherwise, it defines its own context (None).
@@ -863,7 +787,8 @@ fn process_node<'a>(
     // Sort children by their byte positions to ensure consistent processing order
     children.sort_by_key(|child| (child.start_byte(), child.end_byte()));
 
-    for child in children {
+    let mut contexts = CommentContexts::new(&children, node, next_ancestor);
+    for (index, &child) in children.iter().enumerate() {
         process_node(
             child,
             line_map,
@@ -872,11 +797,30 @@ fn process_node<'a>(
             content,
             allow_tests,
             debug_mode,
-            next_ancestor,        // Pass the determined ancestor context down
+            next_ancestor,
+            Some((&mut contexts, index)),
             target_line_ranges,   // OPTIMIZATION: Pass target ranges for filtering
             line_map_base_offset, // OPTIMIZATION: Pass base offset for indexing
         );
     }
+}
+
+// Tree-sitter spans omit indentation and may stop before a trailing
+// comment. Search charges the full physical rows, including both.
+fn fits_source_lines(source: &str, block: &CodeBlock, limit: usize) -> bool {
+    if limit == 0 || block.end_byte.saturating_sub(block.start_byte) > limit {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let start = bytes[..block.start_byte]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1);
+    let end = bytes[block.end_byte..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |n| block.end_byte + n);
+    end - start <= limit
 }
 
 /// Process a sparse line map to extract code blocks
@@ -884,8 +828,8 @@ fn process_node<'a>(
 fn process_sparse_line_map(
     sparse_line_map: &SparseLineMap,
     line_numbers: &HashSet<usize>,
-    _language_impl: &dyn LanguageImpl,
-    _content: &str,
+    content: &str,
+    short_body_bytes: usize,
     allow_tests: bool,
     debug_mode: bool,
 ) -> Result<Vec<CodeBlock>> {
@@ -1143,7 +1087,12 @@ fn process_sparse_line_map(
         }
     }
 
-    Ok(deduplicate_sparse_blocks(code_blocks))
+    Ok(deduplicate_sparse_blocks(
+        code_blocks,
+        line_numbers,
+        content,
+        short_body_bytes,
+    ))
 }
 
 fn is_comment_block(block: &CodeBlock) -> bool {
@@ -1167,7 +1116,12 @@ fn is_important_block(block: &CodeBlock) -> bool {
 /// Keep comments unconditionally, before code on the same row. For code, compare
 /// only against earlier blocks that still reach the current row. A filename hit
 /// can select every line, so rescanning all accepted blocks here is quadratic.
-fn deduplicate_sparse_blocks(mut blocks: Vec<CodeBlock>) -> Vec<CodeBlock> {
+fn deduplicate_sparse_blocks(
+    mut blocks: Vec<CodeBlock>,
+    line_numbers: &HashSet<usize>,
+    content: &str,
+    short_body_bytes: usize,
+) -> Vec<CodeBlock> {
     blocks.sort_by_key(|b| (b.start_row, !is_comment_block(b)));
     let mut keep = vec![true; blocks.len()];
     let mut active: Vec<usize> = Vec::new();
@@ -1183,6 +1137,23 @@ fn deduplicate_sparse_blocks(mut blocks: Vec<CodeBlock>) -> Vec<CodeBlock> {
             // earlier one, only a shared start makes this containment.
             let nested = block.end_row <= previous.end_row;
             if !nested && previous.start_row != block.start_row {
+                keep[i] = false;
+                break;
+            }
+
+            // A nested statement must not replace a directly matched short
+            // function. Nested functions still compete as separate definitions.
+            if nested
+                && previous.node_type == "function_definition"
+                && block.start_row > previous.start_row
+                && matches!(
+                    block.node_type.as_str(),
+                    "block" | "expression_statement" | "assignment"
+                )
+                && previous.end_row - previous.start_row < 48
+                && line_numbers.contains(&(previous.start_row + 1))
+                && fits_source_lines(content, previous, short_body_bytes)
+            {
                 keep[i] = false;
                 break;
             }
@@ -1757,13 +1728,14 @@ pub fn parse_file_for_code_blocks(
     allow_tests: bool,
     _term_matches: Option<&HashMap<usize, HashSet<usize>>>, // Query index to line numbers
 ) -> Result<Vec<CodeBlock>> {
+    let (extension, tree) = tree_cache::extraction_header(extension, content)?;
     parse_file_for_code_blocks_with_tree(
         content,
         extension,
         line_numbers,
         allow_tests,
         _term_matches,
-        None,
+        tree,
     )
 }
 
@@ -1776,27 +1748,228 @@ pub fn parse_file_for_code_blocks_with_tree(
     _term_matches: Option<&HashMap<usize, HashSet<usize>>>, // Query index to line numbers
     pre_parsed_tree: Option<tree_sitter::Tree>,
 ) -> Result<Vec<CodeBlock>> {
+    parse_blocks(
+        content,
+        extension,
+        line_numbers,
+        allow_tests,
+        pre_parsed_tree,
+        false,
+        0,
+    )
+}
+
+// Search uses compact statements. For a line read, keep the enclosing
+// function's signature and control flow, but leave module and class bindings
+// independently selectable. A nested class starts a new declaration scope.
+struct FunctionExtraction(Box<dyn LanguageImpl>);
+
+impl LanguageImpl for FunctionExtraction {
+    fn get_tree_sitter_language(&self) -> tree_sitter::Language {
+        self.0.get_tree_sitter_language()
+    }
+
+    #[allow(deprecated)]
+    fn get_extension(&self) -> &'static str {
+        self.0.get_extension()
+    }
+
+    fn is_test_node(&self, node: &Node, source: &[u8]) -> bool {
+        if let Some(function) = super::header_recovery::template_function(*node) {
+            return super::header_recovery::template_test(function, source);
+        }
+        self.0.is_test_node(node, source)
+    }
+
+    fn is_acceptable_parent(&self, node: &Node) -> bool {
+        if matches!(node.kind(), "template_declaration" | "function_definition")
+            && node
+                .parent()
+                .and_then(super::header_recovery::template_function)
+                .is_some()
+        {
+            return false;
+        }
+        if node.kind() == "lambda_expression"
+            || super::header_recovery::template_function(*node).is_some()
+        {
+            return true;
+        }
+        if !self.0.is_acceptable_parent(node) {
+            return false;
+        }
+        if matches!(
+            node.kind(),
+            "assignment" | "expression_statement" | "block" | "declaration"
+        ) {
+            let mut next = node.parent();
+            while let Some(parent) = next {
+                match parent.kind() {
+                    "function_definition" | "lambda_expression" => return false,
+                    "class_definition" | "class_specifier" | "struct_specifier" => break,
+                    _ => next = parent.parent(),
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn parse_for_extraction(
+    content: &str,
+    extension: &str,
+    line_numbers: &HashSet<usize>,
+    allow_tests: bool,
+) -> Result<Vec<CodeBlock>> {
+    let header = extension == "h" && line_numbers.len() == 1;
+    let (mut extension, mut tree) = tree_cache::extraction_header(extension, content)?;
+    if header
+        && extension == "c"
+        && content.contains("template")
+        && tree.as_ref().is_some_and(|t| t.root_node().has_error())
+    {
+        if let (Some(&line), Ok(cpp)) = (
+            line_numbers.iter().next(),
+            tree_cache::get_or_parse_tree_pooled("extract:cpp", content, "cpp"),
+        ) {
+            if super::header_recovery::template_at(cpp.root_node(), content, line).is_some() {
+                extension = "cpp";
+                tree = Some(cpp);
+            }
+        }
+    }
+    let extract_functions = matches!(
+        extension,
+        "js" | "jsx"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "py"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "hxx"
+    );
+    let metadata = match extension {
+        "rs" => content.contains('#'),
+        "py" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => content.contains('@'),
+        _ => false,
+    };
+    if !metadata {
+        let cpp_tree = if header && extension == "cpp" {
+            tree.clone()
+        } else {
+            None
+        };
+        let mut blocks = parse_blocks(
+            content,
+            extension,
+            line_numbers,
+            allow_tests,
+            tree,
+            extract_functions,
+            0,
+        )?;
+        // A macro can disrupt the namespace that normally identifies a
+        // C++ header. Retry only a missed location, leaving the grammar
+        // used for search and ordinary declarations unchanged.
+        if header && blocks.is_empty() && content.contains("::") {
+            if let Some(parsed) = cpp_tree.or_else(|| {
+                tree_cache::get_or_parse_tree_pooled("extract:cpp", content, "cpp").ok()
+            }) {
+                if let Some(&line) = line_numbers.iter().next() {
+                    blocks.extend(super::header_recovery::recover(
+                        parsed.root_node(),
+                        content,
+                        line,
+                        allow_tests,
+                    ));
+                }
+            }
+        }
+        return Ok(blocks);
+    }
+
+    // Reuse the same tree for sparse selection and declaration bounds. Do
+    // this outside the shared cache so search keeps its own block boundaries.
+    let tree =
+        tree_cache::get_or_parse_tree_pooled(&format!("file_{extension}"), content, extension)?;
+    let root = tree.root_node();
+    let resolved = (extension != "py")
+        .then(|| super::declaration::declaration_lines(root, content, line_numbers));
+    let mut blocks = parse_blocks(
+        content,
+        extension,
+        resolved.as_ref().unwrap_or(line_numbers),
+        allow_tests,
+        Some(tree.clone()),
+        extract_functions,
+        0,
+    )?;
+    for block in &mut blocks {
+        if let Some(node) = root.named_descendant_for_byte_range(block.start_byte, block.end_byte) {
+            if node.start_byte() == block.start_byte && node.end_byte() == block.end_byte {
+                let first = super::declaration::start(node);
+                block.start_byte = first.start_byte();
+                block.start_row = first.start_position().row;
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// Use the same declaration and test rules for ordinary and resolved extracts.
+pub(crate) fn extraction_language(extension: &str) -> Option<Box<dyn LanguageImpl>> {
+    Some(match extension {
+        "ts" | "tsx" => Box::new(super::typescript::TypeScriptLanguage::for_extraction(
+            extension == "tsx",
+        )),
+        "js" | "jsx" | "mjs" | "cjs" => Box::new(super::javascript::JavaScriptExtraction),
+        _ => Box::new(FunctionExtraction(get_language_impl(extension)?)),
+    })
+}
+
+pub(crate) fn parse_blocks(
+    content: &str,
+    extension: &str,
+    line_numbers: &HashSet<usize>,
+    allow_tests: bool,
+    pre_parsed_tree: Option<tree_sitter::Tree>,
+    extract_functions: bool,
+    short_body_bytes: usize,
+) -> Result<Vec<CodeBlock>> {
     // Check for debug mode
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
-    // Get the appropriate language implementation
-    let language_impl = match get_language_impl(extension) {
-        Some(lang) => lang,
-        None => {
-            // For unsupported languages, return empty blocks to trigger fallback to literal extraction
-            if debug_mode {
-                eprintln!("DEBUG: File extension '{extension}' not supported for AST parsing, returning empty blocks for fallback");
-            }
-            return Ok(Vec::new());
+    let language = if extract_functions {
+        extraction_language(extension)
+    } else {
+        get_language_impl(extension)
+    };
+    let Some(language_impl) = language else {
+        // Return empty blocks to trigger fallback to literal extraction.
+        if debug_mode {
+            eprintln!("DEBUG: File extension '{extension}' not supported for AST parsing, returning empty blocks for fallback");
         }
+        return Ok(Vec::new());
     };
 
     // Calculate content hash for cache key
     let content_hash = calculate_content_hash(content);
-    let cache_key = format!("{extension}_{content_hash}_{allow_tests}");
+    let cache_key = format!("{extension}_{content_hash}_{allow_tests}_{extract_functions}");
 
-    // Check if we have a cached sparse line map
-    if let Some(cached_entry) = LINE_MAP_CACHE.get(&cache_key) {
+    // Content identity does not imply that a previous sparse pass visited
+    // these lines. The map uses zero-based rows, just like process_sparse_line_map.
+    if let Some(cached_entry) = LINE_MAP_CACHE.get(&cache_key).filter(|map| {
+        line_numbers
+            .iter()
+            .all(|line| map.is_populated(line.saturating_sub(1)))
+    }) {
         if debug_mode {
             eprintln!("DEBUG: Sparse cache hit for line_map key: {cache_key}");
         }
@@ -1805,8 +1978,8 @@ pub fn parse_file_for_code_blocks_with_tree(
         return process_sparse_line_map(
             cached_entry.value(),
             line_numbers,
-            language_impl.as_ref(),
             content,
+            short_body_bytes,
             allow_tests,
             debug_mode,
         );
@@ -1856,6 +2029,7 @@ pub fn parse_file_for_code_blocks_with_tree(
         content.as_bytes(),
         allow_tests,
         debug_mode,
+        extract_functions,
     );
 
     if debug_mode {
@@ -1869,8 +2043,8 @@ pub fn parse_file_for_code_blocks_with_tree(
     let code_blocks = process_sparse_line_map(
         &sparse_line_map,
         line_numbers,
-        language_impl.as_ref(),
         content,
+        short_body_bytes,
         allow_tests,
         debug_mode,
     )?;
@@ -1923,7 +2097,7 @@ mod tests {
             sparse_block(15, 16, "partial"),
             sparse_block(16, 16, "*/"),
         ];
-        let result = deduplicate_sparse_blocks(blocks);
+        let result = deduplicate_sparse_blocks(blocks, &HashSet::new(), "", 0);
         let kinds: Vec<_> = result.iter().map(|b| b.node_type.as_str()).collect();
         assert_eq!(
             kinds,
@@ -1943,9 +2117,265 @@ mod tests {
     #[test]
     fn sparse_sweep_keeps_all_disjoint_filename_hits() {
         let blocks = (0..35_490).map(|i| sparse_block(i, i, "scalar")).collect();
-        let result = deduplicate_sparse_blocks(blocks);
+        let result = deduplicate_sparse_blocks(blocks, &HashSet::new(), "", 0);
         assert_eq!(result.len(), 35_490);
         assert!(result.iter().enumerate().all(|(i, b)| i == b.start_row));
+    }
+
+    #[test]
+    fn method_headers_use_distinct_sparse_maps_for_search_and_extract() {
+        let source = "class Box {\n  take() {\n    return this.value;\n  }\n}\n";
+        let lines = HashSet::from([2]);
+        for _ in 0..2 {
+            let compact = parse_file_for_code_blocks(source, "js", &lines, false, None).unwrap();
+            assert_eq!((compact[0].start_row, compact[0].end_row), (1, 1));
+            let full = parse_for_extraction(source, "js", &lines, false).unwrap();
+            assert_eq!((full[0].start_row, full[0].end_row), (1, 3));
+        }
+    }
+
+    #[test]
+    fn javascript_search_and_extract_do_not_share_statement_boundaries() {
+        let source = "function calculate() {\n  if (ready) {\n    compute();\n  }\n}\n";
+        let lines = HashSet::from([3]);
+        let search = || parse_file_for_code_blocks(source, "js", &lines, false, None).unwrap();
+        let extract = || parse_for_extraction(source, "js", &lines, false).unwrap();
+        let first = search();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].start_row > 0);
+        let enclosing = extract();
+        assert_eq!(enclosing.len(), 1);
+        assert_eq!((enclosing[0].start_row, enclosing[0].end_row), (0, 4));
+        assert_eq!(search()[0].start_row, first[0].start_row);
+        assert_eq!(extract()[0].start_row, 0);
+    }
+
+    #[test]
+    fn local_declarations_keep_compact_search_spans_after_extraction() {
+        let lines = HashSet::from([2]);
+        for (extension, source) in [
+            ("py", "def read(x):\n    value = x + 1\n    return value\n"),
+            (
+                "c",
+                "int read(int x) {\n    int value = x + 1;\n    return value;\n}\n",
+            ),
+            (
+                "cpp",
+                "int read(int x) {\n    auto value = x + 1;\n    return value;\n}\n",
+            ),
+        ] {
+            let extract = || parse_for_extraction(source, extension, &lines, false).unwrap();
+            assert_eq!(extract()[0].start_row, 0);
+            let search =
+                parse_file_for_code_blocks(source, extension, &lines, false, None).unwrap();
+            assert_eq!((search[0].start_row, search[0].end_row), (1, 1));
+            assert_eq!(extract()[0].start_row, 0);
+        }
+    }
+
+    #[test]
+    fn cached_windows_do_not_hide_other_requested_lines() {
+        let source = format!(
+            "fn alpha() {{\n    work();\n}}\n{}fn beta() {{\n    done();\n}}\n",
+            "\n".repeat(80)
+        );
+        let lookup = |lines: &[usize]| {
+            let targets = lines.iter().copied().collect();
+            let blocks = parse_file_for_code_blocks(&source, "rs", &targets, false, None).unwrap();
+            let mut spans: Vec<_> = blocks.iter().map(|b| (b.start_row, b.end_row)).collect();
+            spans.sort();
+            spans
+        };
+        assert_eq!(lookup(&[2]), [(0, 2)]);
+        assert_eq!(lookup(&[2, 85]), [(0, 2), (83, 85)]);
+        assert_eq!(lookup(&[85]), [(83, 85)]);
+    }
+
+    #[test]
+    fn sparse_sibling_filter_keeps_comment_targets_outside_requested_rows() {
+        let mut content = String::new();
+        let mut targets = HashSet::new();
+        for i in 0..64 {
+            targets.insert(i * 32);
+            content.push_str(&format!(
+                "// describe value {i}\n{}int value_{i};\n{}",
+                "\n".repeat(12),
+                "\n".repeat(18)
+            ));
+        }
+        let language = get_language_impl("c").unwrap();
+        let mut parser = TSParser::new();
+        parser
+            .set_language(&language.get_tree_sitter_language())
+            .unwrap();
+        let tree = parser.parse(&content, None).unwrap();
+        let map = build_sparse_line_map(
+            tree.root_node(),
+            &targets.iter().map(|row| row + 1).collect(),
+            language.as_ref(),
+            content.as_bytes(),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(map.len(), targets.len());
+        for line in targets {
+            assert!(map.is_populated(line));
+            assert!(!map.is_populated(line + 1));
+            assert_eq!(
+                map.get(line).unwrap().context_node_rows,
+                Some((line + 13, line + 13))
+            );
+            assert!(map.get(line + 13).is_none());
+        }
+    }
+
+    #[test]
+    fn deep_method_chains_preserve_the_enclosing_block() {
+        let content = format!(
+            "def evaluate():\n    return (factory(){}\n    )\n",
+            "\n        .step()".repeat(4000)
+        );
+        let language = get_language_impl("py").unwrap();
+        let mut parser = TSParser::new();
+        parser
+            .set_language(&language.get_tree_sitter_language())
+            .unwrap();
+        let tree = parser.parse(&content, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let map = build_sparse_line_map(
+            tree.root_node(),
+            &HashSet::from([2, 2002, 4002]),
+            language.as_ref(),
+            content.as_bytes(),
+            true,
+            false,
+            false,
+        );
+        for line in [1, 2001, 4001] {
+            let item = map.get(line).unwrap();
+            assert_eq!(item.context_node_kind.as_deref(), Some("block"));
+        }
+        assert!(map.get(1000).is_none());
+    }
+
+    #[test]
+    fn sparse_comments_follow_the_next_declaration_and_keep_trailing_context() {
+        let content = "// a\n// b\nint first;\n// c\nint second;\n// trailing\n";
+        let language = get_language_impl("c").unwrap();
+        let mut parser = TSParser::new();
+        parser
+            .set_language(&language.get_tree_sitter_language())
+            .unwrap();
+        let tree = parser.parse(content, None).unwrap();
+        let map = build_sparse_line_map(
+            tree.root_node(),
+            &HashSet::from([1, 2, 4, 6]),
+            language.as_ref(),
+            content.as_bytes(),
+            true,
+            false,
+            false,
+        );
+        for (comment, target) in [(0, 2), (1, 2), (3, 4), (5, 4)] {
+            let info = map.get(comment).unwrap();
+            assert!(info.is_comment);
+            assert_eq!(info.context_node_kind.as_deref(), Some("declaration"));
+            assert_eq!(info.context_node_rows, Some((target, target)));
+        }
+    }
+
+    #[test]
+    fn repeated_contexts_are_classified_once_per_tree_walk() {
+        // Count work instead of relying on timing. Each declaration can be
+        // classified once as a context and once on its own visit.
+        struct Classifier(std::cell::Cell<usize>);
+        impl LanguageImpl for Classifier {
+            fn get_tree_sitter_language(&self) -> tree_sitter::Language {
+                tree_sitter_c::LANGUAGE.into()
+            }
+            fn get_extension(&self) -> &'static str {
+                "c"
+            }
+            fn is_acceptable_parent(&self, node: &Node) -> bool {
+                node.kind() == "declaration"
+            }
+            fn is_test_node(&self, node: &Node, source: &[u8]) -> bool {
+                if node.kind() != "declaration" {
+                    return false;
+                }
+                self.0.set(self.0.get() + 1);
+                node.utf8_text(source).unwrap().contains("fixture")
+            }
+        }
+        let language = Classifier(std::cell::Cell::new(0));
+        let comments = "// documented\n".repeat(100);
+        let src = format!("{comments}int fixture;\n{comments}int ordinary;\n");
+        let mut parser = TSParser::new();
+        parser
+            .set_language(&language.get_tree_sitter_language())
+            .unwrap();
+        let tree = parser.parse(&src, None).unwrap();
+        for allow in [true, false] {
+            language.0.set(0);
+            let map = build_sparse_line_map(
+                tree.root_node(),
+                &(1..=202).collect(),
+                &language,
+                src.as_bytes(),
+                allow,
+                false,
+                false,
+            );
+            for i in [0, 52, 99, 101, 171, 200] {
+                assert_eq!(map.get(i).unwrap().context_node_is_test, Some(i < 100));
+            }
+            assert_eq!(language.0.get(), if allow { 2 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn comment_lookup_scans_an_unmatched_sibling_suffix_only_once() {
+        // Count inspected nodes instead of imposing a wall-clock limit.
+        struct NoDeclarations(std::cell::Cell<usize>);
+        impl LanguageImpl for NoDeclarations {
+            fn get_tree_sitter_language(&self) -> tree_sitter::Language {
+                tree_sitter_c::LANGUAGE.into()
+            }
+            fn get_extension(&self) -> &'static str {
+                "c"
+            }
+            fn is_acceptable_parent(&self, _: &Node) -> bool {
+                self.0.set(self.0.get() + 1);
+                false
+            }
+            fn is_test_node(&self, _: &Node, _: &[u8]) -> bool {
+                false
+            }
+        }
+
+        let language = NoDeclarations(std::cell::Cell::new(0));
+        let mut parser = TSParser::new();
+        parser
+            .set_language(&language.get_tree_sitter_language())
+            .unwrap();
+        let source = "// docs\nint item;\n".repeat(128);
+        let tree = parser.parse(&source, None).unwrap();
+        let root = tree.root_node();
+        let children: Vec<_> = root.children(&mut root.walk()).collect();
+        let mut contexts = CommentContexts::new(&children, root, Some(root));
+        assert_eq!(contexts.for_comment(0, &language), Some(root));
+        let first_scan = language.0.get();
+        assert!(first_scan >= 128);
+        let mut count = 1;
+        for (index, &node) in children.iter().enumerate().skip(1) {
+            if is_comment(node) {
+                assert_eq!(contexts.for_comment(index, &language), Some(root));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 128);
+        assert_eq!(language.0.get(), first_scan);
     }
 
     #[test]

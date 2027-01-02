@@ -5,6 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
+fn matched_indices(patterns: &[(String, HashSet<usize>)], text: &str) -> HashSet<usize> {
+    let set = regex::RegexSet::new(patterns.iter().map(|(p, _)| p)).unwrap();
+    set.matches(text)
+        .iter()
+        .flat_map(|i| patterns[i].1.iter().copied())
+        .collect()
+}
+
 /// Test the pattern generation for multi-keyword terms
 #[test]
 fn test_multi_keyword_pattern_generation() {
@@ -70,20 +78,18 @@ fn test_multi_keyword_pattern_generation() {
         "Should generate a pattern for 'list'"
     );
 
-    // Check that the term indices are correct
-    for (_, indices) in &patterns {
-        // The combined prefilter pattern intentionally has no term indices
-        // because it cannot identify which specific term matched.
-        if indices.is_empty() {
-            continue;
-        }
-
-        // Each indexed pattern should be associated with the correct term index.
-        assert!(
-            indices.contains(&0) || indices.contains(&1),
-            "Pattern should be associated with term index 0 or 1"
-        );
-    }
+    // The combined prefilter can match either word. Only individual
+    // patterns can establish which keyword was actually present.
+    assert!(patterns.iter().any(|(pattern, indices)| {
+        let re = regex::Regex::new(pattern).unwrap();
+        indices.is_empty() && re.is_match("white") && re.is_match("list")
+    }));
+    assert_eq!(matched_indices(&patterns, "white"), HashSet::from([0]));
+    assert_eq!(matched_indices(&patterns, "list"), HashSet::from([1]));
+    assert_eq!(
+        matched_indices(&patterns, "white list"),
+        HashSet::from([0, 1])
+    );
 }
 
 /// Test pattern generation for excluded terms
@@ -132,14 +138,14 @@ fn test_excluded_term_pattern_generation() {
     // Generate patterns
     let patterns = create_structured_patterns(&plan);
 
-    // Patterns are generated for excluded terms so search can detect files that
-    // must later be rejected during AST evaluation.
-    assert!(
-        patterns
-            .iter()
-            .any(|(pattern, indices)| { pattern.contains("excluded") && indices.contains(&0) }),
-        "Should generate an indexed pattern for excluded terms"
-    );
+    // Evaluation must be able to reject a literal excluded term without
+    // rejecting a different word merely because it shares a stem.
+    let excluded = matched_indices(&patterns, "excluded");
+    assert_eq!(excluded, HashSet::from([0]));
+    assert!(!plan.ast.evaluate(&excluded, &plan.term_indices, false));
+    let allowed = matched_indices(&patterns, "exclude");
+    assert!(allowed.is_empty());
+    assert!(plan.ast.evaluate(&allowed, &plan.term_indices, false));
 }
 
 /// Test pattern generation for AND expressions

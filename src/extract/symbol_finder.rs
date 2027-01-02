@@ -4,43 +4,470 @@
 //! in files using tree-sitter.
 //! Supports returning ALL matching symbols for disambiguation when names are ambiguous.
 
+mod go;
+mod script;
+use crate::language::typescript;
 use anyhow::Result;
 use probe_code::models::SearchResult;
 use std::path::Path;
+
+pub(crate) use crate::language::cpp::declarator_name;
+
+/// A C++ method may be declared in its class or defined separately as
+/// Owner<T>::method. Follow the declarator, never the return type or args.
+pub(crate) fn method_name<'a>(
+    node: tree_sitter::Node<'_>,
+    source: &'a [u8],
+) -> Option<(Option<&'a str>, &'a str)> {
+    if node.kind() != "function_definition" {
+        return None;
+    }
+    let mut name = declarator_name(node)?;
+    let mut owner = None;
+    while name.kind() == "qualified_identifier" {
+        let scope = name.child_by_field_name("scope")?;
+        let id = scope.child_by_field_name("name").unwrap_or(scope);
+        owner = Some(id.utf8_text(source).ok()?);
+        name = name.child_by_field_name("name")?;
+    }
+    let id = name.utf8_text(source).ok()?;
+    matches!(name.kind(), "identifier" | "field_identifier").then_some((owner, id))
+}
+
+// Name-based reads can navigate constants without promising an editable
+// replacement span. Ruby heredocs, for example, extend past the assignment.
+fn read_only_constant(node: tree_sitter::Node<'_>, selector: Selector<'_>) -> bool {
+    matches!(
+        (selector, node.kind()),
+        (Selector::Rust, "const_item" | "static_item")
+            | (Selector::Ruby, "assignment")
+            | (Selector::Go, "var_spec" | "const_spec")
+    )
+}
+
+// Ruby places heredoc bodies after the statement, sometimes after a
+// trailing comment. Two statements can open different bodies on one line.
+// A contiguous read can't represent either declaration alone in that case.
+fn ruby_assignment_end(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut pending = vec![node];
+    let mut opens = 0usize;
+    let mut bodies = 0usize;
+    while let Some(n) = pending.pop() {
+        match n.kind() {
+            "heredoc_beginning" => opens += 1,
+            "heredoc_body" => bodies += 1,
+            _ => {}
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    let external = opens.checked_sub(bodies)?;
+    if external == 0 {
+        return Some(node);
+    }
+    if node
+        .prev_named_sibling()
+        .is_some_and(|n| n.end_position().row == node.start_position().row)
+    {
+        return None;
+    }
+    let mut next = std::iter::successors(node.next_named_sibling(), |n| n.next_named_sibling())
+        .skip_while(|n| n.kind() == "comment");
+    let mut end = node;
+    for _ in 0..external {
+        end = next
+            .next()
+            .filter(|n| n.kind() == "heredoc_body" && !n.has_error())?;
+    }
+    Some(end)
+}
+
+// Operator names are not necessarily identifiers. Only accept them from a
+// declaration's name field. In particular, a singleton receiver and the old
+// name on the right of a Ruby alias are references.
+fn declaration_field<'a>(
+    node: tree_sitter::Node<'a>,
+    language: Selector<'_>,
+) -> Option<tree_sitter::Node<'a>> {
+    match node.kind() {
+        // Use only direct item declarations. A block-local const must
+        // never resolve as a member of the surrounding impl.
+        "const_item" | "static_item" if matches!(language, Selector::Rust) => {
+            let parent = node.parent()?;
+            let owner = match parent.kind() {
+                "source_file" => parent,
+                "declaration_list" => parent.parent()?,
+                _ => return None,
+            };
+            if !matches!(
+                owner.kind(),
+                "source_file" | "mod_item" | "impl_item" | "trait_item"
+            ) {
+                return None;
+            }
+            let name = node.child_by_field_name("name")?;
+            (name.kind() == "identifier"
+                && !name.is_missing()
+                && !node.has_error()
+                && owner.child_by_field_name("trait").is_none())
+            .then_some(name)
+        }
+        "assignment" if matches!(language, Selector::Ruby) => {
+            let parent = node.parent()?;
+            if !(parent.kind() == "program"
+                || parent.kind() == "body_statement"
+                    && matches!(parent.parent()?.kind(), "module" | "class"))
+            {
+                return None;
+            }
+            let name = node.child_by_field_name("left")?;
+            (name.kind() == "constant"
+                && !name.is_missing()
+                && !node.has_error()
+                && standalone_binding(node))
+            .then_some(name)
+        }
+        "method" | "singleton_method" | "alias" | "class" | "module"
+            if matches!(language, Selector::Ruby) =>
+        {
+            let name = node.child_by_field_name("name")?;
+            let valid = match node.kind() {
+                "class" | "module" => matches!(name.kind(), "constant" | "scope_resolution"),
+                "alias" if node.has_error() => false,
+                "alias" if name.kind() == "simple_symbol" => true,
+                _ => matches!(
+                    name.kind(),
+                    "identifier" | "operator" | "setter" | "constant"
+                ),
+            };
+            (valid && !name.is_missing() && !name.has_error()).then_some(name)
+        }
+        "function_declaration" if matches!(language, Selector::Swift) => {
+            // Swift's first name field holds the callable, later fields may
+            // describe its return type. Built-in operators are anonymous.
+            let name = node.child_by_field_name("name")?;
+            (!name.is_missing()
+                && (!name.is_named() || matches!(name.kind(), "custom_operator" | "bang")))
+            .then_some(name)
+        }
+        _ => None,
+    }
+}
+
+// A direct identifier can be a return type, initializer or other use.
+// Only a binding field may act as an owner or supply a definition signature.
+fn binding_key<'a>(
+    node: tree_sitter::Node<'a>,
+    selector: Selector<'_>,
+) -> Option<tree_sitter::Node<'a>> {
+    if matches!(selector, Selector::JavaScript | Selector::TypeScript(_)) {
+        if script::reference(node) || node.kind() == "arrow_function" {
+            return None;
+        }
+        if let Some(name) = script::declaration_key(node) {
+            return Some(name);
+        }
+    }
+    if let Some(name) = declaration_field(node, selector) {
+        return Some(name);
+    }
+    let field = match node.kind() {
+        "assignment" => "left",
+        "ui_object_definition" => "type_name",
+        "let_declaration" => "pattern",
+        "declaration" | "field_declaration" => "declarator",
+        _ => "name",
+    };
+    node.child_by_field_name(field)
+}
+
+// An impl owns methods but is not itself the type definition.
+fn owner_key<'a>(
+    node: tree_sitter::Node<'a>,
+    selector: Selector<'_>,
+) -> Option<tree_sitter::Node<'a>> {
+    if node.kind() == "impl_item" {
+        return node.child_by_field_name("type");
+    }
+    binding_key(node, selector)
+}
+
+fn declares(node: tree_sitter::Node<'_>, selector: Selector<'_>, src: &[u8], leaf: &str) -> bool {
+    if matches!(selector, Selector::Go) && go::is_value_spec(node) {
+        return go::package_name(node, src, leaf).is_some();
+    }
+    if matches!(selector, Selector::CFamily(_)) {
+        if let Some(declared) = function_declarator_path(node, src) {
+            return declared.last() == Some(&leaf);
+        }
+    }
+    if let Some((_, id)) = method_name(node, src) {
+        return id == leaf;
+    }
+    if node.kind() == "singleton_method"
+        && node
+            .child_by_field_name("object")
+            .is_some_and(|obj| obj.kind() != "self")
+    {
+        // An explicit, possibly dynamic receiver is not the enclosing class.
+        return false;
+    }
+    let Some(mut key) = binding_key(node, selector) else {
+        return false;
+    };
+    if key.kind() == "function_declarator" {
+        let Some(name) = key.child_by_field_name("declarator") else {
+            return false;
+        };
+        key = name;
+    }
+    key.utf8_text(src).is_ok_and(|name| {
+        name == leaf || (node.kind() == "alias" && name.strip_prefix(':') == Some(leaf))
+    })
+}
+
+/// Chained assignments and comma-separated declarations also own other
+/// bindings. A read may show them together, but a named replacement
+/// cannot safely take ownership of the siblings.
+fn standalone_binding(node: tree_sitter::Node<'_>) -> bool {
+    match node.kind() {
+        "assignment" => {
+            !node.parent().is_some_and(|p| p.kind() == "assignment")
+                && !node
+                    .child_by_field_name("right")
+                    .is_some_and(|rhs| rhs.kind() == "assignment")
+        }
+        "declaration" | "field_declaration" | "var_spec" | "const_spec" => {
+            let mut cursor = node.walk();
+            let grouped = node.children(&mut cursor).any(|c| c.kind() == ",");
+            !grouped
+        }
+        _ => true,
+    }
+}
 
 /// Walk up the AST parent chain to find the enclosing class/struct/namespace name.
 /// Returns "ClassName.symbolName" for methods, or just "symbolName" for top-level symbols.
 fn get_qualified_name<'a>(
     node: tree_sitter::Node<'a>,
     symbol_name: &str,
+    selector: Selector<'_>,
     language_impl: &dyn crate::language::language_trait::LanguageImpl,
     content: &[u8],
 ) -> String {
+    if let Some(owner) = language_impl.get_receiver_type(&node, content) {
+        return format!("{owner}.{symbol_name}");
+    }
+    if matches!(selector, Selector::CFamily(_)) {
+        // Use the same declarators for replayable names as for selection.
+        let mut names =
+            function_declarator_path(node, content).unwrap_or_else(|| vec![symbol_name]);
+        names.reverse();
+        for parent in std::iter::successors(node.parent(), |n| n.parent()) {
+            if let Some(path) = function_declarator_path(parent, content) {
+                names.extend(path.into_iter().rev());
+            } else if matches!(
+                parent.kind(),
+                "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier"
+            ) {
+                if let Some(key) = parent.child_by_field_name("name") {
+                    let mut parts = Vec::new();
+                    if scope_parts(key, content, false, &mut parts).is_some() {
+                        names.extend(parts.into_iter().rev().map(|(name, _)| name));
+                    }
+                }
+            }
+        }
+        names.reverse();
+        return names.join(".");
+    }
+    let mut names = vec![symbol_name];
+    // An out-of-line C++ definition can still be inside a namespace.
+    if let Some((Some(owner), _)) = method_name(node, content) {
+        names.push(owner);
+    }
     let mut current = node.parent();
     while let Some(parent) = current {
         if language_impl.is_acceptable_parent(&parent) {
-            // Try to get the identifier name of this parent node
-            let mut cursor = parent.walk();
-            for child in parent.children(&mut cursor) {
-                if child.kind() == "identifier"
-                    || child.kind() == "type_identifier"
-                    || child.kind() == "field_identifier"
-                    || child.kind() == "constant"
-                    || child.kind() == "name"
-                {
-                    if let Ok(name) = child.utf8_text(content) {
-                        // Skip if the parent's name is the same as the symbol
-                        // (e.g., the node IS the symbol, not a container)
-                        if name != symbol_name {
-                            return format!("{}.{}", name, symbol_name);
-                        }
-                    }
+            if let Some(key) = owner_key(parent, selector) {
+                if let Ok(name) = key.utf8_text(content) {
+                    names.push(name);
                 }
             }
         }
         current = parent.parent();
     }
-    symbol_name.to_string()
+    names.reverse();
+    names.join(".")
+}
+
+// A selector may omit outer scopes, but never skip an intervening owner.
+fn matches_path(name: &str, query: &str) -> bool {
+    name.strip_suffix(query)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+}
+
+// `Stack.size` can select `Stack<T>.size`. Shorten only the direct impl's
+// type, keeping any enclosing modules and the reported specialization.
+fn rust_method_shorthand(node: tree_sitter::Node<'_>, name: &str, src: &[u8]) -> Option<String> {
+    let owner = node.parent()?.parent()?;
+    if node.kind() != "function_item" || owner.kind() != "impl_item" {
+        return None;
+    }
+    let ty = owner.child_by_field_name("type")?;
+    if ty.kind() != "generic_type" {
+        return None;
+    }
+    let base = ty.child_by_field_name("type")?.utf8_text(src).ok()?;
+    let (owners, method) = name.rsplit_once('.')?;
+    let prefix = owners.strip_suffix(ty.utf8_text(src).ok()?)?;
+    Some(format!("{prefix}{base}.{method}"))
+}
+
+#[derive(Clone, Copy)]
+enum Selector<'a> {
+    Other,
+    CFamily(&'a [&'a str]),
+    Go,
+    Haskell,
+    JavaScript,
+    Rust,
+    Ruby,
+    Swift,
+    TypeScript(&'a str),
+}
+
+/// Match C-family definitions by the *declared* name. Following only the
+/// declarator avoids mistaking return types, parameters or calls for names.
+fn function_declarator_path<'s>(
+    node: tree_sitter::Node<'_>,
+    source: &'s [u8],
+) -> Option<Vec<&'s str>> {
+    if node.kind() != "function_definition" {
+        return None;
+    }
+    let mut name = node.child_by_field_name("declarator")?;
+    let mut function = false;
+    loop {
+        name = match name.kind() {
+            "function_declarator" => {
+                function = true;
+                name.child_by_field_name("declarator")?
+            }
+            "pointer_declarator" => name.child_by_field_name("declarator")?,
+            "reference_declarator" | "parenthesized_declarator" => name.named_child(0)?,
+            _ => break,
+        };
+    }
+    if !function {
+        return None;
+    }
+    let mut owners = Vec::new();
+    while name.kind() == "qualified_identifier" {
+        if let Some(scope) = name.child_by_field_name("scope") {
+            let owner = scope.child_by_field_name("name").unwrap_or(scope);
+            owners.push(owner.utf8_text(source).ok()?);
+        }
+        name = name.child_by_field_name("name")?;
+    }
+    if !matches!(
+        name.kind(),
+        "identifier" | "field_identifier" | "destructor_name"
+    ) {
+        return None;
+    }
+    owners.push(name.utf8_text(source).ok()?);
+    Some(owners)
+}
+
+/// Read owner segments from the grammar. Colons inside a template argument
+/// belong to its type, and only individual namespace segments may be inline.
+fn scope_parts<'s>(
+    node: tree_sitter::Node<'_>,
+    source: &'s [u8],
+    inline: bool,
+    parts: &mut Vec<(&'s str, bool)>,
+) -> Option<()> {
+    match node.kind() {
+        "nested_namespace_specifier" => {
+            let mut next_inline = inline;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "inline" {
+                    next_inline = true;
+                } else if child.is_named() && !child.is_extra() {
+                    scope_parts(child, source, next_inline, parts)?;
+                    next_inline = false;
+                }
+            }
+        }
+        "qualified_identifier" => {
+            if let Some(owner) = node.child_by_field_name("scope") {
+                scope_parts(owner, source, false, parts)?;
+            }
+            scope_parts(node.child_by_field_name("name")?, source, false, parts)?;
+        }
+        "template_type" => scope_parts(node.child_by_field_name("name")?, source, false, parts)?,
+        _ => parts.push((node.utf8_text(source).ok()?, inline)),
+    }
+    Some(())
+}
+
+/// Match a suffix of the declared name and its lexical owners. Inline
+/// namespaces are optional, even when they repeat a neighboring name.
+fn matches_declaration_path(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    declared: &[&str],
+    wanted: &[&str],
+) -> bool {
+    if wanted.len() <= declared.len() {
+        return declared.ends_with(wanted);
+    }
+    if !wanted.ends_with(declared) {
+        return false;
+    }
+    let wanted = &wanted[..wanted.len() - declared.len()];
+    // pending[i] means we still need the first i components of the selector.
+    // Keep both possibilities at an inline boundary, without backtracking.
+    let mut pending = vec![false; wanted.len() + 1];
+    pending[wanted.len()] = true;
+    let mut parent = node.parent();
+    let mut parts = Vec::new();
+    while let Some(scope) = parent {
+        parent = scope.parent();
+        parts.clear();
+        match scope.kind() {
+            "function_definition" => {
+                let Some(names) = function_declarator_path(scope, source) else {
+                    return false;
+                };
+                parts.extend(names.into_iter().map(|name| (name, false)));
+            }
+            "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" => {
+                let Some(id) = scope.child_by_field_name("name") else {
+                    continue;
+                };
+                let inline = scope.child(0).is_some_and(|child| child.kind() == "inline");
+                if scope_parts(id, source, inline, &mut parts).is_none() {
+                    return false;
+                }
+            }
+            _ => continue,
+        }
+        for &(part, inline) in parts.iter().rev() {
+            for (i, &name) in wanted.iter().enumerate() {
+                pending[i] = (inline && pending[i]) || (pending[i + 1] && name == part);
+            }
+            pending[wanted.len()] &= inline;
+            if pending[0] {
+                return true;
+            }
+            if !pending.contains(&true) {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Recursively collect ALL AST nodes matching the given symbol name.
@@ -52,24 +479,100 @@ fn get_qualified_name<'a>(
 fn find_all_symbol_nodes<'a>(
     node: tree_sitter::Node<'a>,
     symbol_parts: &[&str],
+    selector: Selector<'_>,
     language_impl: &dyn crate::language::language_trait::LanguageImpl,
     content: &'a [u8],
     debug_mode: bool,
-    include_symbol_nodes: bool,
     matches: &mut Vec<tree_sitter::Node<'a>>,
 ) {
     let current_symbol = symbol_parts[0];
     let is_nested = symbol_parts.len() > 1;
     let mut found_here = false;
 
-    // Check if this node is an acceptable parent (function, struct, class, etc.).
-    // Haskell operator definitions can be represented only by a signature node,
-    // so Haskell callers also opt into language-level symbol nodes.
-    if language_impl.is_acceptable_parent(&node)
-        || (include_symbol_nodes && language_impl.is_symbol_node(&node))
+    // Keep walking unmatched initializers, which may contain local types.
+    if matches!(selector, Selector::Go)
+        && go::is_value_spec(node)
+        && !is_nested
+        && go::package_name(node, content, current_symbol).is_some()
+    {
+        matches.push(node);
+        return;
+    }
+
+    // Check the full selector even when the generic traversal has already
+    // consumed an outer scope. An inner namespace may shadow its methods.
+    if let Selector::TypeScript(query) = selector {
+        if typescript::is_signature(node.kind())
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|key| key.utf8_text(content).ok() == query.rsplit('.').next())
+            && typescript::signature_name(node, content)
+                .is_some_and(|name| matches_path(&name, query))
+        {
+            matches.push(node);
+            return;
+        }
+    }
+
+    if let Selector::CFamily(full) = selector {
+        if let Some(declared) = function_declarator_path(node, content) {
+            if matches_declaration_path(node, content, &declared, full) {
+                matches.push(node);
+                return;
+            }
+            // A function can contain local types or define its own return type.
+            // Consume its longest matching prefix before looking for locals.
+            let mut remaining = symbol_parts;
+            for i in (1..symbol_parts.len()).rev() {
+                if declared.last() == Some(&symbol_parts[i - 1])
+                    && matches_declaration_path(
+                        node,
+                        content,
+                        &declared,
+                        &full[..full.len() - symbol_parts.len() + i],
+                    )
+                {
+                    remaining = &symbol_parts[i..];
+                    break;
+                }
+            }
+            for child in node.named_children(&mut node.walk()) {
+                find_all_symbol_nodes(
+                    child,
+                    remaining,
+                    selector,
+                    language_impl,
+                    content,
+                    debug_mode,
+                    matches,
+                );
+            }
+            return;
+        }
+    }
+    if let Some((owner, name)) = method_name(node, content) {
+        if symbol_parts == [name] || owner.is_some_and(|id| symbol_parts == [id, name]) {
+            matches.push(node);
+        }
+        return;
+    }
+
+    // Check if this node is an acceptable parent (function, struct, class, etc.)
+    let js = matches!(selector, Selector::JavaScript | Selector::TypeScript(_));
+    let key = if js {
+        script::declaration_key(node)
+    } else {
+        declaration_field(node, selector)
+    };
+    // The immediate identifiers of an arrow are its parameter and/or body.
+    // Neither declares the function. Still visit nested declarations below.
+    // Haskell operators may have a signature without an implementation.
+    if key.is_some()
+        || (matches!(selector, Selector::Haskell) && language_impl.is_symbol_node(&node))
+        || (language_impl.is_acceptable_parent(&node) && !(js && node.kind() == "arrow_function"))
     {
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] [find_all] Checking node type '{}' at {}:{} for symbol '{}'",
                 node.kind(),
                 node.start_position().row + 1,
@@ -81,13 +584,16 @@ fn find_all_symbol_nodes<'a>(
         // Try to extract the name of this node
         let mut cursor = node.walk();
         for (child_index, child) in node.children(&mut cursor).enumerate() {
-            // Some grammars expose the symbol's name through the "name" field
-            // using a language-specific node kind (e.g. Bash's `word` inside
-            // function_definition), so honor the field in addition to the
-            // well-known identifier node kinds.
-            let is_name_field = node.field_name_for_child(child_index as u32) == Some("name");
-            if is_name_field
+            if key.is_some_and(|key| key != child)
+                || (is_nested && owner_key(node, selector) != Some(child))
+            {
+                continue;
+            }
+            // Bash exposes the function name as a word in the name field.
+            if node.field_name_for_child(child_index as u32) == Some("name")
                 || child.kind() == "identifier"
+                || key == Some(child)
+                || (is_nested && owner_key(node, selector) == Some(child))
                 || child.kind() == "field_identifier"
                 || child.kind() == "type_identifier"
                 || child.kind() == "property_identifier"
@@ -101,17 +607,48 @@ fn find_all_symbol_nodes<'a>(
             // PHP uses "name" for identifiers
             {
                 if let Ok(name) = child.utf8_text(content) {
+                    let name = if child.kind() == "simple_symbol" && node.kind() == "alias" {
+                        name.strip_prefix(':').unwrap_or(name)
+                    } else {
+                        name
+                    };
                     if debug_mode {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [find_all] Found identifier: '{name}' (looking for '{current_symbol}')"
                         );
                     }
 
+                    // The impl's type may be a generic_type. Match the
+                    // actual type name, never its arguments or a trait.
+                    // Keep the full name when displaying specializations.
+                    let generic_owner = is_nested
+                        && matches!(selector, Selector::Rust)
+                        && node.kind() == "impl_item"
+                        && child.kind() == "generic_type"
+                        && child
+                            .child_by_field_name("type")
+                            .and_then(|n| n.utf8_text(content).ok())
+                            == Some(current_symbol);
+                    if generic_owner {
+                        // Only methods declared by this impl may be accessed
+                        // via the shorthand. A local function has another owner.
+                        if symbol_parts.len() == 2 {
+                            if let Some(body) = node.child_by_field_name("body") {
+                                let mut items = body.walk();
+                                matches.extend(body.named_children(&mut items).filter(|&item| {
+                                    item.kind() == "function_item"
+                                        && declares(item, selector, content, symbol_parts[1])
+                                }));
+                            }
+                        }
+                        found_here = true;
+                        break;
+                    }
                     if name == current_symbol {
                         if is_nested {
                             // Found the parent container — search within it for the child symbol
                             if debug_mode {
-                                println!(
+                                eprintln!(
                                     "[DEBUG] [find_all] Found parent '{}', searching for child '{}'",
                                     current_symbol,
                                     symbol_parts[1]
@@ -122,10 +659,10 @@ fn find_all_symbol_nodes<'a>(
                                 find_all_symbol_nodes(
                                     inner_child,
                                     &symbol_parts[1..],
+                                    selector,
                                     language_impl,
                                     content,
                                     debug_mode,
-                                    include_symbol_nodes,
                                     matches,
                                 );
                             }
@@ -133,7 +670,7 @@ fn find_all_symbol_nodes<'a>(
                         } else {
                             // Simple match — this node IS the symbol
                             if debug_mode {
-                                println!(
+                                eprintln!(
                                     "[DEBUG] [find_all] Found symbol '{}' in {} at {}:{}-{}:{}",
                                     current_symbol,
                                     node.kind(),
@@ -164,10 +701,10 @@ fn find_all_symbol_nodes<'a>(
                                         find_all_symbol_nodes(
                                             inner_child,
                                             &symbol_parts[1..],
+                                            selector,
                                             language_impl,
                                             content,
                                             debug_mode,
-                                            include_symbol_nodes,
                                             matches,
                                         );
                                     }
@@ -196,10 +733,10 @@ fn find_all_symbol_nodes<'a>(
             find_all_symbol_nodes(
                 child,
                 symbol_parts,
+                selector,
                 language_impl,
                 content,
                 debug_mode,
-                include_symbol_nodes,
                 matches,
             );
         }
@@ -219,9 +756,9 @@ fn text_search_fallback(
     let is_nested_symbol = symbol_parts.len() > 1;
 
     if debug_mode {
-        println!("\n[DEBUG] ===== Symbol Not Found in AST =====");
-        println!("[DEBUG] Symbol '{symbol}' not found in AST");
-        println!("[DEBUG] Trying text search fallback");
+        eprintln!("\n[DEBUG] ===== Symbol Not Found in AST =====");
+        eprintln!("[DEBUG] Symbol '{symbol}' not found in AST");
+        eprintln!("[DEBUG] Trying text search fallback");
     }
 
     let lines: Vec<&str> = content.lines().collect();
@@ -229,7 +766,7 @@ fn text_search_fallback(
 
     let search_terms = if is_nested_symbol {
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Using fallback search for nested symbol: looking for lines containing all parts"
             );
         }
@@ -239,7 +776,7 @@ fn text_search_fallback(
     };
 
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Performing text search for '{:?}' across {} lines",
             search_terms,
             lines.len()
@@ -251,7 +788,7 @@ fn text_search_fallback(
         if found {
             found_line = Some(i + 1);
             if debug_mode {
-                println!(
+                eprintln!(
                     "[DEBUG] Found symbol '{}' in line {}: '{}'",
                     symbol,
                     i + 1,
@@ -264,15 +801,13 @@ fn text_search_fallback(
 
     if let Some(line_num) = found_line {
         if debug_mode {
-            println!("\n[DEBUG] ===== Symbol Found via Text Search =====");
-            println!("[DEBUG] Found symbol '{symbol}' using text search at line {line_num}");
+            eprintln!("\n[DEBUG] ===== Symbol Found via Text Search =====");
+            eprintln!("[DEBUG] Found symbol '{symbol}' using text search at line {line_num}");
         }
 
-        let start_line = line_num.saturating_sub(context_lines);
-        let end_line = std::cmp::min(line_num + context_lines, lines.len());
-
-        let start_idx = if start_line > 0 { start_line - 1 } else { 0 };
-        let context = lines[start_idx..end_line].join("\n");
+        let start_line = line_num.saturating_sub(context_lines).max(1);
+        let end_line = line_num.saturating_add(context_lines).min(lines.len());
+        let context = lines[start_line - 1..end_line].join("\n");
 
         let filename = path
             .file_name()
@@ -307,6 +842,10 @@ fn text_search_fallback(
             matched_lines: None,
             tokenized_content: Some(tokenized_content),
             lsp_info: None,
+            context_role: None,
+            owner_resolution: None,
+            deferred_reads: Default::default(),
+            call_site: None,
             parent_context: None,
         }]);
     }
@@ -344,19 +883,33 @@ pub fn find_all_symbols_in_file(
     _allow_tests: bool,
     context_lines: usize,
 ) -> Result<Vec<SearchResult>> {
+    resolve_symbols(path, symbol, content, context_lines, &mut None)
+}
+
+fn resolve_symbols(
+    path: &Path,
+    symbol: &str,
+    content: &str,
+    context_lines: usize,
+    first_position: &mut Option<tree_sitter::Point>,
+) -> Result<Vec<SearchResult>> {
+    // An empty file has no source range, even for the whole-file fallback.
+    if content.is_empty() {
+        return Ok(Vec::new());
+    }
     let debug_mode = std::env::var("DEBUG").unwrap_or_default() == "1";
 
     let symbol_parts: Vec<&str> = symbol.split('.').collect();
     let leaf_symbol = *symbol_parts.last().unwrap_or(&symbol);
 
     if debug_mode {
-        println!("\n[DEBUG] ===== Symbol Search (find_all) =====");
+        eprintln!("\n[DEBUG] ===== Symbol Search (find_all) =====");
         if symbol_parts.len() > 1 {
-            println!("[DEBUG] Searching for nested symbol '{symbol}' in file {path:?}");
+            eprintln!("[DEBUG] Searching for nested symbol '{symbol}' in file {path:?}");
         } else {
-            println!("[DEBUG] Searching for symbol '{symbol}' in file {path:?}");
+            eprintln!("[DEBUG] Searching for symbol '{symbol}' in file {path:?}");
         }
-        println!(
+        eprintln!(
             "[DEBUG] Content size: {} bytes, {} lines",
             content.len(),
             content.lines().count()
@@ -365,15 +918,15 @@ pub fn find_all_symbols_in_file(
 
     // Get the effective file extension to determine the language
     // (extensionless shell scripts resolve via first-line shebang sniffing)
-    let extension =
-        crate::language::factory::effective_extension(path, content.lines().next());
+    let extension = crate::language::factory::effective_extension(path, content.lines().next());
 
+    let (extension, header) = crate::language::tree_cache::extraction_header(extension, content)?;
     // Get the language implementation for this extension
     let language_impl = match crate::language::factory::get_language_impl(extension) {
         Some(impl_) => impl_,
         None => {
             if debug_mode {
-                println!(
+                eprintln!(
                     "[DEBUG] Language '{extension}' not supported for AST parsing, returning full file"
                 );
             }
@@ -413,50 +966,72 @@ pub fn find_all_symbols_in_file(
                 matched_lines: None,
                 tokenized_content: Some(tokenized_content),
                 lsp_info: None,
+                context_role: None,
+                owner_resolution: None,
+                deferred_reads: Default::default(),
+                call_site: None,
                 parent_context: None,
             }]);
         }
     };
 
     if debug_mode {
-        println!("[DEBUG] Language detected: {extension}");
-        println!("[DEBUG] Using tree-sitter to parse file");
+        eprintln!("[DEBUG] Language detected: {extension}");
+        eprintln!("[DEBUG] Using tree-sitter to parse file");
     }
 
     // Parse the file with tree-sitter using pooled parser
-    let mut parser = crate::language::get_pooled_parser(extension)
-        .map_err(|e| anyhow::anyhow!("Failed to get pooled parser: {}", e))?;
-
-    let tree = parser
-        .parse(content.as_bytes(), None)
-        .ok_or_else(|| anyhow::anyhow!("Failed to parse file"))?;
-
-    // Return parser to pool for reuse
-    crate::language::return_pooled_parser(extension, parser);
+    let tree = if let Some(tree) = header {
+        tree
+    } else {
+        let mut parser = crate::language::get_pooled_parser(extension)
+            .map_err(|e| anyhow::anyhow!("Failed to get pooled parser: {}", e))?;
+        let tree = parser.parse(content.as_bytes(), None);
+        crate::language::return_pooled_parser(extension, parser);
+        tree.ok_or_else(|| anyhow::anyhow!("Failed to parse file"))?
+    };
 
     let root_node = tree.root_node();
-    let include_symbol_nodes = matches!(extension, "hs" | "lhs");
 
     if debug_mode {
-        println!("[DEBUG] File parsed successfully");
-        println!("[DEBUG] Root node type: {}", root_node.kind());
-        println!("[DEBUG] Searching for all matches of '{symbol}' in AST");
+        eprintln!("[DEBUG] File parsed successfully");
+        eprintln!("[DEBUG] Root node type: {}", root_node.kind());
+        eprintln!("[DEBUG] Searching for all matches of '{symbol}' in AST");
     }
 
     // Collect all matching nodes
     let mut matched_nodes = Vec::new();
+    let is_typescript = matches!(extension, "ts" | "tsx");
+    let selector = match extension {
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "hh" => Selector::CFamily(&symbol_parts),
+        "go" => Selector::Go,
+        "hs" | "lhs" => Selector::Haskell,
+        "ts" | "tsx" => Selector::TypeScript(symbol),
+        "js" | "jsx" | "cjs" | "mjs" => Selector::JavaScript,
+        "rb" => Selector::Ruby,
+        "rs" => Selector::Rust,
+        "swift" => Selector::Swift,
+        _ => Selector::Other,
+    };
+    let script = matches!(selector, Selector::JavaScript | Selector::TypeScript(_));
     find_all_symbol_nodes(
         root_node,
         &symbol_parts,
+        selector,
         language_impl.as_ref(),
         content.as_bytes(),
         debug_mode,
-        include_symbol_nodes,
         &mut matched_nodes,
     );
+    // Preserve read-only fallback (e.g. export as namespace) for bare
+    // queries, but never let a use displace a real definition.
+    let is_definition = |node| declares(node, selector, content.as_bytes(), leaf_symbol);
+    if symbol_parts.len() > 1 || matched_nodes.iter().copied().any(is_definition) {
+        matched_nodes.retain(|&node| is_definition(node));
+    }
 
     if debug_mode {
-        println!(
+        eprintln!(
             "[DEBUG] Found {} AST matches for '{symbol}'",
             matched_nodes.len()
         );
@@ -466,12 +1041,12 @@ pub fn find_all_symbols_in_file(
     // try receiver-based method resolution. This handles languages like Go
     // where methods are declared at the module level with a receiver parameter
     // (e.g., `func (r *Type) Method()`) instead of being nested inside the type.
-    if matched_nodes.is_empty() && symbol_parts.len() > 1 {
+    if matched_nodes.is_empty() && symbol_parts.len() == 2 && !symbol_parts.contains(&"") {
         let parent_name = symbol_parts[0];
         let method_name = symbol_parts[1];
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Trying receiver-based method resolution for '{parent_name}.{method_name}'"
             );
         }
@@ -483,27 +1058,12 @@ pub fn find_all_symbols_in_file(
                     language_impl.get_receiver_type(&child, content.as_bytes())
                 {
                     if receiver_type == parent_name {
-                        // Check if this node's method name matches
-                        let mut name_cursor = child.walk();
-                        for name_child in child.children(&mut name_cursor) {
-                            if name_child.kind() == "field_identifier"
-                                || name_child.kind() == "identifier"
-                                || name_child.kind() == "property_identifier"
-                            {
-                                if let Ok(name) = name_child.utf8_text(content.as_bytes()) {
-                                    if name == method_name {
-                                        if debug_mode {
-                                            println!(
-                                                "[DEBUG] Found receiver method '{parent_name}.{method_name}' at lines {}-{}",
-                                                child.start_position().row + 1,
-                                                child.end_position().row + 1
-                                            );
-                                        }
-                                        matched_nodes.push(child);
-                                        break;
-                                    }
-                                }
-                            }
+                        if child
+                            .child_by_field_name("name")
+                            .and_then(|name| name.utf8_text(content.as_bytes()).ok())
+                            == Some(method_name)
+                        {
+                            matched_nodes.push(child);
                         }
                     }
                 }
@@ -511,19 +1071,18 @@ pub fn find_all_symbols_in_file(
         }
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "[DEBUG] Receiver-based resolution found {} matches",
                 matched_nodes.len()
             );
         }
     }
 
-    // If no AST matches, fall back to text search
-    if matched_nodes.is_empty() {
-        return text_search_fallback(path, symbol, content, context_lines, debug_mode);
+    if leaf_symbol == "_" {
+        matched_nodes.retain(|&node| !read_only_constant(node, selector));
     }
 
-    if include_symbol_nodes
+    if matches!(selector, Selector::Haskell)
         && matched_nodes
             .iter()
             .any(|node| !matches!(node.kind(), "signature" | "default_signature"))
@@ -531,30 +1090,140 @@ pub fn find_all_symbols_in_file(
         matched_nodes.retain(|node| !matches!(node.kind(), "signature" | "default_signature"));
     }
 
-    // Build SearchResults with qualified names for disambiguation
+    // Single-symbol consumers use the first result. Keep overloads and
+    // prototypes available, but put implementations ahead of declarations.
+    if matches!(extension, "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "hh") {
+        matched_nodes.sort_by_key(|node| node.kind() != "function_definition");
+    }
+
+    // Recursive traversal may reach local bindings in another method of
+    // the selected owner. Check the same name we print for replay.
+    let mut named: Vec<_> = matched_nodes
+        .into_iter()
+        .map(|found_node| {
+            let signature = is_typescript && typescript::is_signature(found_node.kind());
+            // Build qualified name for disambiguation
+            let qualified_name = if signature {
+                typescript::signature_name(found_node, content.as_bytes())
+                    .unwrap_or_else(|| leaf_symbol.to_owned())
+            } else if let Some(name) = script
+                .then(|| script::qualified_name(found_node, content.as_bytes()))
+                .flatten()
+            {
+                name
+            } else {
+                get_qualified_name(
+                    found_node,
+                    leaf_symbol,
+                    selector,
+                    language_impl.as_ref(),
+                    content.as_bytes(),
+                )
+            };
+
+            (found_node, qualified_name, signature)
+        })
+        .collect();
+    if symbol_parts.len() > 1 {
+        // Prefer an exact selector printed by dry-run, keeping every overload.
+        if named.iter().any(|(_, name, _)| name == symbol) {
+            named.retain(|(_, name, _)| name == symbol);
+        } else {
+            named.retain(|(node, name, _)| {
+                matches_path(name, symbol)
+                    // The user can omit inline namespaces although the
+                    // returned qualified name includes their full spelling.
+                    || matches!(selector, Selector::CFamily(_))
+                        && function_declarator_path(*node, content.as_bytes()).is_some_and(|path| {
+                            matches_declaration_path(*node, content.as_bytes(), &path, &symbol_parts)
+                        })
+                    || matches!(selector, Selector::Rust)
+                        && rust_method_shorthand(*node, name, content.as_bytes())
+                            .is_some_and(|short| matches_path(&short, symbol))
+            });
+        }
+    }
+    if named.is_empty() {
+        return text_search_fallback(path, symbol, content, context_lines, debug_mode);
+    }
     let filename = path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let results: Vec<SearchResult> = matched_nodes
+    // Go documentation often starts with the value's name. Keep the actual
+    // binding for position lookups, including later names in a shared spec.
+    if matches!(selector, Selector::Go) {
+        if let Some((node, _, _)) = named.first() {
+            if go::is_value_spec(*node) {
+                *first_position = go::package_name(*node, content.as_bytes(), leaf_symbol)
+                    .map(|id| id.start_position());
+            }
+        }
+    }
+    let results = named
         .into_iter()
-        .map(|found_node| {
-            let node_start_line = found_node.start_position().row + 1;
-            let node_end_line = found_node.end_position().row + 1;
-            let node_text = &content[found_node.start_byte()..found_node.end_byte()];
+        .filter_map(|(found_node, qualified_name, signature)| {
+            // Go names belong to spec nodes. For a standalone declaration
+            // include its keyword. Parenthesized groups end after the spec,
+            // and expanding those would bring in unrelated siblings.
+            let standalone = found_node.parent().filter(|parent| {
+                extension == "go"
+                    && matches!(
+                        (parent.kind(), found_node.kind()),
+                        ("type_declaration", "type_spec" | "type_alias")
+                            | ("const_declaration", "const_spec")
+                            | ("var_declaration", "var_spec")
+                    )
+                    && !parent.has_error()
+                    && parent.end_byte() == found_node.end_byte()
+            });
+            let (first, last) = if matches!(selector, Selector::Go) && go::is_value_spec(found_node)
+            {
+                go::value_bounds(standalone.unwrap_or(found_node), content)
+            } else if let Some(declaration) = standalone {
+                (declaration, found_node)
+            } else if script
+                && found_node.kind() == "variable_declarator"
+                && script::callable_binding(found_node).is_some()
+            {
+                let decl = script::binding_span(found_node);
+                (decl, decl)
+            } else if signature {
+                typescript::signature_bounds(found_node)
+            } else {
+                let start = crate::language::declaration::start(found_node);
+                let first = if script {
+                    script::with_export(start)
+                } else {
+                    start
+                };
+                (first, found_node)
+            };
+            let first = if script {
+                script::split_export(first, content).unwrap_or(first)
+            } else {
+                first
+            };
+            let verified = is_definition(found_node)
+                && !read_only_constant(found_node, selector)
+                && standalone_binding(found_node)
+                && !found_node.has_error()
+                && !found_node.is_missing();
+            let last = if matches!(selector, Selector::Ruby) && found_node.kind() == "assignment" {
+                ruby_assignment_end(last)?
+            } else if script {
+                script::declaration_end(last)
+            } else {
+                last
+            };
+            let node_start_line = first.start_position().row + 1;
+            let node_end_line = last.end_position().row + 1;
+            let node_text = &content[first.start_byte()..last.end_byte()];
             let node_text_str = node_text.to_string();
 
-            // Build qualified name for disambiguation
-            let qualified_name = get_qualified_name(
-                found_node,
-                leaf_symbol,
-                language_impl.as_ref(),
-                content.as_bytes(),
-            );
-
             if debug_mode {
-                println!(
+                eprintln!(
                     "[DEBUG] Match: {} ({}) at lines {}-{}",
                     qualified_name,
                     found_node.kind(),
@@ -566,12 +1235,12 @@ pub fn find_all_symbols_in_file(
             let tokenized_content =
                 crate::ranking::preprocess_text_with_filename(&node_text_str, &filename);
 
-            SearchResult {
+            Some(SearchResult {
                 file: path.to_string_lossy().to_string(),
                 lines: (node_start_line, node_end_line),
                 node_type: found_node.kind().to_string(),
                 code: node_text_str,
-                symbol_signature: Some(qualified_name),
+                symbol_signature: verified.then_some(qualified_name),
                 matched_by_filename: None,
                 rank: None,
                 score: None,
@@ -593,8 +1262,12 @@ pub fn find_all_symbols_in_file(
                 matched_lines: None,
                 tokenized_content: Some(tokenized_content),
                 lsp_info: None,
+                context_role: None,
+                owner_resolution: None,
+                deferred_reads: Default::default(),
+                call_site: None,
                 parent_context: None,
-            }
+            })
         })
         .collect();
 
@@ -625,8 +1298,17 @@ pub fn find_symbol_in_file(
     _allow_tests: bool,
     context_lines: usize,
 ) -> Result<SearchResult> {
-    let results = find_all_symbols_in_file(path, symbol, content, _allow_tests, context_lines)?;
-    results
+    first_symbol(path, symbol, content, context_lines, &mut None)
+}
+
+fn first_symbol(
+    path: &Path,
+    symbol: &str,
+    content: &str,
+    context_lines: usize,
+    position: &mut Option<tree_sitter::Point>,
+) -> Result<SearchResult> {
+    resolve_symbols(path, symbol, content, context_lines, position)?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("Symbol '{}' not found in file {:?}", symbol, path))
@@ -640,10 +1322,14 @@ pub fn find_symbol_in_file_with_position(
     path: &Path,
     symbol: &str,
     content: &str,
-    allow_tests: bool,
+    _allow_tests: bool,
     context_lines: usize,
 ) -> Result<(SearchResult, Option<(u32, u32)>)> {
-    let result = find_symbol_in_file(path, symbol, content, allow_tests, context_lines)?;
+    let mut exact = None;
+    let result = first_symbol(path, symbol, content, context_lines, &mut exact)?;
+    if let Some(point) = exact {
+        return Ok((result, Some((point.row as u32, point.column as u32))));
+    }
     let needle = symbol.split('.').next_back().unwrap_or(symbol);
     let lines: Vec<&str> = content.lines().collect();
     let start = result.lines.0.saturating_sub(1);
@@ -665,6 +1351,237 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn named_constants_resolve_declarations_not_comments_or_uses() {
+        for (file, text, kind, expected) in [
+            ("box.rs", "// Limit::MAX\nstruct Limit;\nimpl Limit {\nfn read() { const MAX: u8 = 0; }\nconst MAX: u8 =\n  23;\n}\nstruct Alt; impl Alt { const MAX: u8 = 12; }", "const_item", "const MAX: u8 =\n  23;"),
+            ("box.rb", "# Limit::MAX\nmodule MathKit\nclass Limit\nMAX = 23\nend\nend\nclass Alt\nMAX = 12\nend", "assignment", "MAX = 23"),
+        ] {
+            let get = |name| find_all_symbols_in_file(Path::new(file), name, text, false, 0).unwrap();
+            let hits = get("Limit.MAX");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].node_type, kind);
+            assert_eq!(hits[0].code, expected);
+            assert!(hits[0].symbol_signature.is_none());
+            assert_eq!(get("MAX").len(), 2);
+            assert!(get("Unknown.MAX").is_empty());
+        }
+    }
+
+    #[test]
+    fn constant_reads_do_not_authorize_edits_or_leak_nested_owners() {
+        for (file, symbol, source) in [
+            ("lib.rs", "_", "const _: usize = 0;"),
+            (
+                "lib.rs",
+                "Box.ONE",
+                "impl Other for Box { const ONE: u8 = 1; }",
+            ),
+            (
+                "lib.rb",
+                "Box.INFO",
+                "class Box\n INFO = <<~TEXT\n   hello\n TEXT\nend",
+            ),
+            (
+                "lib.rb",
+                "Box.INFO",
+                "class Box\n class Inner\n INFO = 42\n end\nend",
+            ),
+            ("lib.rb", "Box.INFO", "class Box\n INFO = (SECOND = 4)\nend"),
+        ] {
+            let hits = find_all_symbols_in_file(Path::new(file), symbol, source, false, 0).unwrap();
+            assert!(hits.iter().all(|r| r.symbol_signature.is_none()));
+            if source.contains("<<") {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].code, "INFO = <<~TEXT\n   hello\n TEXT");
+            } else if !source.contains("SECOND") {
+                assert!(
+                    hits.iter().all(|r| r.node_type == "text_search"),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_heredocs_never_borrow_a_sibling_body() {
+        let source = "LEFT = <<~X; RIGHT = <<~Y\n abc\nX\n xyz\nY\n";
+        for name in ["LEFT", "RIGHT"] {
+            let hits =
+                find_all_symbols_in_file(Path::new("lib.rb"), name, source, false, 0).unwrap();
+            assert!(hits.is_empty());
+        }
+        let source = "BOTH = [<<~X, <<~Y] # label\n abc\nX\n xyz\nY\n";
+        let hits = find_all_symbols_in_file(Path::new("lib.rb"), "BOTH", source, false, 0).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].code, source.trim_end());
+        assert!(hits[0].symbol_signature.is_none());
+    }
+
+    #[test]
+    fn comments_after_script_blocks_stay_outside_the_symbol_span() {
+        let source = "function f(){} function g(){ /* inside */ } // outside\n";
+        let hits = find_all_symbols_in_file(Path::new("code.js"), "g", source, false, 0).unwrap();
+        assert_eq!(hits[0].code, "function g(){ /* inside */ }");
+    }
+
+    #[test]
+    fn ruby_operator_methods_prefer_declarations_and_replay_their_owner() {
+        let code = "\
+# [] is also used in the documentation
+values = []
+class Buffer
+  def [](index)
+    fetch(index)
+  end
+  def []=(index, value); store(index, value); end
+end
+class Map
+  def self.[](key); new(key); end
+end
+";
+        let get = |name: &str| {
+            find_all_symbols_in_file(Path::new("map.rb"), name, code, false, 0).unwrap()
+        };
+        let hits = get("[]");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].node_type, "method");
+        assert_eq!(hits[0].lines, (4, 6));
+        assert_eq!(hits[0].symbol_signature.as_deref(), Some("Buffer.[]"));
+        assert_eq!(hits[1].node_type, "singleton_method");
+        assert_eq!(hits[1].symbol_signature.as_deref(), Some("Map.[]"));
+        for hit in hits {
+            let replay = get(hit.symbol_signature.as_deref().unwrap());
+            assert_eq!(replay.len(), 1);
+            assert_eq!(replay[0].code, hit.code);
+        }
+        assert_eq!(get("Buffer.[]=")[0].lines, (7, 7));
+    }
+
+    #[test]
+    fn ruby_alias_matches_only_the_new_static_name() {
+        let code = "\
+# mentions duplicate before the declaration
+class Record
+  def merge(other); self; end
+  alias duplicate merge
+  alias :+ :merge
+  alias << merge
+  def receiver.attach; end
+end
+";
+        let get =
+            |name| find_all_symbols_in_file(Path::new("record.rb"), name, code, false, 0).unwrap();
+        for (query, declaration) in [
+            ("duplicate", "alias duplicate merge"),
+            ("Record.+", "alias :+ :merge"),
+            ("<<", "alias << merge"),
+        ] {
+            let hits = get(query);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].node_type, "alias");
+            assert_eq!(hits[0].code, declaration);
+        }
+        let original = get("merge");
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].node_type, "method");
+        assert_eq!(get("receiver")[0].node_type, "text_search");
+    }
+
+    #[test]
+    fn owners_are_declarations_and_not_return_types() {
+        for (path, source, name) in [
+            (
+                "box.rs",
+                "impl Box { fn read() -> Other { todo!() } }",
+                "Box.read",
+            ),
+            (
+                "box.py",
+                "class A:\n    class B:\n        def read(self): pass",
+                "A.B.read",
+            ),
+            ("box.rb", "class A::B; def read; end; end", "A::B.read"),
+            ("box.swift", "class Box { func read() {} }", "Box.read"),
+            ("Box.java", "class Box { Box() {} }", "Box.Box"),
+        ] {
+            let results =
+                find_all_symbols_in_file(Path::new(path), name, source, false, 0).unwrap();
+            assert_eq!(results.len(), 1, "{path}");
+            assert_eq!(results[0].symbol_signature.as_deref(), Some(name), "{path}");
+        }
+    }
+
+    #[test]
+    fn swift_operators_use_the_function_name_rather_than_an_expression() {
+        let code = "let sum = 1 + 2\nfunc + (a: Box, b: Box) -> Box { return a }\n";
+        let hits = find_all_symbols_in_file(Path::new("box.swift"), "+", code, false, 0).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node_type, "function_declaration");
+        assert_eq!(hits[0].lines, (2, 2));
+    }
+
+    #[test]
+    fn go_type_keeps_its_keyword_without_expanding_grouped_siblings() {
+        let code = "package app\ntype Handle struct {\n  Name string\n}\ntype (\n  Level int\n  Other bool\n)\n";
+        let get =
+            |name| find_all_symbols_in_file(Path::new("store.go"), name, code, false, 0).unwrap();
+        let hits = get("Handle");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].lines, (2, 4));
+        assert_eq!(hits[0].code, "type Handle struct {\n  Name string\n}");
+        let hits = get("Level");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].lines, (6, 6));
+        assert_eq!(hits[0].code.trim(), "Level int");
+    }
+
+    #[test]
+    fn text_fallback_reports_the_inclusive_source_range() {
+        let source = "first\r\nsecond\r\nthird\r\nlast\r\n";
+        for (name, context, bounds, expected) in [
+            ("first", 2, (1, 3), "first\nsecond\nthird"),
+            ("second", 0, (2, 2), "second"),
+            ("last", 1, (3, 4), "third\nlast"),
+            ("third", usize::MAX, (1, 4), "first\nsecond\nthird\nlast"),
+        ] {
+            let hits =
+                text_search_fallback(Path::new("lib.rs"), name, source, context, false).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].lines, bounds);
+            assert_eq!(hits[0].code, expected);
+        }
+    }
+
+    #[test]
+    fn empty_files_have_no_symbol_range() {
+        for path in ["empty.py", "empty.xyz"] {
+            let hits =
+                find_all_symbols_in_file(Path::new(path), "name", "", false, usize::MAX).unwrap();
+            assert!(hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn swift_and_csharp_symbols_extract_the_callable_body() {
+        for (path, source, kind) in [
+            (
+                "Demo.swift",
+                "func add(x: Int) -> Int {\n    return x + 1\n}",
+                "function_declaration",
+            ),
+            (
+                "Demo.cs",
+                "class Demo {\n    int add(int x) {\n        return x + 1;\n    }\n}",
+                "method_declaration",
+            ),
+        ] {
+            let result = find_symbol_in_file(Path::new(path), "add", source, false, 0).unwrap();
+            assert_eq!(result.node_type, kind);
+            assert!(result.code.contains("return x + 1"));
+        }
+    }
 
     #[test]
     fn test_find_symbol_unsupported_language_returns_full_file() {

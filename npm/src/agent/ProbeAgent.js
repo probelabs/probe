@@ -62,7 +62,7 @@ import {
   listSkillsSchema,
   useSkillSchema
 } from './tools.js';
-import { createMessagePreview, detectStuckResponse } from '../tools/common.js';
+import { createMessagePreview, detectStuckResponse, rawSearchSchema } from '../tools/common.js';
 import { taskSchema } from './tasks/taskTool.js';
 import { FileTracker } from '../tools/fileTracker.js';
 import {
@@ -2601,7 +2601,7 @@ export class ProbeAgent {
   _getToolSchemaAndDescription(toolName) {
     const toolMap = {
       search: {
-        schema: searchSchema,
+        schema: this.searchDelegate ? searchSchema : rawSearchSchema,
         description: this.searchDelegate
           ? 'Search code in the repository by asking a question. Accepts natural language questions — a subagent breaks them into targeted keyword searches and returns extracted code blocks. Do NOT formulate keyword queries yourself.'
           : 'Search code in the repository using keyword queries with Elasticsearch syntax. Handles stemming, case-insensitive matching, and camelCase/snake_case splitting automatically — do NOT try keyword variations manually.'

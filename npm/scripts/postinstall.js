@@ -29,18 +29,11 @@ const binDir = path.resolve(__dirname, '..', 'bin');
  */
 async function main() {
 	try {
-		// Skip postinstall in CI environments to prevent wrong binaries from being packaged
+		// CI may unpack the local release archive but must never fetch a binary.
 		const isCI = process.env.CI || process.env.GITHUB_ACTIONS || process.env.CONTINUOUS_INTEGRATION || 
 		             process.env.BUILD_NUMBER || process.env.JENKINS_URL || process.env.TRAVIS ||
 		             process.env.CIRCLECI || process.env.GITLAB_CI;
 		
-		if (isCI) {
-			if (process.env.DEBUG === '1' || process.env.VERBOSE === '1') {
-				console.log('Detected CI environment, skipping probe binary download');
-			}
-			return;
-		}
-
 		// Skip postinstall if binary already exists (for development)
 		const isWindows = process.platform === 'win32';
 		const targetBinaryName = isWindows ? 'probe.exe' : 'probe-binary';
@@ -49,6 +42,20 @@ async function main() {
 		if (await fs.pathExists(targetBinaryPath)) {
 			if (process.env.DEBUG === '1' || process.env.VERBOSE === '1') {
 				console.log(`Probe binary already exists at ${targetBinaryPath}, skipping download`);
+			}
+			return;
+		}
+
+		// A source checkout has no release archive. Leave its bin directory
+		// untouched, including when running the publisher's own npm install.
+		if (isCI) {
+			const { version } = await fs.readJson(path.join(__dirname, '..', 'package.json'));
+			try {
+				await extractBundledBinary(version);
+			} catch (error) {
+				if (process.env.DEBUG === '1' || process.env.VERBOSE === '1') {
+					console.error(`Skipping binary installation in CI: ${error.message}`);
+				}
 			}
 			return;
 		}

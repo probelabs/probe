@@ -10,81 +10,14 @@ import { extract } from '../extract.js';
 import { symbols } from '../symbols.js';
 import { delegate } from '../delegate.js';
 import { analyzeAll } from './analyzeAll.js';
-import { searchSchema, searchDelegateSchema, querySchema, extractSchema, symbolsSchema, delegateSchema, analyzeAllSchema, searchDescription, searchDelegateDescription, queryDescription, extractDescription, delegateDescription, analyzeAllDescription, parseTargets, parseAndResolvePaths, resolveTargetPath } from './common.js';
+import { rawSearchSchema, searchDelegateSchema, querySchema, extractSchema, symbolsSchema, delegateSchema, analyzeAllSchema, searchDescription, searchDelegateDescription, queryDescription, extractDescription, delegateDescription, analyzeAllDescription, parseTargets, parseAndResolvePaths, parseSearchRoots, resolveTargetPath } from './common.js';
 import { existsSync } from 'fs';
-import { formatErrorForAI } from '../utils/error-types.js';
+import { resolve } from 'node:path';
+import { formatErrorForAI, ParameterError } from '../utils/error-types.js';
 import { annotateOutputWithHashes } from './hashline.js';
 import { createLanguageModel } from '../utils/provider.js';
 import { truncateForSpan } from '../agent/simpleTelemetry.js';
-
-/**
- * Auto-quote search query terms that contain mixed case or underscores.
- * Unquoted camelCase like "limitDRL" gets split by stemming into "limit" + "DRL".
- * This wraps such terms in quotes so they match as literal strings.
- *
- * Examples:
- *   "limitDRL limitRedis"    → '"limitDRL" "limitRedis"'
- *   "ThrottleRetryLimit"     → '"ThrottleRetryLimit"'
- *   "allowed_ips"            → '"allowed_ips"'
- *   "rate limit"             → 'rate limit'  (no change, all lowercase)
- *   '"already quoted"'       → '"already quoted"'  (no change)
- *   'foo AND bar'            → 'foo AND bar'  (operators preserved)
- */
-function autoQuoteSearchTerms(query) {
-	if (!query || typeof query !== 'string') return query;
-
-	// Split on whitespace, preserving quoted strings and operators
-	const tokens = [];
-	let i = 0;
-	while (i < query.length) {
-		// Skip whitespace
-		if (/\s/.test(query[i])) {
-			i++;
-			continue;
-		}
-		// Quoted string — keep as-is
-		if (query[i] === '"') {
-			const end = query.indexOf('"', i + 1);
-			if (end !== -1) {
-				tokens.push(query.substring(i, end + 1));
-				i = end + 1;
-			} else {
-				// Unclosed quote — take rest
-				tokens.push(query.substring(i));
-				break;
-			}
-			continue;
-		}
-		// Unquoted token
-		let j = i;
-		while (j < query.length && !/\s/.test(query[j]) && query[j] !== '"') {
-			j++;
-		}
-		tokens.push(query.substring(i, j));
-		i = j;
-	}
-
-	// Boolean operators that should not be quoted
-	const operators = new Set(['AND', 'OR', 'NOT']);
-
-	const result = tokens.map(token => {
-		// Already quoted
-		if (token.startsWith('"')) return token;
-		// Boolean operator
-		if (operators.has(token)) return token;
-		// Check if token needs quoting: has camelCase/PascalCase transitions or underscores
-		// Simple capitalized words like "Redis" or "Limiter" should NOT be quoted —
-		// only quote when there's an actual case transition (e.g., "getUserData", "NewSlidingLog")
-		const hasUnderscore = token.includes('_');
-		const hasCaseTransition = /[a-z][A-Z]/.test(token) || /[A-Z]{2,}[a-z]/.test(token);
-		if (hasCaseTransition || hasUnderscore) {
-			return `"${token}"`;
-		}
-		return token;
-	});
-
-	return result.join(' ');
-}
+import { autoQuoteSearchTerms, isProseQuestion } from './searchTerms.js';
 
 const CODE_SEARCH_SCHEMA = {
 	type: 'object',
@@ -510,7 +443,8 @@ function compactSearchFooter(output) {
  * 
  * @param {Object} [options] - Configuration options
  * @param {string} [options.sessionId] - Session ID for caching search results
- * @param {number} [options.maxTokens=10000] - Default max tokens
+ * @param {number} [options.maxTokens=20000] - Default max tokens
+ * @param {number} [options.maxResults] - Default page length. Plain questions default to 20 results.
  * @param {boolean} [options.debug=false] - Enable debug logging
  * @returns {Object} Configured search tool
  */
@@ -576,8 +510,10 @@ export const searchTool = (options = {}) => {
 		description: searchDelegate
 			? searchDelegateDescription
 			: searchDescription,
-		inputSchema: searchDelegate ? searchDelegateSchema : searchSchema,
+		inputSchema: searchDelegate ? searchDelegateSchema : rawSearchSchema,
 		execute: async ({ query: searchQuery, path, allow_tests, exact, maxTokens: paramMaxTokens, language, session, nextPage, workingDirectory }) => {
+			// Read the caller's syntax before any quoting can hide operators.
+			const pageQuestion = !exact && isProseQuestion(searchQuery);
 			// Auto-quote mixed-case and underscore terms to prevent unwanted stemming/splitting
 			// Skip when exact=true since that already preserves the literal string
 			if (!exact && searchQuery) {
@@ -594,28 +530,29 @@ export const searchTool = (options = {}) => {
 			// Use workingDirectory (injected by _buildNativeTools at runtime) > cwd from config > fallback
 			const effectiveSearchCwd = workingDirectory || options.cwd || '.';
 
-			// Parse and resolve paths (supports comma-separated and relative paths)
 			let searchPaths;
-			if (path) {
-				searchPaths = parseAndResolvePaths(path, effectiveSearchCwd);
+			try {
+				searchPaths = searchDelegate
+					? parseAndResolvePaths(path, effectiveSearchCwd)
+					: parseSearchRoots(path, effectiveSearchCwd);
+				if (!searchPaths.length) searchPaths = [effectiveSearchCwd];
+			} catch (error) {
+				return `ERROR: ${error.message}`;
 			}
 
-			// Default to cwd or '.' if no paths provided
-			if (!searchPaths || searchPaths.length === 0) {
-				searchPaths = [effectiveSearchCwd];
-			}
-
-			// Join paths with space for CLI (probe search supports multiple paths)
+			// Keep the display label separate from the CLI arguments and cursor keys.
 			const searchPath = searchPaths.join(' ');
 
 			const searchOptions = {
 				query: searchQuery,
-				path: searchPath,
+				path: searchDelegate || searchPaths.length === 1 ? searchPath : searchPaths,
 				cwd: effectiveSearchCwd, // Working directory for resolving relative paths
 				allowTests: allow_tests ?? true,
 				exact,
 				json: false,
 				maxTokens: effectiveMaxTokens,
+				// Page questions so the native search can carry useful calls forward.
+				maxResults: options.maxResults ?? (pageQuestion ? 20 : undefined),
 				session: session || sessionId, // Use explicit session param, or fall back to options sessionId
 				nextPage, // Pass nextPage parameter for pagination
 				language // Pass language parameter if provided
@@ -637,8 +574,10 @@ export const searchTool = (options = {}) => {
 			if (!searchDelegate) {
 				// Block duplicate non-paginated searches (models sometimes repeat the exact same call)
 				// Allow pagination: only nextPage=true is a legitimate repeat of the same query
-				// Include path in dedup key so same query across different repos is allowed (#520)
-				const searchKey = `${searchPath}::${searchQuery}::${exact || false}::${language || ''}`;
+				// Dependency roots (e.g. js:pkg) resolve differently in each workspace.
+				const scope = [resolve(effectiveSearchCwd), searchPaths];
+				const searchKey = JSON.stringify([scope, searchQuery, exact || false, language || '']);
+				const normalizedKey = JSON.stringify([scope, normalizeQueryConcept(searchQuery)]);
 				let circuitBreakerWarning = '';
 				if (!nextPage) {
 					if (previousSearches.has(searchKey)) {
@@ -664,7 +603,6 @@ export const searchTool = (options = {}) => {
 
 					// Fuzzy concept dedup: catch quote/syntax variations of the same failed concept
 					// e.g., "func ctxGetData", "ctxGetData", "ctx.GetData" all normalize to "ctxgetdata"
-					const normalizedKey = `${searchPath}::${normalizeQueryConcept(searchQuery)}`;
 					if (failedConcepts.has(normalizedKey) && failedConcepts.get(normalizedKey) >= 2) {
 						const conceptCount = failedConcepts.get(normalizedKey) + 1;
 						failedConcepts.set(normalizedKey, conceptCount);
@@ -711,7 +649,6 @@ export const searchTool = (options = {}) => {
 					if (typeof result === 'string' && result.includes('No results found')) {
 						// Track consecutive no-results and failed concepts for circuit breaker
 						consecutiveNoResults++;
-						const normalizedKey = `${searchPath}::${normalizeQueryConcept(searchQuery)}`;
 						failedConcepts.set(normalizedKey, (failedConcepts.get(normalizedKey) || 0) + 1);
 						if (debug) {
 							console.error(`[NO-RESULTS] consecutiveNoResults=${consecutiveNoResults}, concept "${normalizeQueryConcept(searchQuery)}" failed ${failedConcepts.get(normalizedKey)}x`);
@@ -1022,8 +959,14 @@ export const extractTool = (options = {}) => {
 		name: 'extract',
 		description: extractDescription,
 		inputSchema: extractSchema,
-		execute: async ({ targets, input_content, line, end_line, allow_tests, context_lines, format, workingDirectory }) => {
+		execute: async ({ targets, input_content, line, end_line, allow_tests, exact_lines, bounded_lines, context_lines, format, workingDirectory }) => {
 			try {
+				const literal = exact_lines || bounded_lines;
+				if (literal && (input_content != null || !targets?.trim())) {
+					throw new ParameterError((exact_lines ? 'exact_lines' : 'bounded_lines') + ' requires explicit targets without input_content', {
+						suggestion: 'Retry with all file:start-end targets and omit input_content.'
+					});
+				}
 				// Use workingDirectory (injected by _buildNativeTools at runtime) > cwd from config > fallback
 				const effectiveCwd = workingDirectory || options.cwd || '.';
 
@@ -1072,7 +1015,7 @@ export const extractTool = (options = {}) => {
 				} else if (targets) {
 					// Parse targets to handle line numbers and symbol names
 					// Now supports both whitespace and comma-separated targets
-					const parsedTargets = parseTargets(targets);
+					const parsedTargets = parseTargets(targets, literal);
 
 					// Resolve relative paths in targets against cwd
 					extractFiles = parsedTargets.map(target => resolveTargetPath(target, effectiveCwd));
@@ -1081,7 +1024,8 @@ export const extractTool = (options = {}) => {
 					// Handles when search returns relative paths (e.g., "gateway/file.go") and
 					// model constructs wrong absolute paths (e.g., /workspace/gateway/file.go
 					// instead of /workspace/tyk/gateway/file.go)
-					if (options.allowedFolders && options.allowedFolders.length > 0) {
+					// A literal read may not silently substitute another workspace's file.
+					if (!literal && options.allowedFolders && options.allowedFolders.length > 0) {
 						const { join: pathJoin, sep: pathSep } = await import('path');
 						extractFiles = extractFiles.map(target => {
 							const { filePart, suffix } = splitTargetSuffix(target);
@@ -1132,6 +1076,8 @@ export const extractTool = (options = {}) => {
 					// Set up extract options with files
 					extractOptions = {
 						files: extractFiles,
+						exactLines: exact_lines,
+						boundedLines: bounded_lines,
 						cwd: effectiveCwd,
 						allowTests: allow_tests ?? true,
 						contextLines: context_lines,
@@ -1167,7 +1113,9 @@ export const extractTool = (options = {}) => {
 				}
 				return results;
 			} catch (error) {
-				console.error('Error executing extract command:', error);
+				if (debug || !(error instanceof ParameterError)) {
+					console.error('Error executing extract command:', error);
+				}
 				return formatErrorForAI(error);
 			}
 		}

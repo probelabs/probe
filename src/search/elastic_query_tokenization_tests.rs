@@ -536,3 +536,40 @@ fn test_workflow_should_not_be_split() {
     assert_eq!(result.len(), 1, "workflow should remain as single term");
     assert_eq!(result, vec!["workflow"]);
 }
+
+#[test]
+fn arithmetic_examples_are_not_search_prefixes() {
+    let q = "Which function handles `(offset << 1) + 9` or `δ - width`?";
+    let parsed = parse_query(q, false).unwrap();
+    assert!(!parsed.has_required_term());
+    assert_eq!(
+        parsed,
+        parse_query(&q.replace(['+', '-'], " "), false).unwrap()
+    );
+    assert_eq!(
+        parse_query(q, true).unwrap(),
+        make_term(vec![q.into()], None, false, false, true)
+    );
+
+    let explicit = "+invoice How does `length + width` affect -draft?";
+    let normalized = inline_arithmetic(explicit).unwrap();
+    assert_eq!(
+        normalized,
+        "+invoice How does `length   width` affect -draft?"
+    );
+    assert!(parse_query(explicit, false).unwrap().has_required_term());
+    assert_eq!(
+        parse_query(explicit, false).unwrap(),
+        parse_query(&normalized, false).unwrap()
+    );
+    for original in [
+        "Find `+invoice -draft` records?",
+        "Find `x +invoice -draft` records?",
+        "What does x + y return?",
+        "What does `x + y return?",
+        "What does \"literal `x + y`\" return?",
+        "What does `x + y` return",
+    ] {
+        assert_eq!(inline_arithmetic(original), None, "{original}");
+    }
+}

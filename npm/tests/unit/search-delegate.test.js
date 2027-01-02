@@ -55,6 +55,64 @@ describe('searchDelegate behavior', () => {
     jest.clearAllMocks();
   });
 
+  test('raw search respects spaces within a single path and quoted commas', async () => {
+    const cwd = process.cwd();
+    const tool = searchTool({ cwd, searchDelegate: false });
+    mockSearch.mockResolvedValue('Found 1 search results');
+    await tool.execute({ query: 'needle', path: 'packages/my app/src' });
+    await tool.execute({ query: 'needle', path: "'a,b', packages/my app/src" });
+    await tool.execute({ query: 'needle', path: ' , , ' });
+    await tool.execute({ query: 'needle', path: '"incomplete' });
+    expect(mockSearch.mock.calls.map(([options]) => options.path)).toEqual([
+      resolve(cwd, 'packages/my app/src'), [resolve(cwd, 'a,b'), resolve(cwd, 'packages/my app/src')]
+    ]);
+  });
+
+  test('raw searches keep a list of roots distinct from the same joined display string', async () => {
+    const cwd = process.cwd();
+    const tool = searchTool({ cwd, searchDelegate: false });
+    const roots = [resolve(cwd, 'first folder'), resolve(cwd, 'second')];
+    mockSearch.mockResolvedValue('Found 1 search results');
+    await tool.execute({ query: 'needle', path: '"first folder",second' });
+    await tool.execute({ query: 'needle', path: '"' + roots.join(' ') + '"' });
+    expect(mockSearch.mock.calls.map(([options]) => options.path)).toEqual([roots, roots.join(' ')]);
+  });
+
+  test.each([
+    ['Why does trimList lose the head?', {}, {}, 20],
+    ['How can a queued_item expire?', { maxResults: 8 }, {}, 8],
+    ['How can a queued_item expire?', {}, { exact: true }, undefined],
+    ['fetchValue OR dropValue', {}, {}, undefined],
+    ['how to use fetchValue path:src', {}, {}, undefined],
+  ])('sets the page size without replacing the budget for %s', async (query, options, request, pageSize) => {
+    const tool = searchTool({ searchDelegate: false, ...options });
+    for (const nextPage of [false, true]) {
+      mockSearch.mockResolvedValueOnce('File: api.ts\n8  const value = 0;\n');
+      await tool.execute({ query, nextPage, ...request });
+      const [sent] = mockSearch.mock.calls.at(-1);
+      expect(sent.maxResults).toBe(pageSize);
+      expect(sent.maxTokens).toBe(20000);
+      if (pageSize) expect(sent.query).toBe(query);
+    }
+    expect(mockSearch).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ['where is file:foo_bar.rs', 'where is file:foo_bar.rs'],
+    ['where is -foo_bar', 'where is -"foo_bar"'],
+    ['where is foo_bar|baz', 'where is "foo_bar"|baz'],
+    ['caller:pkg/api.ts#readFile', 'caller:pkg/api.ts#readFile'],
+    ['(notifyUser OR emitEvent) -path:third_party', '("notifyUser" OR "emitEvent") -path:third_party'],
+    ['limitDRL ?', '"limitDRL" ?'],
+    ['getUserData retry_count?', '"getUserData" "retry_count?"'],
+  ])('passes explicit syntax to the native search without paging it as prose for %s', async (query, expected) => {
+    mockSearch.mockResolvedValueOnce('File: api.ts\n8  const value = 0;\n');
+    await searchTool({ searchDelegate: false }).execute({ query });
+    const [sent] = mockSearch.mock.calls.at(-1);
+    expect(sent.query).toBe(expected);
+    expect(sent.maxResults).toBeUndefined();
+  });
+
   test('keeps code, top skipped paths and pagination without replaying the full skipped file table', async () => {
     const code = 'File: main.go\n42  func find() {}\n\nLimits applied:\n  Max tokens: 500\n\n' +
       'Skipped files due to limits: 1000\n\nRemaining files not shown:\n';
@@ -866,4 +924,24 @@ describe('searchDelegate behavior', () => {
     expect(schema.shape.language).toBeUndefined();
     expect(schema.shape.nextPage).toBeUndefined();
   });
+});
+
+test('dependency deduplication uses the current workspace and blocks true repeats', async () => {
+  const tool = searchTool({ searchDelegate: false });
+  mockSearch.mockReset().mockResolvedValue('Found 1 search results');
+  const request = workingDirectory => tool.execute({ query: 'needle', path: 'js:pkg', workingDirectory });
+  await request('first');
+  await request('second');
+  expect(await request('./first')).toContain('DUPLICATE SEARCH BLOCKED');
+  expect(mockSearch.mock.calls.map(([{ cwd, path }]) => [cwd, path])).toEqual([
+    ['first', 'js:pkg'], ['second', 'js:pkg']
+  ]);
+});
+
+test('an invalid quoted path never delegates a search to the working directory', async () => {
+  mockDelegate.mockClear();
+  const tool = searchTool({ cwd: process.cwd(), searchDelegate: true });
+  const output = await tool.execute({ query: 'Where is the handler?', path: '"not closed' });
+  expect(output).toContain('Unclosed quote');
+  expect(mockDelegate).not.toHaveBeenCalled();
 });

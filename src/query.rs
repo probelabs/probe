@@ -2,9 +2,12 @@ use crate::extract::symbols::{
     is_c_like_extension, is_standard_text_extension, matches_text_extension,
     recover_c_like_functions,
 };
+use crate::language::extensions::{JAVASCRIPT, PYTHON, TYPESCRIPT};
 use anyhow::Result;
 use ast_grep_core::language::{Language, TSLanguage};
-use ast_grep_core::AstGrep;
+use ast_grep_core::matcher::PatternNode;
+use ast_grep_core::meta_var::MetaVariable;
+use ast_grep_core::{AstGrep, Pattern, PatternError};
 use ast_grep_language::SupportLang;
 use colored::*;
 use ignore::WalkBuilder;
@@ -60,6 +63,22 @@ enum ProbeQueryLang {
 }
 
 impl Language for ProbeQueryLang {
+    // Some grammars (including Python) require a legal identifier in place
+    // of the dollar sigil. Parse and recognize metavariables with the same sigil.
+    fn pre_process_pattern<'q>(&self, query: &'q str) -> std::borrow::Cow<'q, str> {
+        match self {
+            Self::Builtin(lang) => lang.pre_process_pattern(query),
+            _ => std::borrow::Cow::Borrowed(query),
+        }
+    }
+
+    fn expando_char(&self) -> char {
+        match self {
+            Self::Builtin(lang) => lang.expando_char(),
+            _ => self.meta_var_char(),
+        }
+    }
+
     fn get_ts_language(&self) -> TSLanguage {
         match self {
             ProbeQueryLang::Builtin(lang) => lang.get_ts_language(),
@@ -94,36 +113,148 @@ fn get_language(lang: &str) -> Option<ProbeQueryLang> {
     }
 }
 
-/// Get the file extension for a language
-fn get_file_extension(lang: &str) -> Vec<&str> {
+/// File extensions accepted by an explicit language filter.
+fn get_file_extensions(lang: &str) -> &'static [&'static str] {
     match lang.to_lowercase().as_str() {
-        "rust" => vec![".rs"],
-        "javascript" => vec![".js", ".jsx", ".mjs"],
-        "typescript" => vec![".ts", ".tsx"],
-        "python" => vec![".py"],
-        "go" => vec![".go"],
-        "c" => vec![".c", ".h"],
-        "cpp" => vec![".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx"],
-        "java" => vec![".java"],
-        "ruby" => vec![".rb"],
-        "php" => vec![".php"],
-        "swift" => vec![".swift"],
-        "haskell" | "hs" | "lhs" => vec![".hs", ".lhs"],
-        "solidity" | "sol" => vec![".sol"],
-        "crystal" | "cr" => vec![".cr"],
-        "csharp" => vec![".cs"],
-        "bash" | "sh" => vec![".sh", ".bash"],
-        "qml" => vec![".qml"],
-        _ => vec![],
+        "rust" => &["rs"],
+        "javascript" => JAVASCRIPT,
+        "typescript" => TYPESCRIPT,
+        "python" => PYTHON,
+        "go" => &["go"],
+        "c" => &["c", "h"],
+        "cpp" => &["cpp", "hpp", "cc", "hh", "cxx", "hxx"],
+        "java" => &["java"],
+        "ruby" => &["rb"],
+        "php" => &["php"],
+        "swift" => &["swift"],
+        "haskell" | "hs" | "lhs" => &["hs", "lhs"],
+        "solidity" | "sol" => &["sol"],
+        "crystal" | "cr" => &["cr"],
+        "csharp" => &["cs"],
+        "bash" | "sh" => &["sh", "bash"],
+        "qml" => &["qml"],
+        _ => &[],
     }
 }
 
+struct QueryIgnoreGlob {
+    pattern: glob::Pattern,
+    directories_only: bool,
+}
+
+#[derive(Default)]
+struct QueryIgnores<'a> {
+    substrings: Vec<&'a str>,
+    globs: Vec<QueryIgnoreGlob>,
+}
+
+/// Compile ignores once for the walk. An exact, explicitly rooted bracket
+/// literal takes precedence over the legacy substring and root-prefix rules.
+fn compile_query_ignores<'a>(
+    patterns: &'a [String],
+    walk_root: &Path,
+    files: &[PathBuf],
+) -> QueryIgnores<'a> {
+    let mut ignores = QueryIgnores::default();
+    // Normalize the pattern prefix only. The walker preserves an explicit "./".
+    let root = walk_root.strip_prefix(".").unwrap_or(walk_root);
+    for original in patterns {
+        if !original.contains(['*', '?', '[']) {
+            ignores.substrings.push(original);
+            continue;
+        }
+        let explicit = original.starts_with("./");
+        let p = original.trim_start_matches("./");
+        // Interpret an explicit root prefix once, never under two roots.
+        let path = Path::new(p.trim_end_matches('/'));
+        let rooted = explicit
+            || path.is_absolute()
+            || (!root.as_os_str().is_empty() && path.starts_with(root));
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let text = relative.to_string_lossy();
+        let directories_only = p.ends_with('/');
+        // Resolve bracketed routes from the existing walk. Only a directory
+        // can disambiguate a pattern ending in a slash.
+        let has_literal = |name: &Path| {
+            files.iter().any(|file| {
+                let scoped = file.strip_prefix(walk_root).unwrap_or(file);
+                let candidate = if directories_only {
+                    scoped.parent().unwrap_or(Path::new(""))
+                } else {
+                    scoped
+                };
+                if rooted {
+                    candidate.starts_with(name)
+                } else {
+                    candidate.ancestors().any(|part| part.ends_with(name))
+                }
+            })
+        };
+        let wildcard = text.contains(['*', '?']);
+        // Resolve an explicit bracket literal under the query first. Consume
+        // a repeated root prefix only if the original path does not exist.
+        let exact = if wildcard || !explicit {
+            None
+        } else if has_literal(path) {
+            Some(path)
+        } else if relative != path && has_literal(relative) {
+            Some(relative)
+        } else {
+            None
+        };
+        // A second raw substring match could hide a similarly named sibling.
+        if exact.is_none() {
+            ignores.substrings.push(original);
+        }
+        let pattern = if let Some(literal) = exact {
+            let literal: PathBuf = literal.components().collect();
+            glob::Pattern::new(&glob::Pattern::escape(&literal.to_string_lossy()))
+        } else if !wildcard && !explicit && has_literal(relative) {
+            glob::Pattern::new(&glob::Pattern::escape(&text))
+        } else {
+            glob::Pattern::new(&text)
+        };
+        if let Ok(pattern) = pattern {
+            ignores.globs.push(QueryIgnoreGlob {
+                pattern,
+                directories_only,
+            });
+        }
+    }
+    ignores
+}
+
+fn matches_query_glob(path: &Path, root: &Path, globs: &[QueryIgnoreGlob]) -> bool {
+    if globs.is_empty() {
+        return false;
+    }
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    let scoped = path.strip_prefix(root).unwrap_or(path);
+    globs.iter().any(|g| {
+        // A trailing slash matches directories only. Skip the leaf file.
+        let skip = usize::from(g.directories_only);
+        let target = if Path::new(g.pattern.as_str()).is_absolute() {
+            path
+        } else {
+            scoped
+        };
+        target
+            .ancestors()
+            .skip(skip)
+            .filter(|part| !part.as_os_str().is_empty())
+            .any(|part| g.pattern.matches_path_with(part, options))
+    })
+}
+
 /// Check if a file should be ignored based on its path
-fn should_ignore_file(file_path: &Path, options: &QueryOptions) -> bool {
+fn should_ignore_file(file_path: &Path, allow_tests: bool, substrings: &[&str]) -> bool {
     let path_str = file_path.to_string_lossy();
 
     // Skip test files if allow_tests is false
-    if !options.allow_tests
+    if !allow_tests
         && (path_str.contains("/test/")
             || path_str.contains("/tests/")
             || path_str.contains("_test.")
@@ -135,8 +266,8 @@ fn should_ignore_file(file_path: &Path, options: &QueryOptions) -> bool {
     }
 
     // Skip files that match custom ignore patterns
-    for pattern in options.ignore {
-        if path_str.contains(pattern) {
+    for pattern in substrings {
+        if path_str.contains(*pattern) {
             return true;
         }
     }
@@ -144,8 +275,79 @@ fn should_ignore_file(file_path: &Path, options: &QueryOptions) -> bool {
     false
 }
 
+// A complete C/C++ type definition has two top-level nodes, the specifier
+// and its terminator. Accept exactly that pair, never the first statement
+// of an arbitrary multi-statement pattern.
+fn terminated_type(pattern: &str, lang: ProbeQueryLang) -> Option<Pattern<ProbeQueryLang>> {
+    let source = lang.pre_process_pattern(pattern);
+    let doc = AstGrep::new(&source, lang);
+    let root = doc.root();
+    let mut children = root.children();
+    let decl = children.next()?;
+    let terminator = children.next()?;
+    if children.next().is_some()
+        || terminator.kind() != ";"
+        || !matches!(
+            decl.kind().as_ref(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        )
+    {
+        return None;
+    }
+    let body = decl.field("body")?;
+    if root.get_ts_node().has_error() {
+        // A sole variadic placeholder is not a legal C++ field. Validate
+        // the declaration with an empty body, then match the original AST.
+        let fields = source
+            .get(body.range())?
+            .strip_prefix('{')?
+            .strip_suffix('}')?;
+        if !matches!(
+            lang.extract_meta_var(fields.trim()),
+            Some(MetaVariable::Multiple | MetaVariable::MultiCapture(_))
+        ) {
+            return None;
+        }
+        let mut empty = source.into_owned();
+        empty.replace_range(body.range(), "{}");
+        if AstGrep::new(empty, lang).root().get_ts_node().has_error() {
+            return None;
+        }
+    }
+    Some(Pattern::from(decl))
+}
+
+fn compile_query(pattern: &str, lang: ProbeQueryLang) -> Option<Pattern<ProbeQueryLang>> {
+    // The string matcher unwraps parse failures. A release build aborts on
+    // panic, so catch_unwind cannot protect a mixed-language search.
+    let parsed = match Pattern::try_new(pattern, lang) {
+        Ok(p) => p,
+        Err(PatternError::MultipleNode(_))
+            if matches!(
+                lang,
+                ProbeQueryLang::Builtin(SupportLang::C | SupportLang::Cpp)
+            ) =>
+        {
+            terminated_type(pattern, lang)?
+        }
+        Err(_) => return None,
+    };
+    // An anonymous ellipsis requires a parent.
+    if let PatternNode::MetaVar {
+        meta_var: MetaVariable::Multiple,
+    } = parsed.node
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Perform an ast-grep query on a single file
-fn query_file(file_path: &Path, options: &QueryOptions) -> Result<Vec<AstMatch>> {
+fn query_file(
+    file_path: &Path,
+    options: &QueryOptions,
+    explicit_pattern: &std::sync::OnceLock<Option<Pattern<ProbeQueryLang>>>,
+) -> Result<Vec<AstMatch>> {
     // Get the file extension
     let file_ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let user_text_extension = matches_text_extension(file_ext, options.text_extensions);
@@ -155,12 +357,7 @@ fn query_file(file_path: &Path, options: &QueryOptions) -> Result<Vec<AstMatch>>
 
     // If language is provided, check if the file has the correct extension
     if let Some(language) = options.language.filter(|_| !force_plain_text) {
-        let extensions = get_file_extension(language);
-        let has_matching_ext = extensions
-            .iter()
-            .any(|&ext| file_path.to_string_lossy().ends_with(ext));
-
-        if !has_matching_ext {
+        if !get_file_extensions(language).contains(&file_ext) {
             return Ok(vec![]);
         }
     }
@@ -184,9 +381,13 @@ fn query_file(file_path: &Path, options: &QueryOptions) -> Result<Vec<AstMatch>>
         // If language is not specified, try to infer from file extension
         let inferred_lang = match file_ext {
             "rs" => Some(ProbeQueryLang::Builtin(SupportLang::Rust)),
-            "js" | "jsx" | "mjs" => Some(ProbeQueryLang::Builtin(SupportLang::JavaScript)),
-            "ts" | "tsx" => Some(ProbeQueryLang::Builtin(SupportLang::TypeScript)),
-            "py" => Some(ProbeQueryLang::Builtin(SupportLang::Python)),
+            ext if JAVASCRIPT.contains(&ext) => {
+                Some(ProbeQueryLang::Builtin(SupportLang::JavaScript))
+            }
+            ext if TYPESCRIPT.contains(&ext) => {
+                Some(ProbeQueryLang::Builtin(SupportLang::TypeScript))
+            }
+            ext if PYTHON.contains(&ext) => Some(ProbeQueryLang::Builtin(SupportLang::Python)),
             "go" => Some(ProbeQueryLang::Builtin(SupportLang::Go)),
             "c" | "h" => Some(ProbeQueryLang::Builtin(SupportLang::C)),
             "cpp" | "hpp" | "cc" | "hh" | "cxx" | "hxx" => {
@@ -217,26 +418,27 @@ fn query_file(file_path: &Path, options: &QueryOptions) -> Result<Vec<AstMatch>>
         }
     };
 
-    // Create the document and grep instance
-    let grep = AstGrep::new(&content, lang);
-
-    // Create the pattern and find all matches
-    let matches = match std::panic::catch_unwind(|| {
-        grep.root().find_all(options.pattern).collect::<Vec<_>>()
-    }) {
-        Ok(matches) => matches,
-        Err(_) => {
-            // Only print error if language is explicitly specified
-            // This suppresses errors during auto-detection
-            if options.language.is_some() {
-                eprintln!(
-                    "Error parsing pattern: '{}' is not a valid ast-grep pattern",
-                    options.pattern
-                );
+    // Text overrides have already returned. For a fixed language compile
+    // once and issue at most one diagnostic across all worker threads.
+    let inferred;
+    let pattern = if let Some(language) = options.language {
+        explicit_pattern.get_or_init(|| {
+            let pattern = compile_query(options.pattern, lang);
+            if pattern.is_none() {
+                eprintln!("Error parsing pattern for {language}. Supply one AST node per query.");
             }
-            return Ok(vec![]);
-        }
+            pattern
+        })
+    } else {
+        inferred = compile_query(options.pattern, lang);
+        &inferred
     };
+    let Some(pattern) = pattern else {
+        return Ok(vec![]);
+    };
+    let grep = AstGrep::new(&content, lang);
+    let root = grep.root();
+    let matches = root.find_all(pattern);
 
     // Convert matches to AstMatch structs
     let mut ast_matches = Vec::new();
@@ -471,7 +673,7 @@ fn supplement_python_function_matches(
 fn should_recover_python_functions(pattern: &str, language: Option<&str>, file_ext: &str) -> bool {
     let is_python = language
         .map(|lang| matches!(lang.to_lowercase().as_str(), "python" | "py"))
-        .unwrap_or(file_ext == "py");
+        .unwrap_or_else(|| PYTHON.contains(&file_ext));
     if !is_python {
         return false;
     }
@@ -592,20 +794,6 @@ fn byte_to_line_column(content: &str, byte: usize) -> (usize, usize) {
 }
 
 pub fn perform_query(options: &QueryOptions) -> Result<Vec<AstMatch>> {
-    // Suppress panic output if language is not specified
-    let suppress_output = options.language.is_none();
-
-    // Set a custom panic hook to suppress panic messages if needed
-    let original_hook = if suppress_output {
-        let original_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {
-            // Do nothing, effectively suppressing the panic message
-        }));
-        Some(original_hook)
-    } else {
-        None
-    };
-
     // Resolve the path if it's a special format (e.g., "go:github.com/user/repo")
     let resolved_path = if let Some(path_str) = options.path.to_str() {
         match resolve_path(path_str) {
@@ -650,35 +838,32 @@ pub fn perform_query(options: &QueryOptions) -> Result<Vec<AstMatch>> {
         builder.git_exclude(false);
     }
 
-    let file_paths: Vec<PathBuf> = builder
+    let mut file_paths: Vec<PathBuf> = builder
         .build()
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
-        .filter(|entry| !should_ignore_file(entry.path(), options))
         .filter(|entry| !file_guard::is_hard_denied_path(entry.path()))
-        .map(|entry| entry.path().to_path_buf())
+        .map(|entry| entry.into_path())
         .collect();
 
-    // Process files in parallel
+    let ignore_root = if !options.ignore.is_empty() && resolved_path.is_file() {
+        resolved_path.parent().unwrap_or(&resolved_path)
+    } else {
+        &resolved_path
+    };
+    let ignores = compile_query_ignores(options.ignore, ignore_root, &file_paths);
+    let csharp_test = crate::language::test_detection::csharp_test_filter(&resolved_path);
+    file_paths.retain(|path| {
+        (options.allow_tests || !csharp_test(path))
+            && !should_ignore_file(path, options.allow_tests, &ignores.substrings)
+            && !matches_query_glob(path, ignore_root, &ignores.globs)
+    });
+
+    let explicit_pattern = std::sync::OnceLock::new();
     let all_matches: Vec<AstMatch> = file_paths
         .par_iter()
-        .flat_map(|path| {
-            std::panic::catch_unwind(|| query_file(path, options))
-                .unwrap_or_else(|_| {
-                    // Panic was caught, return empty results
-                    Ok(vec![])
-                })
-                .unwrap_or_else(|_| {
-                    // Error was caught, return empty results
-                    vec![]
-                })
-        })
+        .flat_map(|path| query_file(path, options, &explicit_pattern).unwrap_or_default())
         .collect();
-
-    // Restore the original panic hook if we changed it
-    if let Some(hook) = original_hook {
-        std::panic::set_hook(hook);
-    }
 
     // Apply max_results limit
     let mut all_matches = all_matches;
@@ -837,7 +1022,8 @@ pub fn format_and_print_query_results(
                 println!("    <node_type>{}</node_type>", escape_xml(&m.node_type));
                 println!("    <column_start>{}</column_start>", m.column_start);
                 println!("    <column_end>{}</column_end>", m.column_end);
-                println!("    <code><![CDATA[{}]]></code>", m.matched_text.trim());
+                let code = m.matched_text.trim().replace("]]>", "]]]]><![CDATA[>");
+                println!("    <code><![CDATA[{code}]]></code>");
                 println!("  </result>");
             }
 

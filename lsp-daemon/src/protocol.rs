@@ -53,6 +53,16 @@ pub enum DaemonRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace_hint: Option<PathBuf>,
     },
+    /// Resolve this occurrence directly via the language server. Graph
+    /// entries cannot distinguish all columns on the same line.
+    LiveDefinition {
+        request_id: Uuid,
+        file_path: PathBuf,
+        line: u32,
+        column: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace_hint: Option<PathBuf>,
+    },
     References {
         request_id: Uuid,
         file_path: PathBuf,

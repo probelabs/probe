@@ -5,11 +5,78 @@
 use anyhow::{Context, Result};
 use probe_code::extract::symbol_finder::find_all_symbols_in_file;
 use probe_code::language::factory::get_language_impl;
-use probe_code::language::parser::parse_file_for_code_blocks;
-use probe_code::models::SearchResult;
+use probe_code::language::parser::parse_for_extraction;
+use probe_code::models::{CodeBlock, SearchResult};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+/// Return inclusive zero-based bounds. Syntax deduplication can keep only an
+/// inner node (for example a docstring). It may expand a request, but must
+/// never discard an explicitly requested source line.
+fn extraction_bounds(
+    blocks: &[CodeBlock],
+    requested: &HashSet<usize>,
+    line_count: usize,
+) -> (usize, usize) {
+    let last = line_count - 1;
+    let (mut first, mut end) = (last, 0);
+    for block in blocks {
+        first = first.min(block.start_row);
+        end = end.max(block.end_row.min(last));
+    }
+    for &line in requested {
+        if (1..=line_count).contains(&line) {
+            first = first.min(line - 1);
+            end = end.max(line - 1);
+        }
+    }
+    (first.min(end), end)
+}
+
+// A name inside a top-level import has no enclosing callable.
+// Only refine the module fallback for a point read. Ranges and search keep
+// their existing syntax boundaries, including imports inside functions.
+fn module_import(
+    content: &str,
+    extension: &str,
+    row: usize,
+    last: usize,
+) -> Option<(usize, usize)> {
+    let tree = probe_code::language::tree_cache::get_or_parse_tree_pooled(
+        &format!("file_{extension}"),
+        content,
+        extension,
+    )
+    .ok()?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let statement = root.named_children(&mut cursor).find(|node| {
+        matches!(
+            node.kind(),
+            "import_statement"
+                | "import_from_statement"
+                | "future_import_statement"
+                | "import_declaration"
+                | "use_declaration"
+        ) && (node.start_position().row..=node.end_position().row).contains(&row)
+            && !node.has_error()
+    })?;
+    Some((
+        statement.start_position().row,
+        statement.end_position().row.min(last),
+    ))
+}
+
+fn relative_matches(lines: &HashSet<usize>, start: usize, end: usize) -> Option<Vec<usize>> {
+    let mut matches: Vec<_> = lines
+        .iter()
+        .filter(|&&line| (start..=end).contains(&line))
+        .map(|&line| line - start + 1)
+        .collect();
+    matches.sort_unstable();
+    (!matches.is_empty()).then_some(matches)
+}
 
 /// Process a single file and extract code blocks
 ///
@@ -22,7 +89,7 @@ use std::path::Path;
 ///
 /// This function returns a Vec of SearchResults. For symbol lookups, multiple results
 /// may be returned when the name is ambiguous (e.g., "process" matches both a function
-/// and class methods). For all other modes, a single-element Vec is returned.
+/// and class methods). Line selectors on an empty file return no results.
 #[allow(clippy::too_many_arguments)]
 pub fn process_file_for_extraction(
     path: &Path,
@@ -33,6 +100,43 @@ pub fn process_file_for_extraction(
     context_lines: usize,
     specific_lines: Option<&HashSet<usize>>,
     symbols: bool,
+) -> Result<Vec<SearchResult>> {
+    let mut results = process_with_boundaries(
+        path,
+        start_line,
+        end_line,
+        symbol,
+        allow_tests,
+        context_lines,
+        specific_lines,
+        symbols,
+        None,
+    )?;
+    // Preserve the public API's ranking data. The CLI sends blocks straight
+    // to the formatter and never needs search terms for the source it reads.
+    if symbol.is_none() {
+        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+        for result in &mut results {
+            result.tokenized_content = Some(crate::ranking::preprocess_text_with_filename(
+                &result.code,
+                &filename,
+            ));
+        }
+    }
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_with_boundaries(
+    path: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    symbol: Option<&str>,
+    allow_tests: bool,
+    context_lines: usize,
+    specific_lines: Option<&HashSet<usize>>,
+    symbols: bool,
+    partial_lines: Option<&mut Vec<usize>>,
 ) -> Result<Vec<SearchResult>> {
     // Check if debug mode is enabled
     let debug_mode = std::env::var("DEBUG").unwrap_or_default() == "1";
@@ -72,7 +176,37 @@ pub fn process_file_for_extraction(
             eprintln!("[DEBUG] Looking for symbol: {symbol_name}");
         }
         // Find all matching symbols (returns Vec for disambiguation)
-        return find_all_symbols_in_file(path, symbol_name, &content, allow_tests, context_lines);
+        let family =
+            find_all_symbols_in_file(path, symbol_name, &content, allow_tests, context_lines)?;
+        if let Some(partial) = partial_lines {
+            // Tree-sitter returns byte slices. Hashes are for physical lines,
+            // so check both boundaries against this same snapshot.
+            for r in &family {
+                let (lo, hi) = r.lines;
+                let mut rows = r.code.lines();
+                let first = rows.next().unwrap_or_default();
+                let last = rows.next_back().unwrap_or(first);
+                let complete = |n: usize, row: &str| {
+                    n.checked_sub(1)
+                        .and_then(|i| lines.get(i))
+                        .is_some_and(|s| s.trim() == row.trim())
+                };
+                if !complete(lo, first) {
+                    partial.push(lo);
+                }
+                if hi != lo && !complete(hi, last) {
+                    partial.push(hi);
+                }
+            }
+            partial.sort_unstable();
+            partial.dedup();
+        }
+        return Ok(family);
+    }
+
+    // An empty file has no valid line to clamp to. Leave whole-file reads alone.
+    if lines.is_empty() && (start_line.is_some() || specific_lines.is_some()) {
+        return Ok(Vec::new());
     }
 
     // If we have a line range (start_line, end_line), gather AST blocks overlapping that range.
@@ -81,22 +215,8 @@ pub fn process_file_for_extraction(
             eprintln!("[DEBUG] Extracting line range: {start}-{end} (with AST merging)");
         }
 
-        // Clamp line numbers to valid ranges instead of failing
-        // Bound start to 1..lines.len()
-        let mut clamped_start = start.clamp(1, lines.len());
-
-        // Bound end to clamped_start..lines.len()
-        let mut clamped_end = end.clamp(clamped_start, lines.len());
-
-        // If the start is still larger than the total lines, we know there's literally nothing to extract
-        if clamped_start > lines.len() {
-            clamped_start = lines.len();
-        }
-
-        // If the end is zero or ends up less than the start, just clamp it to the start
-        if clamped_end < clamped_start {
-            clamped_end = clamped_start;
-        }
+        let clamped_start = start.clamp(1, lines.len());
+        let clamped_end = end.clamp(clamped_start, lines.len());
 
         if debug_mode && (clamped_start != start || clamped_end != end) {
             eprintln!(
@@ -121,26 +241,34 @@ pub fn process_file_for_extraction(
             }
         }
 
-        let code_blocks_result = parse_file_for_code_blocks(
-            &content,
-            file_extension(path, &content),
-            &needed_lines,
-            allow_tests,
-            None,
-        );
+        // Keep the AST context, but preserve the inclusive endpoints of explicit
+        // ranges even if the parser returned blocks for only the interior lines.
+        let bounds = |include_tests| {
+            let blocks = parse_for_extraction(
+                &content,
+                file_extension(path, &content),
+                &needed_lines,
+                include_tests,
+            )
+            .ok()?;
+            let last = blocks.iter().map(|b| b.end_row).max()?.min(lines.len() - 1);
+            let first = blocks.iter().map(|b| b.start_row).min()?.min(last);
+            Some((first, last, blocks.len()))
+        };
 
-        match code_blocks_result {
-            Ok(blocks) if !blocks.is_empty() => {
-                // Merge them into a bounding block
-                // i.e. from min(block.start_row) to max(block.end_row)
-                let min_start = blocks.iter().map(|b| b.start_row).min().unwrap_or(0);
-                let max_end = blocks.iter().map(|b| b.end_row).max().unwrap_or(0);
-
-                // Ensure max_end is within bounds of the file
-                let max_end = std::cmp::min(max_end, lines.len() - 1);
-
-                // Ensure min_start is not greater than max_end
-                let min_start = std::cmp::min(min_start, max_end);
+        match bounds(allow_tests) {
+            Some((mut min_start, mut max_end, block_count)) => {
+                // Diff bounds describe sparse changes. For a partial explicit range
+                // check whether test filtering narrowed the AST before extending it.
+                if specific_lines.is_none()
+                    && (min_start > start - 1 || max_end < end - 1)
+                    && (allow_tests
+                        || bounds(true)
+                            .is_some_and(|(first, last, _)| (first, last) == (min_start, max_end)))
+                {
+                    min_start = min_start.min(start - 1);
+                    max_end = max_end.max(end - 1);
+                }
 
                 // lines in the file are 0-indexed internally, so we add 1 for final display
                 let merged_start = min_start + 1;
@@ -149,38 +277,11 @@ pub fn process_file_for_extraction(
                 if debug_mode {
                     eprintln!(
                         "[DEBUG] Found {} overlapping AST blocks, merging into lines {}-{}",
-                        blocks.len(),
-                        merged_start,
-                        merged_end
+                        block_count, merged_start, merged_end
                     );
                 }
 
                 let merged_content = lines[min_start..=max_end].join("\n");
-
-                // Tokenize the content
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let tokenized_content =
-                    crate::ranking::preprocess_text_with_filename(&merged_content, &filename);
-
-                // Convert specific lines to Vec for matched_lines, adjusting to be relative to the merged range
-                let matched_lines_vec = if let Some(lines_set) = specific_lines {
-                    let mut relative_lines: Vec<usize> = lines_set
-                        .iter()
-                        .filter(|&&line| line >= merged_start && line <= merged_end)
-                        .map(|&line| line - merged_start + 1)
-                        .collect();
-                    relative_lines.sort();
-                    if !relative_lines.is_empty() {
-                        Some(relative_lines)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
 
                 Ok(vec![SearchResult {
                     file: path.to_string_lossy().to_string(),
@@ -212,9 +313,14 @@ pub fn process_file_for_extraction(
                     parent_file_id: None,
                     block_id: None,
                     matched_keywords: None,
-                    matched_lines: matched_lines_vec,
-                    tokenized_content: Some(tokenized_content),
+                    matched_lines: specific_lines
+                        .and_then(|set| relative_matches(set, merged_start, merged_end)),
+                    tokenized_content: None,
                     lsp_info: None,
+                    context_role: None,
+                    owner_resolution: None,
+                    deferred_reads: Default::default(),
+                    call_site: None,
                     parent_context: None,
                 }])
             }
@@ -228,14 +334,6 @@ pub fn process_file_for_extraction(
                 let start_idx = start - 1;
                 let end_idx = end;
                 let range_content = lines[start_idx..end_idx].join("\n");
-                // Tokenize the content
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let tokenized_content =
-                    crate::ranking::preprocess_text_with_filename(&range_content, &filename);
-
                 Ok(vec![SearchResult {
                     file: path.to_string_lossy().to_string(),
                     lines: (start, end),
@@ -263,8 +361,12 @@ pub fn process_file_for_extraction(
                     block_id: None,
                     matched_keywords: None,
                     matched_lines: None,
-                    tokenized_content: Some(tokenized_content),
+                    tokenized_content: None,
                     lsp_info: None,
+                    context_role: None,
+                    owner_resolution: None,
+                    deferred_reads: Default::default(),
+                    call_site: None,
                     parent_context: None,
                 }])
             }
@@ -298,25 +400,18 @@ pub fn process_file_for_extraction(
             }
         }
 
-        match parse_file_for_code_blocks(
-            &content,
-            file_extension(path, &content),
-            &needed_lines,
-            allow_tests,
-            None,
-        ) {
+        let extension = file_extension(path, &content);
+        match parse_for_extraction(&content, extension, &needed_lines, allow_tests) {
             Ok(blocks) if !blocks.is_empty() => {
-                // Merge them into a bounding block (in most cases it should only be one block,
-                // but let's be safe if multiple overlap)
-                let min_start = blocks.iter().map(|b| b.start_row).min().unwrap_or(0);
-                let max_end = blocks.iter().map(|b| b.end_row).max().unwrap_or(0);
-
-                // Ensure max_end is within bounds of the file
-                let max_end = std::cmp::min(max_end, lines.len() - 1);
-
-                // Ensure min_start is not greater than max_end
-                let min_start = std::cmp::min(min_start, max_end);
-
+                let import = if needed_lines.len() == 1
+                    && matches!(blocks.as_slice(), [block] if matches!(block.node_type.as_str(), "module" | "source_file" | "program" | "translation_unit" | "compilation_unit"))
+                {
+                    module_import(&content, extension, line_num - 1, lines.len() - 1)
+                } else {
+                    None
+                };
+                let (min_start, max_end) = import
+                    .unwrap_or_else(|| extraction_bounds(&blocks, &needed_lines, lines.len()));
                 let merged_start = min_start + 1;
                 let merged_end = max_end + 1;
 
@@ -330,14 +425,6 @@ pub fn process_file_for_extraction(
                     );
                 }
                 let merged_content = lines[min_start..=max_end].join("\n");
-
-                // Tokenize the content
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let tokenized_content =
-                    crate::ranking::preprocess_text_with_filename(&merged_content, &filename);
 
                 Ok(vec![SearchResult {
                     file: path.to_string_lossy().to_string(),
@@ -370,8 +457,12 @@ pub fn process_file_for_extraction(
                     block_id: None,
                     matched_keywords: None,
                     matched_lines: None,
-                    tokenized_content: Some(tokenized_content),
+                    tokenized_content: None,
                     lsp_info: None,
+                    context_role: None,
+                    owner_resolution: None,
+                    deferred_reads: Default::default(),
+                    call_site: None,
                     parent_context: None,
                 }])
             }
@@ -390,20 +481,13 @@ pub fn process_file_for_extraction(
                 } else {
                     line_num - context_lines
                 };
-                let end_ctx = std::cmp::min(line_num + context_lines, file_line_count);
+                let end_ctx =
+                    std::cmp::min(line_num.saturating_add(context_lines), file_line_count);
 
                 let start_idx = start_ctx - 1;
                 let end_idx = end_ctx;
 
                 let context_code = lines[start_idx..end_idx].join("\n");
-
-                // Tokenize the content
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let tokenized_content =
-                    crate::ranking::preprocess_text_with_filename(&context_code, &filename);
 
                 Ok(vec![SearchResult {
                     file: path.to_string_lossy().to_string(),
@@ -432,8 +516,12 @@ pub fn process_file_for_extraction(
                     block_id: None,
                     matched_keywords: None,
                     matched_lines: None,
-                    tokenized_content: Some(tokenized_content),
+                    tokenized_content: None,
                     lsp_info: None,
+                    context_role: None,
+                    owner_resolution: None,
+                    deferred_reads: Default::default(),
+                    call_site: None,
                     parent_context: None,
                 }])
             }
@@ -448,14 +536,6 @@ pub fn process_file_for_extraction(
             if debug_mode {
                 eprintln!("[DEBUG] No specific lines provided, returning entire file content");
             }
-
-            // Tokenize the content
-            let filename = path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let tokenized_content =
-                crate::ranking::preprocess_text_with_filename(&content, &filename);
 
             return Ok(vec![SearchResult {
                 file: path.to_string_lossy().to_string(),
@@ -488,8 +568,12 @@ pub fn process_file_for_extraction(
                 block_id: None,
                 matched_keywords: None,
                 matched_lines: None,
-                tokenized_content: Some(tokenized_content),
+                tokenized_content: None,
                 lsp_info: None,
+                context_role: None,
+                owner_resolution: None,
+                deferred_reads: Default::default(),
+                call_site: None,
                 parent_context: None,
             }]);
         }
@@ -521,27 +605,16 @@ pub fn process_file_for_extraction(
         let lines_set = &clamped_lines;
 
         // Parse AST for all specified lines
-        let code_blocks_result = parse_file_for_code_blocks(
+        let code_blocks_result = parse_for_extraction(
             &content,
             file_extension(path, &content),
             lines_set,
             allow_tests,
-            None,
         );
 
         match code_blocks_result {
             Ok(blocks) if !blocks.is_empty() => {
-                // Merge them into a bounding block
-                let min_start = blocks.iter().map(|b| b.start_row).min().unwrap_or(0);
-                let max_end = blocks.iter().map(|b| b.end_row).max().unwrap_or(0);
-
-                // Ensure max_end is within bounds of the file
-                let max_end = std::cmp::min(max_end, lines.len() - 1);
-
-                // Ensure min_start is not greater than max_end
-                let min_start = std::cmp::min(min_start, max_end);
-
-                // lines in the file are 0-indexed internally, so we add 1 for final display
+                let (min_start, max_end) = extraction_bounds(&blocks, lines_set, lines.len());
                 let merged_start = min_start + 1;
                 let merged_end = max_end + 1;
 
@@ -555,14 +628,6 @@ pub fn process_file_for_extraction(
                 }
 
                 let merged_content = lines[min_start..=max_end].join("\n");
-
-                // Tokenize the content
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let tokenized_content =
-                    crate::ranking::preprocess_text_with_filename(&merged_content, &filename);
 
                 Ok(vec![SearchResult {
                     file: path.to_string_lossy().to_string(),
@@ -594,9 +659,13 @@ pub fn process_file_for_extraction(
                     parent_file_id: None,
                     block_id: None,
                     matched_keywords: None,
-                    matched_lines: None,
-                    tokenized_content: Some(tokenized_content),
+                    matched_lines: relative_matches(lines_set, merged_start, merged_end),
+                    tokenized_content: None,
                     lsp_info: None,
+                    context_role: None,
+                    owner_resolution: None,
+                    deferred_reads: Default::default(),
+                    call_site: None,
                     parent_context: None,
                 }])
             }
@@ -618,32 +687,11 @@ pub fn process_file_for_extraction(
                 } else {
                     min_line - context_lines
                 };
-                let end = std::cmp::min(max_line + context_lines, lines.len());
+                let end = std::cmp::min(max_line.saturating_add(context_lines), lines.len());
 
                 let start_idx = start - 1;
                 let end_idx = end;
                 let range_content = lines[start_idx..end_idx].join("\n");
-
-                // Tokenize the content
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let tokenized_content =
-                    crate::ranking::preprocess_text_with_filename(&range_content, &filename);
-
-                // Convert specific lines to Vec for matched_lines, adjusting to be relative to the extracted range
-                let matched_lines_vec = if !lines_set.is_empty() {
-                    let mut relative_lines: Vec<usize> = lines_set
-                        .iter()
-                        .filter(|&&line| line >= start && line <= end)
-                        .map(|&line| line - start + 1)
-                        .collect();
-                    relative_lines.sort();
-                    Some(relative_lines)
-                } else {
-                    None
-                };
 
                 Ok(vec![SearchResult {
                     file: path.to_string_lossy().to_string(),
@@ -671,9 +719,13 @@ pub fn process_file_for_extraction(
                     parent_file_id: None,
                     block_id: None,
                     matched_keywords: None,
-                    matched_lines: matched_lines_vec,
-                    tokenized_content: Some(tokenized_content),
+                    matched_lines: relative_matches(lines_set, start, end),
+                    tokenized_content: None,
                     lsp_info: None,
+                    context_role: None,
+                    owner_resolution: None,
+                    deferred_reads: Default::default(),
+                    call_site: None,
                     parent_context: None,
                 }])
             }
@@ -683,13 +735,6 @@ pub fn process_file_for_extraction(
         if debug_mode {
             eprintln!("[DEBUG] No line or range specified, returning entire file content");
         }
-
-        // Tokenize the content
-        let filename = path
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let tokenized_content = crate::ranking::preprocess_text_with_filename(&content, &filename);
 
         Ok(vec![SearchResult {
             file: path.to_string_lossy().to_string(),
@@ -722,8 +767,12 @@ pub fn process_file_for_extraction(
             block_id: None,
             matched_keywords: None,
             matched_lines: None,
-            tokenized_content: Some(tokenized_content),
+            tokenized_content: None,
             lsp_info: None,
+            context_role: None,
+            owner_resolution: None,
+            deferred_reads: Default::default(),
+            call_site: None,
             parent_context: None,
         }])
     }
@@ -933,6 +982,10 @@ pub fn extract_all_symbols_from_file(path: &Path, allow_tests: bool) -> Result<V
             matched_lines: None,
             tokenized_content: None,
             lsp_info: None,
+            context_role: None,
+            owner_resolution: None,
+            deferred_reads: Default::default(),
+            call_site: None,
             parent_context: None,
         })
         .collect();

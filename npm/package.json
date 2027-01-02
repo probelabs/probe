@@ -43,8 +43,6 @@
     "src/**/*.d.ts",
     "bin/probe",
     "bin/probe-skills",
-    "bin/probe-binary",
-    "bin/probe.exe",
     "bin/.gitkeep",
     "bin/binaries/*.tar.gz",
     "bin/binaries/*.zip",

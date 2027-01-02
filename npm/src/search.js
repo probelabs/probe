@@ -4,12 +4,13 @@
  */
 
 import { execFile } from 'child_process';
-import { promisify } from 'util';
+import { promisify, stripVTControlCharacters } from 'util';
 import { getBinaryPath, buildCliArgs, getCleanEnv } from './utils.js';
 import { validateCwdPath } from './utils/path-validation.js';
-import { TimeoutError, categorizeError } from './utils/error-types.js';
+import { ParameterError, ProbeError, TimeoutError, categorizeError } from './utils/error-types.js';
 
 const execFileAsync = promisify(execFile);
+const QUERY_HELP = 'Use a nonempty query. Quote exact identifiers and join separate terms with AND or OR.';
 
 /**
  * Flag mapping for search options
@@ -36,13 +37,44 @@ const SEARCH_FLAG_MAP = {
 	lsp: '--lsp'
 };
 
+// Older binaries wrap ranked session JSON in a banner and, on later pages,
+// a deduplication notice. Only accept this exact envelope for the requested
+// session. Never search arbitrary output for something that looks like JSON.
+function parseSearchJson(stdout, session) {
+	if (typeof session !== 'string' || !stdout.startsWith('Session ID: ')) {
+		return JSON.parse(stdout);
+	}
+
+	const end = stdout.indexOf('\n');
+	if (end < 0) throw new SyntaxError('Incomplete session header');
+	const banner = stdout.slice(0, end).replace(/\r$/, '');
+	if (session === 'new' || session === '') {
+		const generated = /^Session ID: ([0-9a-f]{4}) \(generated - ALWAYS USE IT in future sessions for caching\)$/.exec(banner);
+		if (!generated) throw new SyntaxError('Unexpected generated session header');
+		session = generated[1];
+	} else if (banner !== `Session ID: ${session}`) {
+		throw new SyntaxError('Unexpected session header');
+	}
+
+	const body = stdout.slice(end + 1).replace(
+		/\r?\n\r?\nFiltered already-seen blocks \(session deduplication\): [1-9]\d*\r?\n?$/, ''
+	);
+	const page = JSON.parse(body);
+	if (!Array.isArray(page?.results) || page.summary?.count !== page.results.length ||
+		('session' in page && page.session !== session)) {
+		throw new SyntaxError('Unexpected session search result');
+	}
+	return { ...page, session };
+}
+
 /**
  * Search code in a specified directory
  *
  * @param {Object} options - Search options
- * @param {string} options.path - Path to search in
+ * @param {string|string[]} options.path - One literal path or an array of search roots
  * @param {string} [options.cwd] - Working directory for resolving relative paths (defaults to process.cwd())
  * @param {string|string[]} options.query - Search query or queries
+ * @param {string} [options.format] - Native output format. JSON responses are parsed.
  * @param {boolean} [options.filesOnly] - Only output file paths
  * @param {string[]} [options.ignore] - Patterns to ignore
  * @param {boolean} [options.excludeFilenames] - Exclude filenames from search
@@ -56,7 +88,9 @@ const SEARCH_FLAG_MAP = {
  * @param {boolean} [options.allowTests] - Include test files
  * @param {boolean} [options.noMerge] - Don't merge adjacent blocks
  * @param {number} [options.mergeThreshold] - Merge threshold
- * @param {string} [options.session] - Session ID for caching results
+ * @param {string} [options.session] - Session ID for pagination. Use 'new' to start a session.
+ *   Omit for a fresh search. Ranked session JSON includes the active ID in
+ *   the top-level session field.
  * @param {number} [options.timeout] - Timeout in seconds (default: 30)
  * @param {string} [options.language] - Limit search to files of a specific programming language
  * @param {boolean} [options.lsp] - Use LSP (Language Server Protocol) for enhanced symbol information
@@ -67,13 +101,34 @@ const SEARCH_FLAG_MAP = {
  * @returns {Promise<string|Object>} - Search results as string or parsed JSON
  * @throws {Error} If the search fails
  */
-export async function search(options) {
-	if (!options || !options.path) {
+export async function search(options, path = '.', settings = {}) {
+	if (typeof options === 'string') {
+		if (typeof path !== 'string' || !path) throw new Error('Path is required');
+		const { maxResults, timeout, allowTests } = settings;
+		options = { query: options, path, maxResults, timeout, allowTests };
+	}
+	return runSearch(options);
+}
+
+// Internal to searchAll. Preserve the public SDK return type while letting
+// a paged scan stop if the native command could not advance its session.
+export async function searchPage(options) {
+	return runSearch(options, true);
+}
+
+async function runSearch(options, paginated = false) {
+	// Keep literal paths intact. An empty list would make the CLI search cwd.
+	const paths = Array.isArray(options?.path) ? [...options.path] : [options?.path];
+	if (!paths.length || paths.some(p => typeof p !== 'string' || !p.length)) {
 		throw new Error('Path is required');
 	}
 
-	if (!options.query) {
-		throw new Error('Query is required');
+	// An empty array would shift the path into the query position.
+	const query = Array.isArray(options.query) ? options.query[0] : options.query;
+	if (!query) {
+		throw new ParameterError('Query is required', {
+			suggestion: QUERY_HELP
+		});
 	}
 
 	// Get the binary path
@@ -81,29 +136,18 @@ export async function search(options) {
 
 	// Build CLI arguments from options
 	const cliArgs = buildCliArgs(options, SEARCH_FLAG_MAP);
+	const session = options.session;
 
-	// Add format if specified, with json option taking precedence for backwards compatibility
-	if (options.json && !options.format) {
-		cliArgs.push('--format', 'json');
-	} else if (options.format) {
-		// Format is handled by buildCliArgs through SEARCH_FLAG_MAP.
-		// Ensure json parsing is enabled for json format.
-		if (options.format === 'json') {
-			options.json = true;
-		}
-	}
+	// Derive defaults without mutating options reused across calls.
+	const wantsJson = options.format ? options.format === 'json' : Boolean(options.json);
+	if (wantsJson && !options.format) cliArgs.push('--format', 'json');
 
-	// Set default maxTokens if not provided
-	if (!options.maxTokens) {
-		options.maxTokens = 20000;
-		cliArgs.push('--max-tokens', '20000');
-	}
-
-	// Set default timeout if not provided
-	if (!options.timeout) {
-		options.timeout = 30;
-		cliArgs.push('--timeout', '30');
-	}
+	// buildCliArgs omits false, but forwards a numeric zero.
+	const defaultBudget = options.maxTokens == null || options.maxTokens === false;
+	const maxTokens = defaultBudget ? 20000 : options.maxTokens;
+	const timeout = options.timeout || 30;
+	if (defaultBudget) cliArgs.push('--max-tokens', String(maxTokens));
+	if (!options.timeout) cliArgs.push('--timeout', '30');
 
 	// Ensure language is properly passed if provided
 	if (options.language) {
@@ -121,25 +165,17 @@ export async function search(options) {
 		}
 	}
 
-	// Add session ID from environment variable if not provided in options
-	if (!options.session && process.env.PROBE_SESSION_ID) {
-		options.session = process.env.PROBE_SESSION_ID;
-	}
-
-	// Add query and path as positional arguments
-	const queries = Array.isArray(options.query) ? options.query : [options.query];
-
 	// Get the working directory (cwd option for resolving relative paths)
 	// Validate and normalize the path to prevent path traversal attacks
 	const cwd = await validateCwdPath(options.cwd);
 
 	// Create a single log record with all search parameters (only in debug mode)
 	if (process.env.DEBUG === '1') {
-		let logMessage = `\nSearch: query="${queries[0]}" path="${options.path}"`;
+		let logMessage = `\nSearch: query="${query}" path="${options.path}"`;
 		if (options.cwd) logMessage += ` cwd="${options.cwd}"`;
 		if (options.maxResults) logMessage += ` maxResults=${options.maxResults}`;
-		logMessage += ` maxTokens=${options.maxTokens}`;
-		logMessage += ` timeout=${options.timeout}`;
+		logMessage += ` maxTokens=${maxTokens}`;
+		logMessage += ` timeout=${timeout}`;
 		if (options.allowTests) logMessage += " allowTests=true";
 		if (options.language) logMessage += ` language=${options.language}`;
 		if (options.exact) logMessage += " exact=true";
@@ -149,11 +185,8 @@ export async function search(options) {
 	// Build argument array for secure execution (no shell injection)
 	const args = ['search', ...cliArgs];
 
-	// Add positional arguments (query and path)
-	if (queries.length > 0) {
-		args.push(queries[0]);
-	}
-	args.push(options.path);
+	// Pass each root as one argument, even if it contains spaces or commas.
+	args.push('--', query, ...paths);
 
 	// Debug logs
 	if (process.env.DEBUG === '1') {
@@ -161,11 +194,18 @@ export async function search(options) {
 	}
 
 	try {
+		// Native DEBUG writes diagnostics to stdout, which corrupts structured
+		// responses and makes identical pages differ. Direct text searches keep it.
+		const env = getCleanEnv();
+		if (paginated || wantsJson || options.format === 'xml' || options.format === 'outline-xml') {
+			delete env.DEBUG;
+		}
+
 		// Execute with execFile (no shell, prevents command injection)
 		const { stdout, stderr } = await execFileAsync(binaryPath, args, {
 			cwd,
-			env: getCleanEnv(),
-			timeout: options.timeout * 1000, // Convert seconds to milliseconds
+			env,
+			timeout: timeout * 1000, // Convert seconds to milliseconds
 			maxBuffer: 50 * 1024 * 1024 // 50MB buffer for large outputs
 		});
 
@@ -210,7 +250,7 @@ export async function search(options) {
 			} else {
 				// If we still can't find the token count, use the default maxTokens value
 				// This is a fallback, but the command should be returning the actual count
-				tokenCount = options.maxTokens;
+				tokenCount = maxTokens;
 			}
 		}
 
@@ -223,10 +263,15 @@ export async function search(options) {
 			console.error(resultsMessage);
 		}
 
+		if (paginated) {
+			const cacheFailed = /^Error (?:adding (?:merged )?results to cache|caching displayed results):/m.test(stderr);
+			return { text: stdout, cacheFailed };
+		}
+
 		// Parse JSON if requested
-		if (options.json) {
+		if (wantsJson) {
 			try {
-				return JSON.parse(stdout);
+				return parseSearchJson(stdout, session);
 			} catch (error) {
 				console.error('Error parsing JSON output:', error);
 				return stdout; // Fall back to string output
@@ -235,18 +280,71 @@ export async function search(options) {
 
 		return stdout;
 	} catch (error) {
-		// Check if the error is a timeout
+		// execFile attaches the command and partial output to the error.
+		// Retain access for callers without including it in logs or JSON.
+		function withOriginalError(failure) {
+			Object.defineProperty(failure, 'originalError', { value: error, enumerable: false });
+			return failure;
+		}
+
+		if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+			throw withOriginalError(new ProbeError(error.message, {
+				recoverable: true,
+				details: { code: error.code, signal: error.signal },
+				suggestion: 'Narrow the search scope or reduce the result limit.'
+			}));
+		}
 		if (error.code === 'ETIMEDOUT' || error.killed) {
-			const timeoutMessage = `Search operation timed out after ${options.timeout} seconds`;
+			const timeoutMessage = `Search operation timed out after ${timeout} seconds`;
 			console.error(timeoutMessage);
-			throw new TimeoutError(timeoutMessage, {
+			throw withOriginalError(new TimeoutError(timeoutMessage, {
 				suggestion: 'The search operation timed out. Try a more specific query, reduce the search scope, or increase the timeout.',
 				details: {
-					timeout: options.timeout,
+					timeout,
 					query: options.query,
 					path: options.path
 				}
-			});
+			}));
+		}
+
+		// execFile embeds the command (including --timeout) in error.message.
+		// Use the native diagnostic for CLI exits, never the command line.
+		if (error.signal || typeof error.code === 'number') {
+			const diagnostic = stripVTControlCharacters(String(error.stderr ?? '')).trim();
+			if (error.signal) {
+				throw withOriginalError(new ProbeError(diagnostic || `Search terminated by ${error.signal}`, {
+					details: { signal: error.signal }
+				}));
+			}
+
+			const message = diagnostic || `Search exited with status ${error.code}.`;
+			const details = { code: error.code };
+			// Clap reports usage errors with status 2, including argument
+			// conflicts and diagnostics with terminal colors.
+			if (error.code === 2) {
+				throw withOriginalError(new ParameterError(message, { details }));
+			}
+			// The strict query validator runs after argument parsing and exits with status 1.
+			if (error.code === 1 && options.strictElasticSyntax && (
+				message === 'Error: Query cannot be empty' ||
+				message.startsWith('Error: Vague query format detected. When using --strict-elastic-syntax:') ||
+				(message.startsWith("Error: Term '") &&
+					message.includes("' contains special characters (snake_case, camelCase, etc.) and should be wrapped in quotes."))
+			)) {
+				throw withOriginalError(new ParameterError(message, {
+					details,
+					suggestion: QUERY_HELP
+				}));
+			}
+			if (/^[ \t]*(?:error:[ \t]+)?Search operation timed out after \d+ seconds\.?[ \t]*$/im.test(message)) {
+				throw withOriginalError(new TimeoutError(message, { details }));
+			}
+			if (/path does not exist|no such file or directory|not a directory|permission denied/i.test(message)) {
+				const pathError = categorizeError(new Error(message));
+				pathError.details = details;
+				throw withOriginalError(pathError);
+			}
+			throw withOriginalError(new ProbeError(message, { details }));
 		}
 
 		// Categorize and enhance the error

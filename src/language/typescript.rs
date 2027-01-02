@@ -4,16 +4,96 @@ use tree_sitter::{Language as TSLanguage, Node};
 /// Implementation of LanguageImpl for TypeScript
 pub struct TypeScriptLanguage {
     tsx: bool,
+    extraction: bool,
 }
 
 impl TypeScriptLanguage {
     pub fn new_typescript() -> Self {
-        TypeScriptLanguage { tsx: false }
+        Self {
+            tsx: false,
+            extraction: false,
+        }
     }
 
     pub fn new_tsx() -> Self {
-        TypeScriptLanguage { tsx: true }
+        Self {
+            tsx: true,
+            extraction: false,
+        }
     }
+
+    // A line inside a declaration selects that signature on extract. Search
+    // still uses the surrounding class or interface as its context.
+    pub(crate) fn for_extraction(tsx: bool) -> Self {
+        Self {
+            tsx,
+            extraction: true,
+        }
+    }
+}
+
+pub(crate) fn is_signature(kind: &str) -> bool {
+    matches!(
+        kind,
+        "method_signature" | "abstract_method_signature" | "function_signature"
+    )
+}
+
+// Build the selector from named containers only. A callback's parameter or
+// an identifier in the return type is never the name of the declaration.
+pub(crate) fn signature_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let name = node.child_by_field_name("name")?;
+    if !matches!(
+        name.kind(),
+        "identifier" | "property_identifier" | "private_property_identifier"
+    ) {
+        return None;
+    }
+    let mut parts = vec![name.utf8_text(source).ok()?];
+    for parent in std::iter::successors(node.parent(), |n| n.parent()) {
+        match parent.kind() {
+            "interface_body"
+            | "class_body"
+            | "object_type"
+            | "statement_block"
+            | "ambient_declaration"
+            | "export_statement" => continue,
+            "interface_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "type_alias_declaration"
+            | "internal_module"
+            | "module" => {
+                let Some(owner) = parent.child_by_field_name("name") else {
+                    break;
+                };
+                // External modules use a quoted module specifier, not a selector.
+                if owner.kind() == "string" {
+                    break;
+                }
+                parts.push(owner.utf8_text(source).ok()?);
+            }
+            _ => break,
+        }
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+// TypeScript puts export/declare outside the function signature, and a
+// method's separator in its parent. Preserve both without taking a peer.
+pub(crate) fn signature_bounds(node: Node<'_>) -> (Node<'_>, Node<'_>) {
+    let mut first = crate::language::declaration::start(node);
+    while let Some(wrapper) = first.parent() {
+        if !matches!(wrapper.kind(), "ambient_declaration" | "export_statement") {
+            break;
+        }
+        first = wrapper;
+    }
+    let last = node.next_sibling().filter(|n| {
+        matches!(n.kind(), ";" | ",") && n.start_position().row == node.end_position().row
+    });
+    (first, last.unwrap_or(node))
 }
 
 impl LanguageImpl for TypeScriptLanguage {
@@ -34,16 +114,38 @@ impl LanguageImpl for TypeScriptLanguage {
     }
 
     fn is_acceptable_parent(&self, node: &Node) -> bool {
+        if self.extraction {
+            if let Some(answer) = super::javascript::extraction_parent(*node) {
+                return answer;
+            }
+        }
+        // On the first line of "declare function", the first leaf is the
+        // declare token, whose immediate parent wraps the signature.
+        if self.extraction && is_signature(node.kind())
+            || node.kind() == "ambient_declaration"
+                && node
+                    .named_child(0)
+                    .is_some_and(|n| n.kind() == "function_signature")
+        {
+            return true;
+        }
+        // The anonymous function keyword on a declaration is only a
+        // token. Keep walking to the enclosing named declaration.
+        if node.kind() == "function" {
+            return node.is_named();
+        }
         matches!(
             node.kind(),
             "function_declaration"
+                | "generator_function_declaration"
+                | "generator_function"
+                | "function_signature"
                 | "object"
                 | "array"
                 | "function_expression"
                 | "method_definition"
                 | "class_declaration"
                 | "arrow_function"
-                | "function"
                 | "export_statement"
                 | "jsx_element"
                 | "jsx_self_closing_element"
@@ -57,50 +159,10 @@ impl LanguageImpl for TypeScriptLanguage {
     }
 
     fn is_test_node(&self, node: &Node, source: &[u8]) -> bool {
-        // TypeScript test detection is the same as JavaScript
-        let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
-        let node_type = node.kind();
-
-        // TypeScript: Check for describe/it/test blocks
-        if node_type == "function_declaration"
-            || node_type == "method_definition"
-            || node_type == "arrow_function"
-        {
-            let mut cursor = node.walk();
-
-            // Try to find the function/method name
-            for child in node.children(&mut cursor) {
-                if child.kind() == "identifier" {
-                    let name = child.utf8_text(source).unwrap_or("");
-                    if name.contains("test") || name.contains("Test") {
-                        if debug_mode {
-                            println!(
-                                "DEBUG: Test node detected (TypeScript): test function/method"
-                            );
-                        }
-                        return true;
-                    }
-                }
-            }
+        if self.extraction {
+            return super::javascript::extraction_test(*node, source);
         }
-
-        // Check for call expressions like describe(), it(), test()
-        if node_type == "call_expression" {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "identifier" {
-                    let name = child.utf8_text(source).unwrap_or("");
-                    if name == "describe" || name == "it" || name == "test" || name == "expect" {
-                        if debug_mode {
-                            println!("DEBUG: Test node detected (TypeScript): {name} call");
-                        }
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
+        super::javascript::JavaScriptLanguage.is_test_node(node, source)
     }
 
     fn get_symbol_signature(&self, node: &Node, source: &[u8]) -> Option<String> {

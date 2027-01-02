@@ -30,9 +30,90 @@ pub struct ParentContext {
     pub preceding_comments: Vec<(usize, usize, String)>, // Comments that precede this context node: (start_line, end_line, text)
 }
 
-// Structure to hold search results
+/// The role of a block in a definition-oriented search. Ordinary matches have no role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRole {
+    Primary,
+    /// A long primary implementation. Outline renderers select relevant statements.
+    Focused,
+    /// A ranked match whose requested owner could not be established.
+    Candidate,
+    /// A compact candidate retains the same line mapping as a focused result.
+    CandidateOutline,
+    Support,
+    /// Independent evidence from a file already shown. No resolved call implied.
+    Related,
+    Alternative,
+}
+
+/// An AST call resolved to this supporting declaration. Locations are
+/// one-based and refer to the caller's source, never an outline offset.
 #[derive(Debug, Clone)]
+pub struct CallSite {
+    pub file: String,
+    pub line: usize,
+    /// An optional exact range in the callee lost during compaction.
+    pub omitted_decision: Option<(usize, usize)>,
+}
+
+impl CallSite {
+    pub fn at(file: &std::path::Path, line: usize) -> Box<Self> {
+        Box::new(Self {
+            file: file.to_string_lossy().into_owned(),
+            line,
+            omitted_decision: None,
+        })
+    }
+}
+
+/// Optional next read for evidence missing from this result. All coordinates
+/// are one-based, and the target range is inclusive.
+#[derive(Debug, Clone)]
+pub enum DeferredRead {
+    /// A matching declaration outside the displayed source, with no call claim.
+    Candidate {
+        /// Exactly two complementary ranges can be requested in one extract.
+        paired: bool,
+        reason: &'static str,
+        target: String,
+        symbol: String,
+        range: (usize, usize),
+    },
+    Call {
+        line: usize,
+        target: String,
+        symbol: String,
+        range: (usize, usize),
+    },
+    /// A visible call and a requested same-file name, without claiming resolution.
+    Named {
+        line: usize,
+        symbol: String,
+        range: (usize, usize),
+    },
+    /// Hidden parts of a single compacted definition, in source order.
+    Omitted {
+        symbol: String,
+        ranges: Vec<(usize, usize)>,
+    },
+}
+
+/// Static evidence for a qualified method search. Only verified local
+/// inheritance paths and the names of missing bases are exposed.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OwnerResolution {
+    Inherited { chain: Vec<String> },
+    UnresolvedBase { owner: String, base: String },
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SearchResult {
+    pub owner_resolution: Option<Box<OwnerResolution>>,
+    pub deferred_reads: Box<[DeferredRead]>,
+    pub call_site: Option<Box<CallSite>>,
+    pub context_role: Option<ContextRole>,
     pub file: String,
     pub lines: (usize, usize),
     pub node_type: String,

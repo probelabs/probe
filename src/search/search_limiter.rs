@@ -25,6 +25,51 @@ pub fn apply_limits(
     max_bytes: Option<usize>,
     max_tokens: Option<usize>,
 ) -> LimitedSearchResults {
+    limit_ranked(
+        results,
+        max_results,
+        max_bytes,
+        max_tokens,
+        Deferred::Ranked,
+    )
+}
+
+pub(super) const EXACT_TAIL: usize = 32;
+// A site outline retains a match, a declaration and one enclosing decision.
+// The renderer separately limits the number of bytes it will read and print.
+pub(super) const SITE_TAIL: usize = 4 * EXACT_TAIL;
+
+pub(super) enum Deferred {
+    Ranked,
+    Symbol,
+    Exact,
+    // Retain unscored literal matches for the compact outline's fit check.
+    ExactOutline(usize),
+}
+
+pub(super) fn limit_ranked(
+    results: Vec<SearchResult>,
+    max_results: Option<usize>,
+    max_bytes: Option<usize>,
+    max_tokens: Option<usize>,
+    deferred: Deferred,
+) -> LimitedSearchResults {
+    // An exact hit may have an ordinal rank but no relevance score.
+    // Keep those skips on an empty page so a budget miss can be retried.
+    // Listing them on successful pages would repeat low-value filenames.
+    let pageable = |r: &SearchResult, shown: usize, skipped: usize| {
+        if let Deferred::ExactOutline(tail) = deferred {
+            // An empty page keeps the full retry inventory. On a successful
+            // page retain only a bounded prefix for the outline fit check.
+            return shown == 0
+                || (skipped < tail && shown + skipped < max_results.unwrap_or(usize::MAX));
+        }
+        (shown == 0 && matches!(deferred, Deferred::Exact))
+            || (r.rank.is_some()
+                && (matches!(deferred, Deferred::Symbol)
+                    || r.tfidf_score.unwrap_or(0.0) > 0.0
+                    || r.bm25_score.unwrap_or(0.0) > 0.0))
+    };
     // Early return if no limits are specified - avoids all token counting and processing
     if max_results.is_none() && max_bytes.is_none() && max_tokens.is_none() {
         return LimitedSearchResults {
@@ -45,7 +90,12 @@ pub fn apply_limits(
 
     // Use select_nth_unstable_by for partial sorting - much faster for large result sets
     // This ensures the first 'estimated_results_needed' results are the best ranked ones
-    if results.len() > estimated_results_needed {
+    // Unranked results already have an order (e.g. alphabetic file listings).
+    // Partitioning equal keys would scramble the prefix as the limit grows.
+    if estimated_results_needed > 0
+        && results.len() > estimated_results_needed
+        && results.iter().any(|r| r.rank.is_some())
+    {
         results.select_nth_unstable_by(estimated_results_needed - 1, |a, b| {
             match (a.rank, b.rank) {
                 (Some(a_r), Some(b_r)) => a_r.cmp(&b_r),
@@ -89,7 +139,9 @@ pub fn apply_limits(
 
     // Performance optimization: Determine if we need token counting and when to start
     let max_token_limit = max_tokens.unwrap_or(usize::MAX);
-    let mut token_counting_started = false;
+    // Selected context contains only a few blocks. Enforce exact budgets even
+    // for dense code where byte estimates are unreliable.
+    let mut token_counting_started = results.first().is_some_and(|r| r.context_role.is_some());
 
     // EARLY TERMINATION: Track if any limit has been reached to exit the loop completely
     let mut limit_reached = false;
@@ -108,9 +160,7 @@ pub fn apply_limits(
         // EARLY TERMINATION: Stop processing if any limit has been reached
         if limit_reached || index >= max_iterations {
             // Add remaining results to skipped if they have valid ranking
-            if r.rank.is_some()
-                && (r.tfidf_score.unwrap_or(0.0) > 0.0 || r.bm25_score.unwrap_or(0.0) > 0.0)
-            {
+            if pageable(&r, limited.len(), skipped.len()) {
                 skipped.push(r);
             }
             continue;
@@ -122,9 +172,7 @@ pub fn apply_limits(
             if running_count >= max_res {
                 // Early termination: we've reached max results, collect remaining as skipped
                 limit_reached = true;
-                if r.rank.is_some()
-                    && (r.tfidf_score.unwrap_or(0.0) > 0.0 || r.bm25_score.unwrap_or(0.0) > 0.0)
-                {
+                if pageable(&r, limited.len(), skipped.len()) {
                     skipped.push(r);
                 }
                 continue;
@@ -136,9 +184,7 @@ pub fn apply_limits(
             if running_bytes + r_bytes > max_bytes_limit {
                 // Early termination: adding this result would exceed byte limit
                 limit_reached = true;
-                if r.rank.is_some()
-                    && (r.tfidf_score.unwrap_or(0.0) > 0.0 || r.bm25_score.unwrap_or(0.0) > 0.0)
-                {
+                if pageable(&r, limited.len(), skipped.len()) {
                     skipped.push(r);
                 }
                 continue;
@@ -180,9 +226,7 @@ pub fn apply_limits(
             if running_tokens + r_tokens > max_tokens_limit {
                 // Early termination: adding this result would exceed token limit
                 limit_reached = true;
-                if r.rank.is_some()
-                    && (r.tfidf_score.unwrap_or(0.0) > 0.0 || r.bm25_score.unwrap_or(0.0) > 0.0)
-                {
+                if pageable(&r, limited.len(), skipped.len()) {
                     skipped.push(r);
                 }
                 continue;

@@ -780,3 +780,90 @@ fn test_language_field_hints_bash_qml() {
         }
     }
 }
+
+#[test]
+fn empty_calls_preserve_boolean_operators_and_quoted_identifiers() {
+    for (call, equivalent) in [
+        (r#""decodePacket"()"#, r#""decodePacket""#),
+        (
+            r#"How does "decodePacket"() work?"#,
+            r#"How does "decodePacket" work?"#,
+        ),
+        (
+            r#"(+"decodePacket"() OR parseFrame()) -invalid ext:py"#,
+            r#"(+"decodePacket" OR "parseFrame") -invalid ext:py"#,
+        ),
+        (
+            r#"index() AND ("header item" OR "payload")"#,
+            r#""index" AND ("header item" OR "payload")"#,
+        ),
+    ] {
+        assert_eq!(
+            parse_query(call, false).unwrap(),
+            parse_query(equivalent, false).unwrap()
+        );
+    }
+    assert_eq!(
+        tokenize(r#""decodePacket()""#).unwrap(),
+        vec![Token::QuotedString("decodePacket()".into())]
+    );
+    assert_eq!(
+        parse_query("decodePacket()", true).unwrap(),
+        make_term(vec!["decodePacket()".into()], None, false, false, true)
+    );
+    assert_eq!(
+        tokenize("decode(packet)").unwrap(),
+        vec![
+            Token::Ident("decode".into()),
+            Token::LParen,
+            Token::Ident("packet".into()),
+            Token::RParen
+        ]
+    );
+}
+
+#[test]
+fn qualified_names_preserve_the_member_and_subsequent_filters() {
+    let query = "storage::cache::lookup() ext:rs";
+    assert_eq!(
+        tokenize(query).unwrap(),
+        vec![
+            Token::Ident("storage::cache::lookup".into()),
+            Token::Ident("ext".into()),
+            Token::Colon,
+            Token::Ident("rs".into())
+        ]
+    );
+    let ast = parse_query(query, false).unwrap();
+    let (filters, content) =
+        crate::search::filters::SearchFilters::extract_and_simplify_with_autodetect(ast);
+    assert_eq!(filters.extensions, ["rs"]);
+    let Some(Expr::Term {
+        keywords,
+        field: None,
+        ..
+    }) = content
+    else {
+        panic!("expected a qualified content term");
+    };
+    assert!(keywords.iter().any(|w| w == "lookup"), "{keywords:?}");
+    assert_eq!(
+        tokenize(r#""storage::lookup""#).unwrap(),
+        vec![Token::QuotedString("storage::lookup".into())]
+    );
+}
+
+#[test]
+fn namespace_punctuation_does_not_consume_trailing_filters() {
+    for q in [
+        "::std::mem ext:rs",
+        "parse::<Value>() ext:rs",
+        "cache:: ext:rs",
+    ] {
+        let (filters, _) =
+            crate::search::filters::SearchFilters::extract_and_simplify_with_autodetect(
+                parse_query(q, false).unwrap(),
+            );
+        assert_eq!(filters.extensions, ["rs"], "{q}");
+    }
+}

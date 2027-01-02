@@ -106,7 +106,12 @@ fn test_query_xml_output_rust_functions() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -253,7 +258,12 @@ fn test_query_xml_output_javascript_functions() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -311,7 +321,12 @@ fn test_query_xml_output_with_special_characters() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -393,6 +408,147 @@ fn test_query_xml_output_with_special_characters() {
 }
 
 #[test]
+fn cpp_class_queries_match_only_the_requested_definitions() {
+    let dir = TempDir::new().unwrap();
+    let record = "class Record { int getter() { return 1; } }";
+    let empty = "class Empty {}";
+    create_test_file(
+        &dir,
+        "types.cpp",
+        &format!("{record};\n{empty};\nstruct Other {{}};\nclass Pending;\nint value = 3;\n"),
+    );
+
+    for language in [Some("cpp"), None] {
+        for pattern in ["class $NAME { $$$METHODS };", "class $NAME { $$$ };"] {
+            let out = query_xml(&dir, pattern, language);
+            assert_eq!(
+                matched_code(&out),
+                [empty, record],
+                "{pattern} {language:?}"
+            );
+        }
+    }
+    for pattern in [
+        "class Record { $$$METHODS };",
+        "class Record { int getter() { return 1; } };",
+    ] {
+        let out = query_xml(&dir, pattern, Some("cpp"));
+        assert_eq!(matched_code(&out), [record], "{pattern}");
+    }
+    let different_body = "class Record { int getter() { return 2; } };";
+    let out = query_xml(&dir, different_body, Some("cpp"));
+    assert!(matched_code(&out).is_empty(), "{out:?}");
+}
+
+#[test]
+fn invalid_query_roots_do_not_panic_or_match_a_valid_prefix() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(&dir, "types.cpp", "class Record { int value; };\n");
+    create_test_file(&dir, "extra.cpp", "class Other {};\n");
+    let javascript = "function unrelated() { return 1; }";
+    create_test_file(&dir, "other.js", javascript);
+
+    let valid = query_xml(&dir, "function $NAME($$$PARAMS) $$$BODY", None);
+    assert_eq!(matched_code(&valid), [javascript]);
+
+    for pattern in ["class $NAME { $$$METHODS }; class Missing {};", "$$$"] {
+        for language in [Some("cpp"), None] {
+            let out = query_xml(&dir, pattern, language);
+            assert!(matched_code(&out).is_empty(), "{pattern} {out:?}");
+            // A fixed grammar emits a single diagnostic even for several
+            // files. Inference silently skips incompatible grammars.
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.matches("Error parsing pattern").count(),
+                usize::from(language.is_some()),
+                "{pattern} {stderr}"
+            );
+        }
+    }
+}
+
+fn query_xml(dir: &TempDir, pattern: &str, language: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_probe"));
+    command
+        .current_dir(dir.path())
+        .env_remove("PROBE_DEBUG")
+        .args(["query", pattern, ".", "--format", "xml"]);
+    if let Some(lang) = language {
+        command.args(["--language", lang]);
+    }
+    let out = command.output().unwrap();
+    // Debug builds can catch a panic and still exit successfully.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{pattern} {stderr}");
+    out
+}
+
+fn matched_code(out: &std::process::Output) -> Vec<String> {
+    assert!(out.status.success(), "{out:?}");
+    let stdout = std::str::from_utf8(&out.stdout).unwrap();
+    let doc = Document::parse(stdout).unwrap();
+    let root = doc.root_element();
+    assert!(root.has_tag_name("probe_results"), "{stdout}");
+    let mut matches = Vec::new();
+    for result in root.children().filter(|n| n.has_tag_name("result")) {
+        let code = result.children().find(|n| n.has_tag_name("code")).unwrap();
+        let text = code.text().unwrap();
+        // The C++ grammar puts the trailing semicolon outside the class node.
+        matches.push(text.strip_suffix(';').unwrap_or(text).to_owned());
+    }
+    let count = doc.descendants().find(|n| n.has_tag_name("count")).unwrap();
+    let count = count.text().unwrap().parse::<usize>().unwrap();
+    assert_eq!(count, matches.len(), "{stdout}");
+    matches.sort_unstable();
+    matches
+}
+
+#[test]
+fn query_xml_round_trips_cdata_terminators() {
+    let dir = TempDir::new().unwrap();
+    let source = r#"print("left]]>middle]]>right")"#;
+    create_test_file(&dir, "message.py", source);
+    let output = Command::new(env!("CARGO_BIN_EXE_probe"))
+        .current_dir(dir.path())
+        .args([
+            "query",
+            "print($VALUE)",
+            ".",
+            "-l",
+            "python",
+            "--format",
+            "xml",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let doc = Document::parse(&stdout).expect("query should produce well-formed XML");
+    let code = doc.descendants().find(|n| n.has_tag_name("code")).unwrap();
+    let decoded: String = code.children().filter_map(|n| n.text()).collect();
+    assert_eq!(decoded, source);
+
+    let summary = doc
+        .descendants()
+        .find(|n| n.has_tag_name("summary"))
+        .unwrap();
+    let total = |name: &str| {
+        summary
+            .children()
+            .find(|n| n.has_tag_name(name))
+            .unwrap()
+            .text()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(total("count"), 1);
+    assert_eq!(total("total_bytes"), source.len());
+    assert!(total("total_tokens") > 0);
+}
+
+#[test]
 fn test_query_xml_output_with_multiple_languages() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     create_test_directory_structure(&temp_dir);
@@ -412,7 +568,12 @@ fn test_query_xml_output_with_multiple_languages() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -484,7 +645,12 @@ fn test_query_xml_output_with_no_results() {
         .expect("Failed to execute command");
 
     // Check that the command succeeded
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "probe query failed with {}. stderr was {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Convert stdout to string
     let stdout = String::from_utf8_lossy(&output.stdout);

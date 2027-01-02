@@ -9,10 +9,28 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use probe_code::language::{is_test_file, parse_file_for_code_blocks_with_tree};
+use probe_code::language::{is_test_file, parser::parse_blocks};
 use probe_code::models::SearchResult;
 use probe_code::ranking;
 use probe_code::search::tokenization;
+
+// Use the same path as declaration lookup and OutlineSource. Original
+// Rust and the view with test items hidden may both be needed repeatedly.
+// Keep them in separate slots so one does not evict the other.
+pub(super) fn source_tree(
+    path: &Path,
+    content: &str,
+    extension: &str,
+    mask_tests: bool,
+) -> Option<tree_sitter::Tree> {
+    let path = path.to_string_lossy();
+    let key = if mask_tests {
+        std::borrow::Cow::Owned(format!("{path}_rs"))
+    } else {
+        path
+    };
+    crate::language::get_or_parse_tree_pooled(&key, content, extension).ok()
+}
 
 // PHASE 3B OPTIMIZATION: Global tokenization cache for term matching
 // This cache stores tokenized results to avoid redundant tokenization of the same content
@@ -24,7 +42,7 @@ lazy_static! {
 }
 
 /// Compute a fast hash for cache key generation
-fn compute_content_hash(content: &str, filename: &str) -> u64 {
+pub(super) fn compute_content_hash(content: &str, filename: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     content.hash(&mut hasher);
@@ -59,6 +77,7 @@ pub struct FileProcessingTimings {
 }
 
 /// Parameters for file processing
+#[derive(Clone)]
 pub struct FileProcessingParams<'a> {
     pub path: &'a Path,
     pub line_numbers: &'a HashSet<usize>,
@@ -66,7 +85,7 @@ pub struct FileProcessingParams<'a> {
     pub term_matches: &'a HashMap<usize, HashSet<usize>>,
     #[allow(dead_code)]
     pub num_queries: usize,
-    #[allow(dead_code)]
+    /// Required terms already satisfied by the relative path.
     pub filename_matched_queries: HashSet<usize>,
     pub queries_terms: &'a [Vec<(String, String)>],
     pub preprocessed_queries: Option<&'a [Vec<String>]>,
@@ -115,12 +134,16 @@ impl LineMatchIndex {
         &self,
         span: (usize, usize),
         plan: &crate::search::query::QueryPlan,
+        path_terms: &HashSet<usize>,
         debug_mode: bool,
     ) -> Option<HashSet<usize>> {
         if plan.is_simple_query && self.by_term.is_empty() {
             return None;
         }
-        let terms = self.terms_in(span);
+        let mut terms = self.terms_in(span);
+        // Required terms in the relative path participate in evaluation,
+        // but do not create synthetic source row matches.
+        terms.extend(path_terms);
         evaluate_block_terms(span, &terms, plan, debug_mode).then_some(terms)
     }
 
@@ -166,40 +189,40 @@ fn evaluate_block_terms(
     debug_mode: bool,
 ) -> bool {
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Checking for terms in block {}-{}",
             block_lines.0, block_lines.1
         );
-        println!("DEBUG: Matched terms: {matched_terms:?}");
-        println!("DEBUG: Term indices: {:?}", plan.term_indices);
-        println!("DEBUG: Excluded terms: {:?}", plan.excluded_terms);
-        println!("DEBUG: AST: {:?}", plan.ast);
+        eprintln!("DEBUG: Matched terms: {matched_terms:?}");
+        eprintln!("DEBUG: Term indices: {:?}", plan.term_indices);
+        eprintln!("DEBUG: Excluded terms: {:?}", plan.excluded_terms);
+        eprintln!("DEBUG: AST: {:?}", plan.ast);
 
         // Add detailed information about which exact keywords matched
-        println!("DEBUG: ===== MATCHED KEYWORDS DETAILS =====");
+        eprintln!("DEBUG: ===== MATCHED KEYWORDS DETAILS =====");
         // PHASE 4 OPTIMIZATION: Pre-allocate with estimated size
         let mut matched_keywords = Vec::with_capacity(plan.term_indices.len());
         for (term, &idx) in &plan.term_indices {
             if matched_terms.contains(&idx) {
                 matched_keywords.push(term);
-                println!(
+                eprintln!(
                     "DEBUG: Keyword '{}' matched in block {}-{}",
                     term, block_lines.0, block_lines.1
                 );
             }
         }
         if matched_keywords.is_empty() {
-            println!("DEBUG: No keywords matched in this block");
+            eprintln!("DEBUG: No keywords matched in this block");
         } else {
-            println!("DEBUG: All matched keywords: {matched_keywords:?}");
+            eprintln!("DEBUG: All matched keywords: {matched_keywords:?}");
         }
-        println!("DEBUG: ===================================");
+        eprintln!("DEBUG: ===================================");
     }
 
     // PHASE 3C OPTIMIZATION: Use fast path evaluation
     if let Some(result) = plan.ast.evaluate_fast_path(matched_terms, plan) {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Fast path evaluation for block {}-{}: {}",
                 block_lines.0, block_lines.1, result
             );
@@ -210,7 +233,7 @@ fn evaluate_block_terms(
     // Check if we have any matches at all
     if matched_terms.is_empty() && !plan.has_only_excluded_terms && !plan.is_universal_query {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: No matched terms in block {}-{}, returning false",
                 block_lines.0, block_lines.1
             );
@@ -221,7 +244,7 @@ fn evaluate_block_terms(
     // Universal query - accept all blocks
     if plan.is_universal_query && matched_terms.is_empty() {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Universal query - accepting block {}-{}",
                 block_lines.0, block_lines.1
             );
@@ -231,9 +254,9 @@ fn evaluate_block_terms(
 
     // Use the AST evaluation directly
     if debug_mode {
-        println!("DEBUG: ===== AST EVALUATION =====");
-        println!("DEBUG: Matched terms: {matched_terms:?}");
-        println!("DEBUG: Term indices: {:?}", plan.term_indices);
+        eprintln!("DEBUG: ===== AST EVALUATION =====");
+        eprintln!("DEBUG: Matched terms: {matched_terms:?}");
+        eprintln!("DEBUG: Term indices: {:?}", plan.term_indices);
     }
 
     // PHASE 3C OPTIMIZATION: Use cached evaluation when possible
@@ -242,29 +265,29 @@ fn evaluate_block_terms(
     let result = plan.ast.evaluate(matched_terms, &plan.term_indices, false);
 
     if debug_mode {
-        println!("DEBUG: ===== EVALUATION RESULT =====");
-        println!("DEBUG: AST evaluation result: {result}");
-        println!(
+        eprintln!("DEBUG: ===== EVALUATION RESULT =====");
+        eprintln!("DEBUG: AST evaluation result: {result}");
+        eprintln!(
             "DEBUG: Block {}-{} will be {}",
             block_lines.0,
             block_lines.1,
             if result { "INCLUDED" } else { "EXCLUDED" }
         );
-        println!("DEBUG: ============================");
+        eprintln!("DEBUG: ============================");
     }
 
     let decision = result;
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Block {}-{} matched terms: {:?}",
             block_lines.0, block_lines.1, matched_terms
         );
-        println!("DEBUG: AST evaluation result: {decision}");
+        eprintln!("DEBUG: AST evaluation result: {decision}");
     }
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: filter_code_block_with_ast => lines {block_lines:?} => matched {matched_terms:?}, decision={decision}"
         );
     }
@@ -348,7 +371,7 @@ pub fn filter_tokenized_block(
                         .find(|(_, &i)| i == idx)
                         .map(|(t, _)| t)
                     {
-                        println!("DEBUG: Special case term '{term}' matched in tokenized content");
+                        eprintln!("DEBUG: Special case term '{term}' matched in tokenized content");
                     }
                 }
             }
@@ -356,29 +379,29 @@ pub fn filter_tokenized_block(
     }
 
     if debug_mode {
-        println!("DEBUG: Checking for terms in tokenized block");
-        println!("DEBUG: Tokenized content: {tokenized_content:?}");
-        println!("DEBUG: Matched terms: {matched_terms:?}");
-        println!("DEBUG: Term indices: {:?}", plan.term_indices);
-        println!("DEBUG: Excluded terms: {:?}", plan.excluded_terms);
-        println!("DEBUG: AST: {:?}", plan.ast);
+        eprintln!("DEBUG: Checking for terms in tokenized block");
+        eprintln!("DEBUG: Tokenized content: {tokenized_content:?}");
+        eprintln!("DEBUG: Matched terms: {matched_terms:?}");
+        eprintln!("DEBUG: Term indices: {:?}", plan.term_indices);
+        eprintln!("DEBUG: Excluded terms: {:?}", plan.excluded_terms);
+        eprintln!("DEBUG: AST: {:?}", plan.ast);
 
         // Add detailed information about which exact keywords matched
-        println!("DEBUG: ===== MATCHED KEYWORDS DETAILS =====");
+        eprintln!("DEBUG: ===== MATCHED KEYWORDS DETAILS =====");
         // PHASE 4 OPTIMIZATION: Pre-allocate with estimated size
         let mut matched_keywords = Vec::with_capacity(plan.term_indices.len());
         for (term, &idx) in &plan.term_indices {
             if matched_terms.contains(&idx) {
                 matched_keywords.push(term);
-                println!("DEBUG: Keyword '{term}' matched in tokenized block");
+                eprintln!("DEBUG: Keyword '{term}' matched in tokenized block");
             }
         }
         if matched_keywords.is_empty() {
-            println!("DEBUG: No keywords matched in this block");
+            eprintln!("DEBUG: No keywords matched in this block");
         } else {
-            println!("DEBUG: All matched keywords: {matched_keywords:?}");
+            eprintln!("DEBUG: All matched keywords: {matched_keywords:?}");
         }
-        println!("DEBUG: ===================================");
+        eprintln!("DEBUG: ===================================");
     }
 
     // Check if we have any matches at all
@@ -390,27 +413,27 @@ pub fn filter_tokenized_block(
         // Check if this is a universal query (e.g., filename-only search)
         if plan.is_universal_query {
             if debug_mode {
-                println!("DEBUG: Universal query - accepting all blocks");
+                eprintln!("DEBUG: Universal query - accepting all blocks");
             }
             return true;
         }
         if debug_mode {
-            println!("DEBUG: No matched terms in tokenized block, returning false");
+            eprintln!("DEBUG: No matched terms in tokenized block, returning false");
         }
         return false;
     }
 
     // Use the AST evaluation directly
     if debug_mode {
-        println!("DEBUG: ===== AST EVALUATION =====");
-        println!("DEBUG: Matched terms: {matched_terms:?}");
-        println!("DEBUG: Term indices: {:?}", plan.term_indices);
+        eprintln!("DEBUG: ===== AST EVALUATION =====");
+        eprintln!("DEBUG: Matched terms: {matched_terms:?}");
+        eprintln!("DEBUG: Term indices: {:?}", plan.term_indices);
     }
 
     // PHASE 3C OPTIMIZATION: Use fast-path evaluation when possible
     if let Some(result) = plan.ast.evaluate_fast_path(&matched_terms, plan) {
         if debug_mode {
-            println!("DEBUG: Fast path evaluation result: {result}");
+            eprintln!("DEBUG: Fast path evaluation result: {result}");
         }
         return result;
     }
@@ -419,21 +442,23 @@ pub fn filter_tokenized_block(
     let result = plan.ast.evaluate(&matched_terms, &plan.term_indices, false);
 
     if debug_mode {
-        println!("DEBUG: ===== EVALUATION RESULT =====");
-        println!("DEBUG: AST evaluation result: {result}");
-        println!(
+        eprintln!("DEBUG: ===== EVALUATION RESULT =====");
+        eprintln!("DEBUG: AST evaluation result: {result}");
+        eprintln!(
             "DEBUG: Block will be {}",
             if result { "INCLUDED" } else { "EXCLUDED" }
         );
-        println!("DEBUG: ============================");
+        eprintln!("DEBUG: ============================");
     }
 
     let decision = result;
 
     if debug_mode {
-        println!("DEBUG: Tokenized block matched terms: {matched_terms:?}");
-        println!("DEBUG: AST evaluation result: {decision}");
-        println!("DEBUG: filter_tokenized_block => matched {matched_terms:?}, decision={decision}");
+        eprintln!("DEBUG: Tokenized block matched terms: {matched_terms:?}");
+        eprintln!("DEBUG: AST evaluation result: {decision}");
+        eprintln!(
+            "DEBUG: filter_tokenized_block => matched {matched_terms:?}, decision={decision}"
+        );
     }
 
     decision
@@ -541,7 +566,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     }
 
     if ctx.debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: SMART CONTEXT WINDOW MERGING: Processing {} uncovered lines with enhanced merging",
             ctx.uncovered_lines.len()
         );
@@ -549,7 +574,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
 
     // Test detection optimization: Use pooled parser for better performance
     let mut parser_opt = None;
-    if !ctx.params.allow_tests {
+    if !ctx.params.allow_tests && ctx.extension != "rs" {
         if let Some(language_impl) = crate::language::factory::get_language_impl(ctx.extension) {
             // Use pooled parser for test detection as well
             if let Ok(parser) = crate::language::get_pooled_parser(ctx.extension) {
@@ -579,7 +604,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
             .iter()
             .any(|term| file_text_lower.contains(term))
         {
-            println!("DEBUG: SMART MERGING: No query terms found in file content, processing minimal contexts");
+            eprintln!("DEBUG: SMART MERGING: No query terms found in file content, processing minimal contexts");
         }
     }
 
@@ -589,7 +614,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         // Skip if line is already covered by previous processing
         if ctx.covered_lines.contains(&line_num) {
             if ctx.debug_mode {
-                println!("DEBUG: Line {line_num} already covered, skipping");
+                eprintln!("DEBUG: Line {line_num} already covered, skipping");
             }
             continue;
         }
@@ -597,7 +622,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         // Skip fallback context for test files if allow_tests is false
         if skip_test_file {
             if ctx.debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: Skipping fallback context for test file: {:?}",
                     ctx.params.path
                 );
@@ -614,7 +639,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                     let node = tree.root_node();
                     if language_impl.is_test_node(&node, line_content.as_bytes()) {
                         if ctx.debug_mode {
-                            println!(
+                            eprintln!(
                                 "DEBUG: Skipping fallback context for test code: '{}'",
                                 line_content.trim()
                             );
@@ -644,11 +669,14 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     }
 
     if ctx.debug_mode {
-        println!("DEBUG: Generated {} context windows", context_windows.len());
+        eprintln!("DEBUG: Generated {} context windows", context_windows.len());
     }
 
     // Step 2: Enhanced merging with smart gap detection and aggressive combining
-    context_windows.sort_by_key(|&(_, start, _, _, _)| start);
+    // At the start of a file multiple hits can share a clipped window.
+    // The first hit determines the AST node kind (and ranking boost).
+    // Resolve ties by source line, independent of hash-set iteration.
+    context_windows.sort_by_key(|&(line, start, _, _, _)| (start, line));
 
     // PHASE 4 OPTIMIZATION: Pre-allocate with context windows size
     let mut merged_windows = Vec::with_capacity(context_windows.len());
@@ -697,7 +725,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                     *current_end_idx = (*current_end_idx).max(context_end_idx);
 
                     if ctx.debug_mode && gap > 1 {
-                        println!("DEBUG: SMART MERGING: Merged contexts with gap of {gap} lines (threshold: {dynamic_merge_threshold})");
+                        eprintln!("DEBUG: SMART MERGING: Merged contexts with gap of {gap} lines (threshold: {dynamic_merge_threshold})");
                     }
                 } else {
                     // Gap too large, finalize current window and start new one
@@ -711,7 +739,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                     ));
 
                     if ctx.debug_mode {
-                        println!("DEBUG: SMART MERGING: Gap of {gap} lines exceeds threshold {dynamic_merge_threshold}, creating new window");
+                        eprintln!("DEBUG: SMART MERGING: Gap of {gap} lines exceeds threshold {dynamic_merge_threshold}, creating new window");
                     }
                 }
             }
@@ -724,13 +752,13 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     }
 
     if ctx.debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: SMART MERGING: Merged into {} optimized context windows (reduced from {})",
             merged_windows.len(),
             ctx.uncovered_lines.len()
         );
         for (i, (lines, start, end, _, _)) in merged_windows.iter().enumerate() {
-            println!(
+            eprintln!(
                 "DEBUG: Window {}: lines {:?} -> context {}-{} (size: {} lines)",
                 i,
                 lines,
@@ -752,10 +780,12 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     {
         let span = (context_start, context_end);
         ctx.covered_lines.extend(context_start..=context_end);
-        let Some(matched_term_indices) =
-            ctx.match_index
-                .accepted_terms(span, ctx.params.query_plan, ctx.debug_mode)
-        else {
+        let Some(matched_term_indices) = ctx.match_index.accepted_terms(
+            span,
+            ctx.params.query_plan,
+            &ctx.params.filename_matched_queries,
+            ctx.debug_mode,
+        ) else {
             continue;
         };
         let context_code = ctx.lines[context_start_idx..=context_end_idx].join("\n");
@@ -766,8 +796,8 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
             determine_fallback_node_type(ctx.lines[primary_line - 1], Some(ctx.extension));
 
         if ctx.debug_mode {
-            println!("DEBUG: Inferred node type for merged fallback context: {node_type}");
-            println!(
+            eprintln!("DEBUG: Inferred node type for merged fallback context: {node_type}");
+            eprintln!(
                 "DEBUG: Processing merged context window: lines {}-{} (size: {}) covering original lines: {:?}",
                 context_start,
                 context_end,
@@ -787,14 +817,14 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                 });
 
             if ctx.debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: Test function check for merged context window at lines {context_start}-{context_end}: is_test={is_test_context}"
                 );
             }
 
             if is_test_context {
                 if ctx.debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Filtering out merged context window at lines {context_start}-{context_end} (contains test function)"
                     );
                 }
@@ -827,7 +857,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         // Skip aggressive pre-filtering for filename matches to preserve all context
         if !has_potential_query_matches && !is_likely_filename_match {
             if ctx.debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: AGGRESSIVE PRE-FILTERING: Context {context_start}-{context_end} contains no query terms, skipping expensive processing"
                 );
             }
@@ -836,11 +866,11 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
 
         if ctx.debug_mode {
             if has_potential_query_matches {
-                println!(
+                eprintln!(
                     "DEBUG: AGGRESSIVE PRE-FILTERING: Context {context_start}-{context_end} passed pre-filter, proceeding with tokenization"
                 );
             } else if is_likely_filename_match {
-                println!(
+                eprintln!(
                     "DEBUG: AGGRESSIVE PRE-FILTERING: Context {context_start}-{context_end} bypassed pre-filter due to filename match, proceeding with tokenization"
                 );
             }
@@ -849,7 +879,11 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
         let context_terms = if ctx.params.query_plan.exact {
             ranking::preprocess_text_with_filename(
                 &context_code,
-                &ctx.params.path.to_string_lossy(),
+                &ctx.params
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
             )
         } else {
             ranking::preprocess_text(&context_code)
@@ -977,6 +1011,10 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
                 matched_lines,
                 tokenized_content: Some(context_terms),
                 lsp_info: None,
+                context_role: None,
+                owner_resolution: None,
+                deferred_reads: Default::default(),
+                call_site: None,
                 parent_context: None,
             };
 
@@ -1010,7 +1048,7 @@ fn process_uncovered_lines_batch(ctx: &mut BatchProcessingContext) {
     }
 
     if ctx.debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: SMART CONTEXT WINDOW MERGING: Completed processing {} uncovered lines",
             ctx.uncovered_lines.len()
         );
@@ -1042,6 +1080,18 @@ fn resolve_term_indices_batch(
 pub fn process_file_with_results(
     params: &FileProcessingParams,
 ) -> Result<(Vec<SearchResult>, FileProcessingTimings)> {
+    process_with_calls(params, None, None, None, false, 0, None)
+}
+
+pub(super) fn process_with_calls(
+    params: &FileProcessingParams,
+    mut calls: Option<(&str, &mut super::search_output::usage::CallSites)>,
+    name: Option<(&super::search_runner::standalone::Name, &mut Vec<usize>)>,
+    caller_condition: Option<(&str, &crate::search::query::QueryPlan)>,
+    rows_only: bool,
+    short_body_bytes: usize,
+    snapshot: Option<&mut u64>,
+) -> Result<(Vec<SearchResult>, FileProcessingTimings)> {
     let mut timings = FileProcessingTimings {
         file_io: None,
 
@@ -1072,6 +1122,9 @@ pub fn process_file_with_results(
     let content = fs::read_to_string(params.path)
         .context(format!("Failed to read file: {:?}", params.path))?;
     let file_io_duration = file_io_start.elapsed();
+    if let Some(hash) = snapshot {
+        *hash = compute_content_hash(&content, &params.path.to_string_lossy());
+    }
     timings.file_io = Some(file_io_duration);
 
     // Extensionless shell scripts resolve to the synthetic "sh" extension via
@@ -1082,14 +1135,28 @@ pub fn process_file_with_results(
     // Get debug mode setting
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
-    // Filter out lines longer than 500 characters
-    let lines: Vec<&str> = content
+    // Keep a matched literal up to the scanner's 2,000-byte limit.
+    // In particular caller: scans a single literal before ranking. Blanking
+    // its row here can silently remove that file from a mixed BM25 page.
+    // The smaller limit still applies to surrounding source.
+    let literal = matches!(
+        &params.query_plan.ast,
+        crate::search::elastic_query::Expr::Term {
+            exact: true,
+            field: None,
+            excluded: false,
+            ..
+        }
+    );
+    let mut lines: Vec<&str> = content
         .lines()
         .enumerate()
         .map(|(i, line)| {
-            if line.len() > 500 {
+            if line.len() > 500
+                && !(literal && line.len() <= 2000 && params.line_numbers.contains(&(i + 1)))
+            {
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Skipping line {} with length {} (exceeds 500 character limit)",
                         i + 1,
                         line.len()
@@ -1103,7 +1170,6 @@ pub fn process_file_with_results(
         .collect();
     let mut results = Vec::new();
     let mut covered_lines = HashSet::new();
-    let match_index = LineMatchIndex::new(params.term_matches);
 
     // Prepare query terms once for the entire file
     let query_terms: Vec<String> = if let Some(prep) = params.preprocessed_queries {
@@ -1118,10 +1184,10 @@ pub fn process_file_with_results(
     let unique_query_terms: HashSet<String> = query_terms.into_iter().collect();
 
     if debug_mode {
-        println!("DEBUG: Processing file: {:?}", params.path);
-        println!("DEBUG:   matched lines: {:?}", params.line_numbers);
-        println!("DEBUG:   file I/O time: {file_io_duration:?}");
-        println!(
+        eprintln!("DEBUG: Processing file: {:?}", params.path);
+        eprintln!("DEBUG:   matched lines: {:?}", params.line_numbers);
+        eprintln!("DEBUG:   file I/O time: {file_io_duration:?}");
+        eprintln!(
             "DEBUG: Processing {} unique query terms",
             unique_query_terms.len()
         );
@@ -1155,17 +1221,13 @@ pub fn process_file_with_results(
 
     // Measure tree parsing time (this is where the real optimization happens)
     let tree_parsing_start = Instant::now();
-    let file_path = params.path.to_string_lossy();
-    let mut cache_key = String::with_capacity(file_path.len() + extension.len() + 1);
-    cache_key.push_str(&file_path);
-    cache_key.push('_');
-    cache_key.push_str(extension);
+    let mask_tests = extension == "rs" && !params.allow_tests && content.contains("test");
 
     // Capture the parsed tree instead of discarding it
     let parsed_tree = if language_supported {
         // Use the new pooled parser approach - this eliminates the expensive
         // parser creation and language setup that was happening for each file
-        crate::language::get_or_parse_tree_pooled(&cache_key, &content, extension).ok()
+        source_tree(params.path, &content, extension, mask_tests)
     } else {
         None
     };
@@ -1175,14 +1237,163 @@ pub fn process_file_with_results(
     // Measure line map building time (this is an approximation since we can't directly measure it)
     let line_map_building_start = Instant::now();
 
-    // Call parse_file_for_code_blocks with the pre-parsed tree to avoid double parsing
-    let code_blocks_result = parse_file_for_code_blocks_with_tree(
+    // Rust test guards are often on another line. Use the full syntax tree
+    // before either the AST renderer or lexical fallback slices whole rows.
+    let visible = if mask_tests {
+        parsed_tree.as_ref().and_then(|tree| {
+            crate::language::rust::hide_test_items(
+                tree.root_node(),
+                &content,
+                name.is_some() || caller_condition.is_some(),
+            )
+        })
+    } else {
+        None
+    };
+    // Some grammars expose syntax without an outline renderer. Keep these
+    // extra trees local to queries that require syntax verification.
+    let extra = if !language_supported
+        && (name.is_some()
+            || caller_condition.is_some()
+            || calls
+                .as_ref()
+                .is_some_and(|(callee, _)| callee.contains('.')))
+    {
+        super::search_output::usage::receivers::parse(extension, &content)
+    } else {
+        None
+    };
+    let syntax = parsed_tree.as_ref().or(extra.as_ref());
+    let (mut matches, matched_lines, filtered);
+    let params = if visible.is_some() || name.is_some() || caller_condition.is_some() {
+        matches = params.term_matches.clone();
+        if let Some(visible) = visible.as_deref() {
+            let mut changed = HashMap::new();
+            for (i, (line, text)) in lines.iter_mut().zip(visible.lines()).enumerate() {
+                if !line.is_empty() && *line != text {
+                    *line = text.trim_end();
+                    if params.line_numbers.contains(&(i + 1)) {
+                        changed.insert(i + 1, line.to_lowercase());
+                    }
+                }
+            }
+            // A single row can contain both production and test code. Drop
+            // matches from the removed portion as well as fully hidden rows.
+            for (term, index) in &params.query_plan.term_indices {
+                if let Some(rows) = matches.get_mut(index) {
+                    rows.retain(|row| changed.get(row).is_none_or(|line| line.contains(term)));
+                }
+            }
+        }
+        if let Some((name, declarations)) = name {
+            let Some(tree) = syntax else {
+                return Ok((results, timings));
+            };
+            for rows in matches.values_mut() {
+                rows.retain(|&row| {
+                    row.checked_sub(1)
+                        .and_then(|n| lines.get(n))
+                        .is_some_and(|line| name.check(tree.root_node(), row, line, declarations))
+                });
+            }
+        }
+        if let Some((callee, condition)) = caller_condition {
+            let Some(tree) = syntax else {
+                return Ok((results, timings));
+            };
+            let source = visible.as_deref().unwrap_or(&content).as_bytes();
+            let mut checked = HashMap::new();
+            for rows in matches.values_mut() {
+                rows.retain(|&row| {
+                    let Some(index) = row.checked_sub(1).filter(|&i| i < lines.len()) else {
+                        return false;
+                    };
+                    super::search_output::usage::caller_blocks(
+                        tree.root_node(),
+                        lines[index],
+                        index,
+                        callee,
+                    )
+                    .any(|block| {
+                        let witnesses = checked.entry(block.id()).or_insert_with(|| {
+                            let body = super::search_output::usage::caller_text(block, source)?;
+                            let tokens = super::tokenization::tokenize(&body);
+                            if !filter_tokenized_block(
+                                &tokens,
+                                &condition.term_indices,
+                                condition,
+                                debug_mode,
+                            ) {
+                                return None;
+                            }
+                            let mut rows = Vec::new();
+                            if calls.is_some() {
+                                let mut seen = HashSet::new();
+                                for (i, line) in body.lines().enumerate() {
+                                    let old = seen.len();
+                                    seen.extend(
+                                        super::tokenization::tokenize(line)
+                                            .iter()
+                                            .filter_map(|t| condition.term_indices.get(t).copied()),
+                                    );
+                                    if seen.len() > old {
+                                        rows.push(block.start_position().row + i + 1);
+                                    }
+                                    if seen.len() == condition.term_indices.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(rows)
+                        });
+                        let Some(witnesses) = witnesses else {
+                            return false;
+                        };
+                        if let Some((_, sites)) = calls.as_mut() {
+                            sites.witnesses(row, witnesses, &lines);
+                        }
+                        true
+                    })
+                });
+            }
+        }
+        matched_lines = matches.values().flatten().copied().collect::<HashSet<_>>();
+        if matched_lines.is_empty() {
+            return Ok((results, timings));
+        }
+        filtered = FileProcessingParams {
+            line_numbers: &matched_lines,
+            term_matches: &matches,
+            ..params.clone()
+        };
+        &filtered
+    } else {
+        params
+    };
+
+    // Build the index after the test, declaration and caller filters. A
+    // removed match must not affect AST acceptance or appear in offsets.
+    let match_index = LineMatchIndex::new(params.term_matches);
+
+    // Inspect only surviving matches while the tree and source are still here.
+    if let Some((name, sites)) = calls {
+        sites.source_bytes = content.len();
+        if let Some(tree) = syntax {
+            sites.collect(tree.root_node(), &lines, params.line_numbers, name);
+        }
+    }
+
+    // A tree clone shares its read-only syntax nodes. Keep the same parse
+    // for signature extraction rather than looking up a second cache key.
+    let signature_tree = parsed_tree.clone();
+    let code_blocks_result = parse_blocks(
         &content,
         extension,
         params.line_numbers,
         params.allow_tests,
-        Some(params.term_matches),
         parsed_tree,
+        false,
+        short_body_bytes,
     );
 
     let line_map_building_duration = line_map_building_start.elapsed();
@@ -1193,23 +1404,34 @@ pub fn process_file_with_results(
     timings.ast_parsing = Some(ast_parsing_duration);
 
     if debug_mode {
-        println!("DEBUG:   AST parsing time: {ast_parsing_duration:?}");
-        println!("DEBUG:     - Language init: {language_init_duration:?}");
-        println!("DEBUG:     - Parser init: {parser_init_duration:?}");
-        println!("DEBUG:     - Tree parsing: {tree_parsing_duration:?}");
-        println!("DEBUG:     - Line map building: {line_map_building_duration:?}");
+        eprintln!("DEBUG:   AST parsing time: {ast_parsing_duration:?}");
+        eprintln!("DEBUG:     - Language init: {language_init_duration:?}");
+        eprintln!("DEBUG:     - Parser init: {parser_init_duration:?}");
+        eprintln!("DEBUG:     - Tree parsing: {tree_parsing_duration:?}");
+        eprintln!("DEBUG:     - Line map building: {line_map_building_duration:?}");
     }
 
+    // Exact text outlines skip ranking. For a single positive literal the
+    // row map already supplies every possible keyword and its offsets.
+    // Check the surviving rows after masking and keep the normal path for
+    // filename-only matches, uncovered lines and other query plans.
+    let literal_term = if rows_only && literal && params.query_plan.term_indices.len() == 1 {
+        params.query_plan.term_indices.values().next().copied()
+    } else {
+        None
+    };
+
+    let exact_terms = super::query::is_exact_search(&params.query_plan.ast);
     if let Ok(code_blocks) = code_blocks_result {
         // PHASE 4 OPTIMIZATION: Pre-allocate results with code blocks size
         results.reserve(code_blocks.len());
 
         if debug_mode {
-            println!("DEBUG: AST parsing successful");
-            println!("DEBUG:   Found {} code blocks", code_blocks.len());
+            eprintln!("DEBUG: AST parsing successful");
+            eprintln!("DEBUG:   Found {} code blocks", code_blocks.len());
 
             for (i, block) in code_blocks.iter().enumerate() {
-                println!(
+                eprintln!(
                     "DEBUG:   Block {}: type={}, lines={}-{}",
                     i + 1,
                     block.node_type,
@@ -1223,14 +1445,6 @@ pub fn process_file_with_results(
 
         // Preserve the append order and duplicates of preprocess_text_with_filename.
         let filename_terms = std::sync::OnceLock::new();
-
-        // The parsed tree is cached, so re-fetching it here is a cache hit.
-        // It lets us derive symbol signatures for AST-derived blocks.
-        let signature_tree = if language_supported {
-            crate::language::get_or_parse_tree_pooled(&cache_key, &content, extension).ok()
-        } else {
-            None
-        };
 
         // Measure block extraction time with sub-steps
         let block_extraction_start = Instant::now();
@@ -1292,7 +1506,12 @@ pub fn process_file_with_results(
                     .extend(final_start_line..=final_end_line);
                 let span = (final_start_line, final_end_line);
                 let filtering_start = Instant::now();
-                let accepted = match_index.accepted_terms(span, params.query_plan, debug_mode);
+                let accepted = match_index.accepted_terms(
+                    span,
+                    params.query_plan,
+                    &params.filename_matched_queries,
+                    debug_mode,
+                );
                 let filtering_elapsed = filtering_start.elapsed();
                 *filtering_duration.lock().unwrap() += filtering_elapsed;
 
@@ -1308,13 +1527,18 @@ pub fn process_file_with_results(
                     // Start measuring term matching time
                     let term_matching_start = Instant::now();
 
-                    // PHASE 3B OPTIMIZATION: Use global tokenization cache
-                    let cache_key = compute_content_hash(&full_code, &file_id);
-                    let mut block_terms = {
+                    let row_match = literal_term.is_some_and(|index| {
+                        matched_term_indices.contains(&index)
+                            && !params.filename_matched_queries.contains(&index)
+                    });
+                    let mut block_terms = if row_match {
+                        Vec::new()
+                    } else {
+                        let cache_key = compute_content_hash(&full_code, &file_id);
                         let mut cache = TOKENIZATION_CACHE.lock().unwrap();
                         if let Some(cached_terms) = cache.get(&cache_key) {
                             if debug_mode {
-                                println!("DEBUG: PHASE 3B - Using cached tokenization for block");
+                                eprintln!("DEBUG: PHASE 3B - Using cached tokenization for block");
                             }
                             cached_terms.clone()
                         } else {
@@ -1322,27 +1546,35 @@ pub fn process_file_with_results(
                             let mut terms = ranking::preprocess_text(&full_code);
                             terms.extend(
                                 filename_terms
-                                    .get_or_init(|| ranking::tokenize(&file_id))
+                                    .get_or_init(|| {
+                                        ranking::tokenize(
+                                            &params
+                                                .path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy(),
+                                        )
+                                    })
                                     .iter()
                                     .cloned(),
                             );
                             let mut cache = TOKENIZATION_CACHE.lock().unwrap();
                             cache.put(cache_key, terms.clone());
                             if debug_mode {
-                                println!("DEBUG: PHASE 3B - Cached new tokenization for block");
+                                eprintln!("DEBUG: PHASE 3B - Cached new tokenization for block");
                             }
                             terms
                         }
                     };
 
-                    // The shared tokenization cache is content-based, but exact query matching is
-                    // query-specific. Ensure ranking sees the same literal terms that block filtering
-                    // matched, including mixed-case exact terms normalized through term_indices.
-                    let full_code_lower = full_code.to_lowercase();
-                    for term in params.query_plan.term_indices.keys() {
-                        if full_code_lower.contains(term) && !block_terms.iter().any(|t| t == term)
-                        {
-                            block_terms.push(term.clone());
+                    // Only restore literals verified by the scanner, and only on
+                    // this copy. Mixed queries verify their own literal operands
+                    // during ranking so stems cannot masquerade as literal hits.
+                    if exact_terms && !row_match {
+                        for (term, index) in &params.query_plan.term_indices {
+                            if matched_term_indices.contains(index) && !block_terms.contains(term) {
+                                block_terms.push(term.clone());
+                            }
                         }
                     }
 
@@ -1381,6 +1613,9 @@ pub fn process_file_with_results(
                     let mut compound_matches = HashSet::new();
                     // PHASE 3B OPTIMIZATION: Use cached vocabulary and pre-computed splits
                     QUERY_TERMS_CACHE.with(|cache| {
+                        if row_match {
+                            return;
+                        }
                         let mut cache_ref = cache.borrow_mut();
                         for qterm in &unique_query_terms {
                             if block_terms_set.contains(qterm) {
@@ -1484,11 +1719,11 @@ pub fn process_file_with_results(
                         new_score: None,
                         hybrid2_rank: None,
                         combined_score_rank: None,
-                        file_unique_terms: Some(block_unique_terms),
-                        file_total_matches: Some(block_total_matches),
+                        file_unique_terms: (!row_match).then_some(block_unique_terms),
+                        file_total_matches: (!row_match).then_some(block_total_matches),
                         file_match_rank: None,
-                        block_unique_terms: Some(block_unique_terms),
-                        block_total_matches: Some(block_total_matches),
+                        block_unique_terms: (!row_match).then_some(block_unique_terms),
+                        block_total_matches: (!row_match).then_some(block_total_matches),
                         parent_file_id: Some(file_id.clone()),
                         block_id: Some(block_idx),
                         matched_keywords: if matched_keywords.is_empty() {
@@ -1497,8 +1732,12 @@ pub fn process_file_with_results(
                             Some(matched_keywords)
                         },
                         matched_lines,
-                        tokenized_content: Some(block_terms),
+                        tokenized_content: (!row_match).then_some(block_terms),
                         lsp_info: None,
+                        context_role: None,
+                        owner_resolution: None,
+                        deferred_reads: Default::default(),
+                        call_site: None,
                         parent_context: None,
                     };
 
@@ -1600,10 +1839,10 @@ pub fn process_file_with_results(
         timings.result_building_synchronization = Some(synchronization_duration_value);
 
         if debug_mode {
-            println!("DEBUG:   Block extraction time: {block_extraction_duration:?}");
-            println!("DEBUG:     - Code structure finding: {code_structure_duration_value:?}");
-            println!("DEBUG:     - Filtering: {filtering_duration_value:?}");
-            println!("DEBUG:     - Result building: {result_building_duration_value:?}");
+            eprintln!("DEBUG:   Block extraction time: {block_extraction_duration:?}");
+            eprintln!("DEBUG:     - Code structure finding: {code_structure_duration_value:?}");
+            eprintln!("DEBUG:     - Filtering: {filtering_duration_value:?}");
+            eprintln!("DEBUG:     - Result building: {result_building_duration_value:?}");
         }
     }
 
@@ -1613,10 +1852,7 @@ pub fn process_file_with_results(
     for &line_num in params.line_numbers {
         if !covered_lines.contains(&line_num) {
             if debug_mode {
-                println!("DEBUG: Line {line_num} not covered, will use fallback context");
-                if line_num <= lines.len() {
-                    println!("DEBUG:   Line content: '{}'", lines[line_num - 1].trim());
-                }
+                eprintln!("DEBUG: Line {line_num} not covered, will use fallback context");
             }
             uncovered_lines.push(line_num);
         }
@@ -1649,58 +1885,58 @@ pub fn process_file_with_results(
     timings.result_building_uncovered_lines = Some(uncovered_lines_duration);
 
     if debug_mode {
-        println!("DEBUG: File processing timings:");
+        eprintln!("DEBUG: File processing timings:");
         if let Some(duration) = timings.file_io {
-            println!("DEBUG:   File I/O: {duration:?}");
+            eprintln!("DEBUG:   File I/O: {duration:?}");
         }
         if let Some(duration) = timings.ast_parsing {
-            println!("DEBUG:   AST parsing: {duration:?}");
+            eprintln!("DEBUG:   AST parsing: {duration:?}");
             if let Some(d) = timings.ast_parsing_language_init {
-                println!("DEBUG:     - Language init: {d:?}");
+                eprintln!("DEBUG:     - Language init: {d:?}");
             }
             if let Some(d) = timings.ast_parsing_parser_init {
-                println!("DEBUG:     - Parser init: {d:?}");
+                eprintln!("DEBUG:     - Parser init: {d:?}");
             }
             if let Some(d) = timings.ast_parsing_tree_parsing {
-                println!("DEBUG:     - Tree parsing: {d:?}");
+                eprintln!("DEBUG:     - Tree parsing: {d:?}");
             }
             if let Some(d) = timings.ast_parsing_line_map_building {
-                println!("DEBUG:     - Line map building: {d:?}");
+                eprintln!("DEBUG:     - Line map building: {d:?}");
             }
         }
         if let Some(duration) = timings.block_extraction {
-            println!("DEBUG:   Block extraction: {duration:?}");
+            eprintln!("DEBUG:   Block extraction: {duration:?}");
             if let Some(d) = timings.block_extraction_code_structure {
-                println!("DEBUG:     - Code structure finding: {d:?}");
+                eprintln!("DEBUG:     - Code structure finding: {d:?}");
             }
             if let Some(d) = timings.block_extraction_filtering {
-                println!("DEBUG:     - Filtering: {d:?}");
+                eprintln!("DEBUG:     - Filtering: {d:?}");
             }
             if let Some(d) = timings.block_extraction_result_building {
-                println!("DEBUG:     - Result building: {d:?}");
+                eprintln!("DEBUG:     - Result building: {d:?}");
             }
         }
     }
 
     if debug_mode {
-        println!("DEBUG: Detailed result building timings:");
+        eprintln!("DEBUG: Detailed result building timings:");
         if let Some(duration) = timings.result_building_term_matching {
-            println!("DEBUG:   Term matching: {duration:?}");
+            eprintln!("DEBUG:   Term matching: {duration:?}");
         }
         if let Some(duration) = timings.result_building_compound_processing {
-            println!("DEBUG:   Compound word processing: {duration:?}");
+            eprintln!("DEBUG:   Compound word processing: {duration:?}");
         }
         if let Some(duration) = timings.result_building_line_matching {
-            println!("DEBUG:   Line range matching: {duration:?}");
+            eprintln!("DEBUG:   Line range matching: {duration:?}");
         }
         if let Some(duration) = timings.result_building_result_creation {
-            println!("DEBUG:   Result creation: {duration:?}");
+            eprintln!("DEBUG:   Result creation: {duration:?}");
         }
         if let Some(duration) = timings.result_building_synchronization {
-            println!("DEBUG:   Synchronization: {duration:?}");
+            eprintln!("DEBUG:   Synchronization: {duration:?}");
         }
         if let Some(duration) = timings.result_building_uncovered_lines {
-            println!("DEBUG:   Uncovered lines processing: {duration:?}");
+            eprintln!("DEBUG:   Uncovered lines processing: {duration:?}");
         }
     }
 
@@ -1726,7 +1962,7 @@ fn extract_symbol_signature(
     let language_impl = crate::language::factory::get_language_impl(extension)?;
 
     if debug_mode {
-        println!("DEBUG: Extracting symbol signature for byte range {start_byte}-{end_byte}");
+        eprintln!("DEBUG: Extracting symbol signature for byte range {start_byte}-{end_byte}");
     }
 
     // Find the node at the given byte range
@@ -1752,7 +1988,7 @@ fn extract_symbol_signature_from_content(
     let language_impl = crate::language::factory::get_language_impl(extension)?;
 
     if debug_mode {
-        println!("DEBUG: Extracting symbol signature from content snippet");
+        eprintln!("DEBUG: Extracting symbol signature from content snippet");
     }
 
     // Try to parse the content as a standalone snippet
@@ -1774,13 +2010,13 @@ fn extract_symbol_signature_from_content(
             signature
         } else {
             if debug_mode {
-                println!("DEBUG: Failed to parse content for symbol signature");
+                eprintln!("DEBUG: Failed to parse content for symbol signature");
             }
             None
         }
     } else {
         if debug_mode {
-            println!("DEBUG: Failed to get parser for symbol signature extraction");
+            eprintln!("DEBUG: Failed to get parser for symbol signature extraction");
         }
         None
     }
@@ -1797,7 +2033,7 @@ fn find_best_symbol_signature(
     // Try current node first
     if let Some(signature) = language_impl.get_symbol_signature(node, source) {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Found symbol signature for node type '{}': {}",
                 node.kind(),
                 signature
@@ -1870,7 +2106,7 @@ fn find_symbol_signature_upward(
 
     while let Some(node) = current_node {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Checking node of type '{}' for symbol signature (range {}-{})",
                 node.kind(),
                 node.start_byte(),
@@ -1882,7 +2118,7 @@ fn find_symbol_signature_upward(
         if node.kind() != "source_file" {
             if let Some(signature) = language_impl.get_symbol_signature(&node, source) {
                 if debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Found symbol signature for node type '{}': {}",
                         node.kind(),
                         signature
@@ -1890,7 +2126,7 @@ fn find_symbol_signature_upward(
                 }
                 return Some(signature);
             } else if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: No symbol signature available for node type '{}'",
                     node.kind()
                 );
@@ -1902,7 +2138,7 @@ fn find_symbol_signature_upward(
     }
 
     if debug_mode {
-        println!("DEBUG: No symbol signature found in any parent node");
+        eprintln!("DEBUG: No symbol signature found in any parent node");
     }
     None
 }
@@ -1968,6 +2204,24 @@ mod tests {
     }
 
     #[test]
+    fn required_path_terms_do_not_create_source_rows() {
+        let plan = crate::search::query::create_query_plan("+cat +dog", false).unwrap();
+        let path_terms = HashSet::from([plan.term_indices["cat"]]);
+        let hits = HashMap::from([(plan.term_indices["dog"], HashSet::from([5]))]);
+        let index = LineMatchIndex::new(&hits);
+        assert!(index
+            .accepted_terms((1, 4), &plan, &path_terms, false)
+            .is_none());
+        assert!(index
+            .accepted_terms((2, 6), &plan, &path_terms, false)
+            .is_some());
+        assert_eq!(index.relative_lines((2, 6)), Some(vec![3]));
+        assert!(index
+            .accepted_terms((2, 6), &plan, &HashSet::new(), false)
+            .is_none());
+    }
+
+    #[test]
     fn rejected_ast_blocks_stay_covered_and_do_not_merge_into_a_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("animals.rs");
@@ -2002,7 +2256,7 @@ mod tests {
             results[0].tokenized_content,
             Some(ranking::preprocess_text_with_filename(
                 &results[0].code,
-                &path.to_string_lossy()
+                &path.file_name().unwrap().to_string_lossy()
             ))
         );
     }

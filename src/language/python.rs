@@ -50,7 +50,7 @@ impl LanguageImpl for PythonLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("test_") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Python): test_ function");
+                            eprintln!("DEBUG: Test node detected (Python): test_ function");
                         }
                         return true;
                     }

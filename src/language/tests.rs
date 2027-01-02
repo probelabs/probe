@@ -52,6 +52,46 @@ use probe_code::models::CodeBlock;
 use std::collections::HashSet;
 
 #[test]
+fn factory_grammars_load_in_the_runtime() {
+    // A grammar can be registered and compile, yet fail at set_language
+    // because its generated parser targets a newer Tree-sitter ABI.
+    for ext in [
+        "rs", "js", "jsx", "ts", "tsx", "py", "go", "c", "h", "cpp", "cc", "cxx", "hpp", "hxx",
+        "java", "rb", "php", "swift", "cs", "html", "htm", "md", "markdown", "yaml", "yml", "sh",
+        "bash", "qml", "sol", "cr", "hs", "lhs", "hh", "cjs", "mjs", "cts", "mts", "pyw", "pyi",
+    ] {
+        let grammar = get_language_impl(ext).unwrap().get_tree_sitter_language();
+        tree_sitter::Parser::new()
+            .set_language(&grammar)
+            .unwrap_or_else(|err| panic!("Cannot load .{ext} grammar: {err}"));
+    }
+}
+
+#[test]
+fn pooled_headers_distinguish_cpp_members_from_c_names() {
+    let cpp: Language = tree_sitter_cpp::LANGUAGE.into();
+    let c: Language = tree_sitter_c::LANGUAGE.into();
+    // Without source the factory must still support C++ headers.
+    assert_eq!(
+        get_language_impl("h").unwrap().get_tree_sitter_language(),
+        cpp
+    );
+    for (source, expected) in [
+        (
+            "class Queue { public: int take() { return count; } };",
+            &cpp,
+        ),
+        ("struct Queue { int take() { return count; } };", &cpp),
+        ("int consume(int class) { return class + 1; }", &c),
+        ("// class Queue { };\nint consume(void);", &c),
+    ] {
+        let tree = crate::language::get_or_parse_tree_pooled("mixed.h", source, "h").unwrap();
+        assert_eq!(&*tree.language(), expected, "{source}");
+        assert!(!tree.root_node().has_error(), "{source}");
+    }
+}
+
+#[test]
 fn test_get_language() {
     // Test supported languages
     assert!(get_language("rs").is_some()); // Rust

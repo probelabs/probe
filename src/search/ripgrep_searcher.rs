@@ -5,6 +5,112 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Scan hints from already-read source. A backend without this check
+/// neither excludes a declaration nor promotes a potential caller.
+#[derive(Debug)]
+pub(super) enum Declaration {
+    Member {
+        owner: String,
+        name: String,
+        owner_marker: Option<usize>,
+    },
+    Identifier(String),
+    CallSites(String),
+    Caller {
+        hint: String,
+        callee: String,
+    },
+}
+
+impl Declaration {
+    fn marker(&self, path: &Path, source: &str) -> Option<HashSet<usize>> {
+        let possible = match self {
+            Self::CallSites(name) => {
+                if let Some((receiver, method)) = name.rsplit_once('.') {
+                    // The scan is deliberately permissive about separators
+                    // and comments. Verify the token sequence in the AST.
+                    return Some(super::search_output::usage::receivers::candidates(
+                        source, receiver, method,
+                    ));
+                }
+                let sites: HashSet<_> = source
+                    .lines()
+                    .enumerate()
+                    .filter_map(|(i, line)| possible_call(line, name).then_some(i + 1))
+                    .take(8)
+                    .collect();
+                return (!sites.is_empty()).then_some(sites);
+            }
+            Self::Caller { hint, callee } => {
+                // The distance is a ranking hint, never a source line. The
+                // runner removes this entry before evaluating any terms.
+                return caller_distance(source, hint, callee).map(|n| HashSet::from([n]));
+            }
+            Self::Member { owner, name, .. } => {
+                source.contains(owner)
+                    && possible_method(path, source, name)
+                    && possible_owner(path, source, owner)
+            }
+            Self::Identifier(name) => {
+                let part = |ch: char| ch == '_' || ch.is_alphanumeric();
+                source.match_indices(name).any(|(i, _)| {
+                    !source[..i].ends_with(part) && !source[i + name.len()..].starts_with(part)
+                })
+            }
+        };
+        (!possible).then(HashSet::new)
+    }
+}
+
+// A scan hint, not a syntax decision. Keep the rest of the matches for
+// forms such as a call split across lines, or calls without parentheses.
+fn possible_call(line: &str, name: &str) -> bool {
+    let line = line.trim_start();
+    if ["//", "/*", "*", "#", "--"]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    {
+        return false;
+    }
+    line.match_indices(name).any(|(i, _)| {
+        let before = &line[..i];
+        let suffix = line[i + name.len()..].trim_start();
+        !before.ends_with(|c: char| c == '_' || c.is_alphanumeric())
+            && (suffix.starts_with('(')
+                || suffix.starts_with("?.(")
+                || suffix.starts_with("::<")
+                || suffix.starts_with('<')
+                || suffix.starts_with('[')
+                || suffix.is_empty())
+    })
+}
+
+// Walk both sets of offsets once. Favor a possible header close to a
+// subsequent use over a comment or a declaration in another scope.
+// No syntax decisions are made until the normal AST check.
+fn caller_distance(source: &str, hint: &str, callee: &str) -> Option<usize> {
+    let part = |ch: char| ch == '_' || ch.is_alphanumeric();
+    let mut uses = source
+        .match_indices(callee)
+        .filter(|&(at, _)| {
+            !source[..at].ends_with(part) && !source[at + callee.len()..].starts_with(part)
+        })
+        .peekable();
+    let mut best = None;
+    for (at, _) in source.match_indices(hint) {
+        let rest = source[at + hint.len()..].trim_start_matches([' ', '\t']);
+        if source[..at].ends_with(part)
+            || !rest.starts_with(['(', '<', '[', '=', ':', '{', '\r', '\n'])
+        {
+            continue;
+        }
+        while uses.next_if(|&(i, _)| i < at + hint.len()).is_some() {}
+        let Some(&(i, _)) = uses.peek() else { break };
+        best = Some(best.unwrap_or(usize::MAX).min(i - at));
+    }
+    best
+}
+
 /// High-performance RegexSet-based searcher for fast file pattern matching
 /// This provides optimal performance through:
 /// - Pre-compiled RegexSet for multi-pattern efficiency
@@ -15,6 +121,8 @@ use std::time::Instant;
 pub struct RipgrepSearcher {
     debug_mode: bool,
     regex_set: RegexSet,
+    header: Option<(regex::Regex, usize)>,
+    declaration: Option<(Declaration, usize)>,
 }
 
 impl RipgrepSearcher {
@@ -23,7 +131,7 @@ impl RipgrepSearcher {
         let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Creating fast RegexSet searcher with {} patterns",
                 patterns.len()
             );
@@ -56,7 +164,7 @@ impl RipgrepSearcher {
         }
 
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Creating RegexSet with {} patterns, total size: {} bytes",
                 case_insensitive_patterns.len(),
                 total_pattern_size
@@ -74,7 +182,35 @@ impl RipgrepSearcher {
         Ok(RipgrepSearcher {
             debug_mode,
             regex_set,
+            header: None,
+            declaration: None,
         })
+    }
+
+    /// Mark probable definitions only on already matched source rows.
+    /// The caller consumes the temporary term before query evaluation.
+    pub(super) fn mark_headers(&mut self, pattern: &regex::Regex, marker: usize) {
+        self.header = Some((pattern.clone(), marker));
+    }
+
+    /// Mark files that cannot contain a direct declaration. An unmarked
+    /// file (including one searched by another backend) still needs AST checks.
+    pub(super) fn mark_non_members(&mut self, declaration: Declaration, marker: usize) {
+        self.declaration = Some((declaration, marker));
+    }
+
+    pub(super) fn read_source(file_path: &Path, debug_mode: bool) -> Result<String> {
+        // Read the file content with shared text-search safety checks.
+        let content = match file_guard::read_searchable_text_file(file_path) {
+            Ok(content) => content,
+            Err(e) => {
+                if debug_mode {
+                    eprintln!("DEBUG: Skipping unreadable/search-denied file {file_path:?}: {e:?}");
+                }
+                return Err(e);
+            }
+        };
+        Ok(content)
     }
 
     /// Search a single file and return term matches with line numbers
@@ -88,26 +224,20 @@ impl RipgrepSearcher {
         let mut term_map = HashMap::new();
 
         if self.debug_mode {
-            println!("DEBUG: Searching file with optimized RegexSet: {file_path:?}");
+            eprintln!("DEBUG: Searching file with optimized RegexSet: {file_path:?}");
         }
 
-        // Read the file content with shared text-search safety checks.
-        let content = match file_guard::read_searchable_text_file(file_path) {
-            Ok(content) => content,
-            Err(e) => {
-                if self.debug_mode {
-                    println!("DEBUG: Skipping unreadable/search-denied file {file_path:?}: {e:?}");
-                }
-                return Err(e);
-            }
-        };
-
+        let content = Self::read_source(file_path, self.debug_mode)?;
+        let mut header = self
+            .header
+            .as_ref()
+            .filter(|_| file_path.extension().is_some_and(|e| e == "rb"));
         // Process each line (fast in-memory processing)
         for (line_number, line) in content.lines().enumerate() {
             // Skip lines that are too long
             if line.len() > 2000 {
                 if self.debug_mode {
-                    println!(
+                    eprintln!(
                         "DEBUG: Skipping line {} in file {:?} - line too long ({} characters)",
                         line_number + 1,
                         file_path,
@@ -120,6 +250,13 @@ impl RipgrepSearcher {
             // Use pre-compiled RegexSet for efficient multi-pattern matching
             let matches = self.regex_set.matches(line);
             if matches.matched_any() {
+                if let Some((pattern, index)) = header {
+                    // File processing skips source rows longer than 500 bytes.
+                    if line.len() <= 500 && pattern.is_match(line) {
+                        term_map.insert(*index, HashSet::new());
+                        header = None;
+                    }
+                }
                 // For each matched pattern, map to corresponding term indices
                 for pattern_idx in matches.iter() {
                     if let Some(term_set) = pattern_to_terms.get(pattern_idx) {
@@ -136,7 +273,7 @@ impl RipgrepSearcher {
 
         if self.debug_mode {
             let duration = start_time.elapsed();
-            println!(
+            eprintln!(
                 "DEBUG: Fast RegexSet search completed for {:?} in {:?} - found {} unique terms",
                 file_path,
                 duration,
@@ -144,6 +281,28 @@ impl RipgrepSearcher {
             );
         }
 
+        if let Some((declaration, marker)) = &self.declaration {
+            if !term_map.is_empty() {
+                if let Some(value) = declaration.marker(file_path, &content) {
+                    term_map.insert(*marker, value);
+                }
+            }
+            // An owner can compete even when it lacks the method and no
+            // lexical term matched. The runner strips this marker and
+            // drops marker-only files before evaluating the query.
+            if let Declaration::Member {
+                owner,
+                owner_marker: Some(index),
+                ..
+            } = declaration
+            {
+                if super::definitions::needs_binding_check(file_path)
+                    && super::definitions::possible_class(&content, owner)
+                {
+                    term_map.insert(*index, HashSet::new());
+                }
+            }
+        }
         Ok(term_map)
     }
 
@@ -158,7 +317,7 @@ impl RipgrepSearcher {
         let start_time = Instant::now();
 
         if self.debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Starting parallel RegexSet search on {} files",
                 file_paths.len()
             );
@@ -186,7 +345,7 @@ impl RipgrepSearcher {
                     }
                     Err(e) => {
                         if self.debug_mode {
-                            println!("DEBUG: Error searching file {file_path:?}: {e}");
+                            eprintln!("DEBUG: Error searching file {file_path:?}: {e}");
                         }
                         None
                     }
@@ -202,7 +361,7 @@ impl RipgrepSearcher {
 
         if self.debug_mode {
             let duration = start_time.elapsed();
-            println!(
+            eprintln!(
                 "DEBUG: Parallel RegexSet search completed in {:?} - found matches in {} files",
                 duration,
                 final_results.len()
@@ -211,6 +370,65 @@ impl RipgrepSearcher {
 
         Ok(final_results)
     }
+}
+
+// In these languages, an overload must live in a type declaration. A
+// file full of imports, parameters or invocations can still be a literal
+// result, but need not consume a slot in the bounded declaration scan.
+// Keep inconclusive spellings for the AST, including comments between
+// the keyword and name, escaped identifiers and preprocessor directives.
+fn possible_owner(path: &Path, source: &str, owner: &str) -> bool {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("java") => {}
+        Some("cs") if !source.contains('#') => {}
+        _ => return true,
+    }
+    if source.contains("\\u") || source.contains("\\U") {
+        return true;
+    }
+    source.match_indices(owner).any(|(i, _)| {
+        let prefix = source[..i].strip_suffix('@').unwrap_or(&source[..i]);
+        let before = prefix.trim_end();
+        // Only inspect a whole line across a line break. Rescanning the
+        // prefix for every reference on a generated line is quadratic.
+        before.ends_with("*/")
+            || before.ends_with('@')
+            || ["class", "interface", "struct", "enum", "record"]
+                .iter()
+                .any(|keyword| before.ends_with(keyword))
+            || (prefix[before.len()..].contains(['\r', '\n'])
+                && before
+                    .rsplit(['\n', '\r'])
+                    .next()
+                    .is_some_and(|line| line.contains("//")))
+    })
+}
+
+// Ordinary calls like value.method() cannot declare a method in Go or
+// Rust. Keep a dotted name near a declaration keyword for error recovery
+// while a signature is being edited. Inspect each gap at most once.
+fn possible_method(path: &Path, source: &str, name: &str) -> bool {
+    let keyword = match path.extension().and_then(|s| s.to_str()) {
+        Some("go") => "func",
+        Some("rs") => "fn",
+        _ => return source.contains(name),
+    };
+    let mut start = 0;
+    for (i, _) in source.match_indices(name) {
+        let Some(receiver) = source[..i].strip_suffix('.') else {
+            return true;
+        };
+        if !receiver.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            || source[start..i]
+                .rsplit('{')
+                .next()
+                .is_some_and(|prefix| prefix.contains(keyword))
+        {
+            return true;
+        }
+        start = i;
+    }
+    false
 }
 
 #[cfg(test)]

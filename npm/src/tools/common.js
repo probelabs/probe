@@ -4,7 +4,8 @@
  */
 
 import { z } from 'zod';
-import { resolve, isAbsolute } from 'path';
+import { ParameterError } from '../utils/error-types.js';
+import { resolve, isAbsolute, sep } from 'path';
 
 // Common schemas for tool parameters (used for internal execution after XML parsing)
 export const searchDelegateSchema = z.object({
@@ -16,16 +17,20 @@ export const searchSchema = z.object({
 	query: z.string().describe('Search query — natural language questions or Elasticsearch-style keywords both work. For keywords: use quotes for exact phrases, AND/OR for boolean logic, - for negation. Probe handles stemming and camelCase/snake_case splitting automatically, so do NOT try case or style variations of the same keyword.'),
 	path: z.string().optional().default('.').describe('Path to search in. For dependencies use "go:github.com/owner/repo", "js:package_name", or "rust:cargo_name" etc.'),
 	exact: z.boolean().optional().default(false).describe('Default (false) enables stemming and keyword splitting for exploratory search - "getUserData" matches "get", "user", "data", etc. Set true for precise symbol lookup OR when searching for strings with punctuation/quotes/empty values (e.g. \'description: ""\' — BM25 strips punctuation so exact=true is required for literal matching). Use true when you know the exact symbol name or need literal string matching.'),
-	maxTokens: z.number().nullable().optional().describe('Maximum tokens to return. Default is 20000. Set to null for unlimited results.'),
+	maxTokens: z.number().nullable().optional().describe('Approximate token budget. Omit or pass null to use the configured default (normally 20000). Output can exceed the budget.'),
 	session: z.string().optional().describe('Session ID for result caching and pagination. Pass the session ID from a previous search to get additional results (next page). Results already shown in a session are automatically excluded. Omit for a fresh search.'),
 	nextPage: z.boolean().optional().default(false).describe('Set to true when requesting the next page of results. Requires passing the same session ID from the previous search output.')
 });
 
+// Only raw search and the plan tools parse a comma-separated path list.
+const searchRoots = z.string().optional().default('.').describe('One path or comma-separated paths. Double-quote paths containing commas. Dependencies can use go:module, js:package or rust:crate.');
+export const rawSearchSchema = searchSchema.extend({ path: searchRoots });
+
 export const searchAllSchema = z.object({
 	query: z.string().describe('Search query — natural language questions or Elasticsearch-style keywords both work. For keywords: use quotes for exact phrases, AND/OR for boolean logic, - for negation. Probe handles stemming and camelCase/snake_case splitting automatically, so do NOT try case or style variations of the same keyword.'),
-	path: z.string().optional().default('.').describe('Path to search in.'),
+	path: searchRoots,
 	exact: z.boolean().optional().default(false).describe('Use exact matching instead of stemming.'),
-	maxTokensPerPage: z.number().optional().default(20000).describe('Tokens per page when paginating. Default 20000.'),
+	maxTokensPerPage: z.number().optional().default(20000).describe('Positive integer token budget per page. Default 20000. Large blocks may be skipped.'),
 	maxPages: z.number().optional().default(50).describe('Maximum pages to retrieve. Default 50 (safety limit).')
 });
 
@@ -38,9 +43,11 @@ export const querySchema = z.object({
 });
 
 export const extractSchema = z.object({
-	targets: z.string().optional().describe('File paths or symbols to extract from. Formats: "file.js" (whole file), "file.js:42" (line 42), "file.js:10-20" (lines 10-20), "file.js#funcName" (symbol). Multiple targets separated by spaces.'),
+	targets: z.string().optional().describe('Space-separated files, file#symbol, file:line or file:start-end. By default read enclosing code blocks. For mixed targets omit both line flags. Double-quote paths containing spaces or commas.'),
 	input_content: z.string().optional().describe('Text content to extract file paths from (alternative to targets)'),
-	allow_tests: z.boolean().optional().default(true).describe('Include test files in extraction results')
+	allow_tests: z.boolean().optional().default(true).describe('Include test files in extraction results'),
+	exact_lines: z.boolean().optional().describe('Only if ALL targets are file:start-end. Use for precise ranges from search. Every line must exist (256 KiB per range).'),
+	bounded_lines: z.boolean().optional().describe('Only if ALL targets are file:start-end with estimated ends. Stops at EOF. Each start must exist. Omit exact_lines.')
 });
 
 export const delegateSchema = z.object({
@@ -221,13 +228,15 @@ export function areBothStuckResponses(response1, response2) {
  * Splits on commas and/or whitespace outside of quotes.
  *
  * @param {string} input - The string to tokenize
+ * @param {'text'|'extract'|'paths'} [mode] - Use path quoting for extract targets or directories
  * @returns {string[]} Array of tokens with quotes stripped
  *
  * @example
  * splitQuotedString('"path with spaces/file.md" other.rs')
  * // Returns: ["path with spaces/file.md", "other.rs"]
  */
-export function splitQuotedString(input) {
+export function splitQuotedString(input, mode = 'text') {
+	const fileTargets = mode !== 'text';
 	const tokens = [];
 	let current = '';
 	let inQuote = null; // null, '"', or "'"
@@ -238,13 +247,20 @@ export function splitQuotedString(input) {
 
 		if (inQuote) {
 			if (ch === '\\' && i + 1 < input.length) {
-				// Escaped character inside quotes — keep the literal character
-				current += input[i + 1];
-				i += 2;
-				continue;
+				const next = input[i + 1];
+				// Unix path lists and ordinary extracts accept an escaped backslash.
+				// On Windows a doubled separator can start a UNC name.
+				const escapedSlash = sep === '/' && next === '\\';
+				const closesDirectory = mode === 'paths' && sep === '\\' && next === inQuote
+					&& endsQuotedDirectory(input.slice(i + 2), inQuote);
+				if (!fileTargets || escapedSlash || (next === inQuote && !closesDirectory)) {
+					current += next;
+					i += 2;
+					continue;
+				}
 			}
 			if (ch === inQuote) {
-				// Closing quote
+				if (fileTargets && !current) throw new ParameterError('Empty quoted path. Specify a file path.');
 				inQuote = null;
 				i++;
 				continue;
@@ -252,7 +268,9 @@ export function splitQuotedString(input) {
 			current += ch;
 			i++;
 		} else {
-			if (ch === '"' || ch === "'") {
+			// An apostrophe in a name such as user's.ts is part of the path.
+			// Keep existing component quotes such as src/"my file.ts":1.
+			if (ch === '"' || (ch === "'" && (!fileTargets || !current || /[\\/]$/.test(current)))) {
 				inQuote = ch;
 				i++;
 				continue;
@@ -271,11 +289,21 @@ export function splitQuotedString(input) {
 		}
 	}
 
+	if (fileTargets && inQuote) throw new ParameterError('Unclosed quote in path list. Quote each path containing spaces or commas.');
 	if (current.length > 0) {
 		tokens.push(current);
 	}
 
 	return tokens;
+}
+
+// A quoted Windows root can end in a separator, e.g. "D:\". If a
+// closing quote still follows, preserve escaped quotes inside the name
+// (including before a comma) unless a new quoted path starts.
+function endsQuotedDirectory(rest, quote) {
+	if (!rest) return true;
+	if (!/^[\s,]/.test(rest)) return false;
+	return /^[\s,]+["']/.test(rest) || !rest.includes(quote);
 }
 
 /**
@@ -285,6 +313,7 @@ export function splitQuotedString(input) {
  * allowing file paths with spaces.
  *
  * @param {string} targets - Space or comma-separated file targets (e.g., "file1.rs:10-20, file2.rs#symbol")
+ * @param {boolean} [literal] - Preserve each exact or bounded range as supplied
  * @returns {string[]} Array of individual file specifications
  *
  * @example
@@ -299,12 +328,13 @@ export function splitQuotedString(input) {
  * parseTargets('"Customers/First American/Meeting Notes.md" other.rs')
  * // Returns: ["Customers/First American/Meeting Notes.md", "other.rs"]
  */
-export function parseTargets(targets) {
+export function parseTargets(targets, literal = false) {
+	if (literal) return explicitPaths(targets, true);
 	if (!targets || typeof targets !== 'string') {
 		return [];
 	}
 
-	return splitQuotedString(targets);
+	return splitQuotedString(targets, 'extract');
 }
 
 /**
@@ -320,8 +350,9 @@ export function parseAndResolvePaths(pathStr, cwd) {
 
 	// If the input contains quotes, use the quote-aware tokenizer which
 	// preserves quoted strings with spaces as single tokens.
-	if (/["']/.test(pathStr)) {
-		const paths = splitQuotedString(pathStr);
+	// An apostrophe inside an unquoted name is not a delimiter.
+	if (/"|(?:^|[\s,\\/])'/.test(pathStr)) {
+		const paths = splitQuotedString(pathStr, 'paths');
 		return paths.map(p => {
 			if (isAbsolute(p)) return p;
 			return cwd ? resolve(cwd, p) : p;
@@ -348,6 +379,56 @@ export function parseAndResolvePaths(pathStr, cwd) {
 		if (isAbsolute(p)) return p;
 		return cwd ? resolve(cwd, p) : p;
 	});
+}
+
+/**
+ * Raw search separates roots with commas. Literal reads also accept spaces
+ * between targets. Quotes must surround one complete path, and a backslash is
+ * always a path character. Never silently discard a malformed entry.
+ */
+function explicitPaths(input, ranges) {
+	const invalid = () => new ParameterError(ranges
+		? 'Use space-separated file:start-end targets. Quote each target containing spaces or commas.'
+		: 'Use a path or comma-separated paths. Quote the entire path if it contains a comma. Use "." for the current directory.');
+	if (typeof input !== 'string') throw invalid();
+	const paths = [];
+	let rest = input.trimStart();
+	while (true) {
+		let path;
+		if (rest.startsWith('"') || rest.startsWith("'")) {
+			const end = rest.indexOf(rest[0], 1);
+			if (end <= 1) throw invalid();
+			path = rest.slice(1, end);
+			rest = rest.slice(end + 1);
+			// Accept both "some file:1-5" and "some file":1-5.
+			const suffix = ranges && rest.match(/^:\d+-\d+/);
+			if (suffix) {
+				path += suffix[0];
+				rest = rest.slice(suffix[0].length);
+			}
+		} else {
+			const end = rest.search(ranges ? /[\s,]/ : /,/);
+			path = (end < 0 ? rest : rest.slice(0, end)).trimEnd();
+			rest = end < 0 ? '' : rest.slice(end);
+			// A partially quoted component could silently split a single
+			// path at a comma or space. Require quoting the whole target.
+			if (path.includes('"') || /[\\/]'/.test(path)) throw invalid();
+		}
+		if (!path) throw invalid();
+		paths.push(path);
+		const tail = rest.trimStart();
+		if (!tail) return paths;
+		if (tail.startsWith(',')) rest = tail.slice(1).trimStart();
+		else if (ranges && tail !== rest) rest = tail;
+		else throw invalid();
+	}
+}
+
+export function parseSearchRoots(input = '.', cwd) {
+	// Leave dependency expressions for the CLI to resolve from its cwd.
+	return explicitPaths(input, false).map(path =>
+		!cwd || isAbsolute(path) || /^(?:go|js|rust):/.test(path) ? path : resolve(cwd, path)
+	);
 }
 
 /**

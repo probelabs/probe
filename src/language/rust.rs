@@ -4,6 +4,126 @@ use tree_sitter::{Language as TSLanguage, Node};
 /// Implementation of LanguageImpl for Rust
 pub struct RustLanguage;
 
+// Determine whether the cfg predicate requires a test build. Unknown
+// predicates may be true in production. Treat strings and comments as
+// syntax nodes so a feature named "test" cannot match the bare flag.
+fn requires_test(args: Node, source: &[u8], conjunction: bool, depth: u8) -> bool {
+    if depth == 0 || args.has_error() {
+        return false;
+    }
+    let mut cursor = args.walk();
+    let mut part: Vec<Node> = Vec::new();
+    let mut any = false;
+    for n in args.children(&mut cursor) {
+        match n.kind() {
+            "(" | "line_comment" | "block_comment" => continue,
+            "," | ")" => {
+                if part.is_empty() {
+                    continue;
+                }
+                let required = match part.as_slice() {
+                    [flag] => flag.utf8_text(source) == Ok("test"),
+                    [op, nested] if nested.kind() == "token_tree" => match op.utf8_text(source) {
+                        Ok("all") => requires_test(*nested, source, true, depth - 1),
+                        Ok("any") => requires_test(*nested, source, false, depth - 1),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if required == conjunction {
+                    return required;
+                }
+                any = true;
+                part.clear();
+            }
+            _ => part.push(n),
+        }
+    }
+    any && !conjunction && part.is_empty()
+}
+
+fn test_attribute(attr: Node, source: &[u8]) -> bool {
+    let mut cursor = attr.walk();
+    let Some(body) = attr
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "attribute")
+    else {
+        return false;
+    };
+    let raw = body.utf8_text(source).unwrap_or("");
+    let path = raw.split('(').next().unwrap_or("").trim();
+    path.rsplit("::")
+        .next()
+        .is_some_and(|name| name.trim() == "test")
+        || (path == "cfg"
+            && body
+                .child_by_field_name("arguments")
+                .is_some_and(|args| requires_test(args, source, false, 16)))
+}
+
+/// Remove test items from lexical windows without changing source line numbers.
+/// Look up only actual attribute nodes, never text inside comments or literals.
+pub(crate) fn without_test_items(root: Node, source: &str) -> Option<String> {
+    hide_test_items(root, source, false)
+}
+
+/// When callers query the original tree with byte columns, keep the
+/// offsets of production code sharing a line with a removed test item.
+pub(crate) fn hide_test_items(root: Node, source: &str, keep_columns: bool) -> Option<String> {
+    let mut visible = String::new();
+    let mut offset = 0;
+    for (pos, _) in source.match_indices('#') {
+        if pos < offset {
+            continue;
+        }
+        let Some(attr) = root.named_descendant_for_byte_range(pos, pos + 1) else {
+            continue;
+        };
+        if !matches!(attr.kind(), "attribute_item" | "inner_attribute_item")
+            || !test_attribute(attr, source.as_bytes())
+        {
+            continue;
+        }
+        let span = if attr.kind() == "inner_attribute_item" {
+            // Inner attributes apply to the enclosing file or module.
+            let Some(scope) = attr.parent() else { continue };
+            if scope.kind() == "declaration_list" {
+                scope.parent().unwrap_or(scope).byte_range()
+            } else {
+                scope.byte_range()
+            }
+        } else {
+            let Some(item) =
+                std::iter::successors(attr.next_named_sibling(), |n| n.next_named_sibling())
+                    .find(|n| !n.is_extra() && n.kind() != "attribute_item")
+            else {
+                continue;
+            };
+            attr.start_byte()..item.end_byte()
+        };
+        if span.start < offset {
+            continue;
+        }
+        visible.push_str(&source[offset..span.start]);
+        if keep_columns {
+            visible.extend(
+                source[span.clone()]
+                    .bytes()
+                    .map(|b| if b == b'\n' { '\n' } else { ' ' }),
+            );
+        } else {
+            visible.extend(source[span.clone()].matches('\n'));
+            visible.push(' ');
+        }
+        offset = span.end;
+    }
+    if offset == 0 {
+        return None;
+    }
+    visible.push_str(&source[offset..]);
+    Some(visible)
+}
+
 impl Default for RustLanguage {
     fn default() -> Self {
         Self::new()
@@ -45,7 +165,7 @@ impl LanguageImpl for RustLanguage {
         // For expression_statement nodes, we need to find the parent function
         if node.kind() == "expression_statement" {
             if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: Found expression_statement at lines {}-{}",
                     node.start_position().row + 1,
                     node.end_position().row + 1
@@ -67,7 +187,7 @@ impl LanguageImpl for RustLanguage {
                     // For Rust property tests, we want to consider token trees inside macros
                     // as acceptable parents, especially for proptest! macros
                     if debug_mode {
-                        println!(
+                        eprintln!(
                             "DEBUG: Found token_tree in macro_invocation at lines {}-{}",
                             node.start_position().row + 1,
                             node.end_position().row + 1
@@ -82,7 +202,7 @@ impl LanguageImpl for RustLanguage {
                     let node_size = node.end_position().row - node.start_position().row;
                     if node_size > 5 {
                         if debug_mode {
-                            println!(
+                            eprintln!(
                                 "DEBUG: Considering large token_tree in macro as acceptable parent (size: {node_size} lines)"
                             );
                         }
@@ -99,36 +219,44 @@ impl LanguageImpl for RustLanguage {
         let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
         let node_type = node.kind();
 
-        // Rust: Check for #[test] attribute on function_item nodes
+        // Rust attributes are siblings of the annotated item. Walk the
+        // stack through comments and other attributes, matching the actual
+        // macro path rather than substrings such as cfg(not(test)).
+        if matches!(node_type, "source_file" | "declaration_list" | "block") {
+            let mut cursor = node.walk();
+            for attr in node.named_children(&mut cursor) {
+                match attr.kind() {
+                    "inner_attribute_item" if test_attribute(attr, source) => return true,
+                    "inner_attribute_item" | "line_comment" | "block_comment" | "shebang" => {}
+                    _ => break,
+                }
+            }
+        }
+        if node_type.ends_with("_item")
+            || matches!(
+                node_type,
+                "macro_definition" | "macro_invocation" | "expression_statement"
+            )
+        {
+            let mut preceding = node.prev_named_sibling();
+            while let Some(attr) = preceding {
+                match attr.kind() {
+                    "attribute_item" if test_attribute(attr, source) => return true,
+                    "attribute_item" | "line_comment" | "block_comment" => {}
+                    _ => break,
+                }
+                preceding = attr.prev_named_sibling();
+            }
+        }
         if node_type == "function_item" {
             let mut cursor = node.walk();
-            let mut has_test_attribute = false;
-
-            // Look for attribute nodes
-            for child in node.children(&mut cursor) {
-                if child.kind() == "attribute_item" {
-                    let attr_text = child.utf8_text(source).unwrap_or("");
-                    if attr_text.contains("#[test") {
-                        has_test_attribute = true;
-                        break;
-                    }
-                }
-            }
-
-            if has_test_attribute {
-                if debug_mode {
-                    println!("DEBUG: Test node detected (Rust): #[test] attribute");
-                }
-                return true;
-            }
-
             // Also check function name starting with "test_"
             for child in node.children(&mut cursor) {
                 if child.kind() == "identifier" {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("test_") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Rust): test_ function");
+                            eprintln!("DEBUG: Test node detected (Rust): test_ function");
                         }
                         return true;
                     }

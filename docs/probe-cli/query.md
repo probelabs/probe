@@ -8,13 +8,13 @@ The `query` command performs AST-based structural code search using tree-sitter 
 
 ```bash
 # Find all function definitions in Rust
-probe query "fn $NAME($$$PARAMS) { $$$BODY }" ./src --language rust
+probe query 'fn $NAME($$$PARAMS) { $$$BODY }' ./src --language rust
 
 # Find all React useState hooks
-probe query "useState($INITIAL)" ./src --language javascript
+probe query 'useState($INITIAL)' ./src --language javascript
 
 # Find class definitions in Python
-probe query "class $NAME: $$$BODY" ./src --language python
+probe query 'class $NAME: $$$BODY' ./src --language python
 
 # Search line-oriented text files when no parser exists
 probe query "reqproof:documents" ./docs --format json
@@ -52,62 +52,62 @@ Query uses [ast-grep](https://ast-grep.github.io/) pattern syntax with metavaria
 **Rust:**
 ```bash
 # Function definitions
-probe query "fn $NAME($$$PARAMS) -> $RET { $$$BODY }" ./src -l rust
+probe query 'fn $NAME($$$PARAMS) -> $RET { $$$BODY }' ./src -l rust
 
 # Struct definitions
-probe query "struct $NAME { $$$FIELDS }" ./src -l rust
+probe query 'struct $NAME { $$$FIELDS }' ./src -l rust
 
 # Impl blocks
-probe query "impl $TRAIT for $TYPE { $$$METHODS }" ./src -l rust
+probe query 'impl $TRAIT for $TYPE { $$$METHODS }' ./src -l rust
 
 # Match expressions
-probe query "match $EXPR { $$$ARMS }" ./src -l rust
+probe query 'match $EXPR { $$$ARMS }' ./src -l rust
 ```
 
 **JavaScript/TypeScript:**
 ```bash
 # Function declarations
-probe query "function $NAME($$$PARAMS) { $$$BODY }" ./src -l javascript
+probe query 'function $NAME($$$PARAMS) { $$$BODY }' ./src -l javascript
 
 # Arrow functions
-probe query "const $NAME = ($$$PARAMS) => $BODY" ./src -l typescript
+probe query 'const $NAME = ($$$PARAMS) => $BODY' ./src -l typescript
 
 # React hooks
-probe query "useState($INITIAL)" ./src -l javascript
-probe query "useEffect(() => { $$$BODY }, [$$$DEPS])" ./src -l javascript
+probe query 'useState($INITIAL)' ./src -l javascript
+probe query 'useEffect(() => { $$$BODY }, [$$$DEPS])' ./src -l javascript
 
 # Class methods
-probe query "class $NAME { $$$BODY }" ./src -l typescript
+probe query 'class $NAME { $$$BODY }' ./src -l typescript
 ```
 
 **Python:**
 ```bash
 # Function definitions
-probe query "def $NAME($$$PARAMS): $$$BODY" ./src -l python
+probe query 'def $NAME($$$PARAMS): $$$BODY' ./src -l python
 
 # Class definitions
-probe query "class $NAME: $$$BODY" ./src -l python
+probe query 'class $NAME: $$$BODY' ./src -l python
 
 # Decorators
-probe query "@$DECORATOR def $NAME($$$PARAMS): $$$BODY" ./src -l python
+probe query '@$DECORATOR def $NAME($$$PARAMS): $$$BODY' ./src -l python
 
 # With statements
-probe query "with $CONTEXT as $VAR: $$$BODY" ./src -l python
+probe query 'with $CONTEXT as $VAR: $$$BODY' ./src -l python
 ```
 
 **Go:**
 ```bash
 # Function definitions
-probe query "func $NAME($$$PARAMS) $RET { $$$BODY }" ./src -l go
+probe query 'func $NAME($$$PARAMS) $RET { $$$BODY }' ./src -l go
 
 # Struct definitions
-probe query "type $NAME struct { $$$FIELDS }" ./src -l go
+probe query 'type $NAME struct { $$$FIELDS }' ./src -l go
 
 # Interface definitions
-probe query "type $NAME interface { $$$METHODS }" ./src -l go
+probe query 'type $NAME interface { $$$METHODS }' ./src -l go
 
 # Goroutines
-probe query "go $FUNC($$$ARGS)" ./src -l go
+probe query 'go $FUNC($$$ARGS)' ./src -l go
 ```
 
 ---
@@ -165,27 +165,27 @@ Required for accurate parsing:
 | C# | `csharp`, `cs` | .cs |
 
 ```bash
-probe query "fn $NAME()" ./src --language rust
-probe query "def $NAME():" ./src -l python
+probe query 'fn $NAME()' ./src --language rust
+probe query 'def $NAME():' ./src -l python
 ```
 
 ### Output Formats
 
 ```bash
 # Colored terminal output (default)
-probe query "fn $NAME()" ./src --format color
+probe query 'fn $NAME()' ./src --format color
 
 # Markdown
-probe query "fn $NAME()" ./src --format markdown
+probe query 'fn $NAME()' ./src --format markdown
 
 # JSON for tooling
-probe query "fn $NAME()" ./src --format json
+probe query 'fn $NAME()' ./src --format json
 
 # JSON with owning source-block context
-probe query "fetch($$$ARGS)" ./src --language typescript --format json --with-context
+probe query 'fetch($$$ARGS)' ./src --language typescript --format json --with-context
 
 # Plain text
-probe query "fn $NAME()" ./src --format plain
+probe query 'fn $NAME()' ./src --format plain
 ```
 
 ### Owner Context JSON
@@ -193,7 +193,7 @@ probe query "fn $NAME()" ./src --format plain
 Use `--with-context` when a structural match is not enough by itself and the caller also needs the source block a human would inspect. This keeps `query` precise while adding neutral source facts such as the owning function, method, class, attached comments, and enclosing calls.
 
 ```bash
-probe query "fetch($$$ARGS)" ./src --language typescript --format json --with-context
+probe query 'fetch($$$ARGS)' ./src --language typescript --format json --with-context
 ```
 
 The default JSON fields remain available. With context enabled, each result can also include:
@@ -251,65 +251,65 @@ Probe does not interpret comment contents or apply domain policy. Downstream too
 
 ```bash
 # Find all calls to a specific function
-probe query "log($$$ARGS)" ./src -l javascript
+probe query 'log($$$ARGS)' ./src -l javascript
 
 # Find method calls on objects
-probe query "$OBJ.map($$$ARGS)" ./src -l javascript
+probe query '$OBJ.map($$$ARGS)' ./src -l javascript
 
 # Find API calls
-probe query "fetch($URL, $$$OPTS)" ./src -l javascript
+probe query 'fetch($URL, $$$OPTS)' ./src -l javascript
 ```
 
 ### Finding Assignments
 
 ```bash
 # Variable assignments
-probe query "let $NAME = $VALUE" ./src -l javascript
-probe query "const $NAME = $VALUE" ./src -l typescript
-probe query "$NAME = $VALUE" ./src -l python
+probe query 'let $NAME = $VALUE' ./src -l javascript
+probe query 'const $NAME = $VALUE' ./src -l typescript
+probe query '$NAME = $VALUE' ./src -l python
 ```
 
 ### Finding Control Flow
 
 ```bash
 # If statements
-probe query "if $COND { $$$BODY }" ./src -l rust
+probe query 'if $COND { $$$BODY }' ./src -l rust
 
 # Try-catch blocks
-probe query "try { $$$TRY } catch ($ERR) { $$$CATCH }" ./src -l javascript
+probe query 'try { $$$TRY } catch ($ERR) { $$$CATCH }' ./src -l javascript
 
 # For loops
-probe query "for $VAR in $ITER { $$$BODY }" ./src -l rust
+probe query 'for $VAR in $ITER { $$$BODY }' ./src -l rust
 ```
 
 ### Finding Imports/Exports
 
 ```bash
 # ES6 imports
-probe query "import { $$$NAMES } from '$MODULE'" ./src -l javascript
+probe query "import { \$\$\$NAMES } from '\$MODULE'" ./src -l javascript
 
 # Require statements
-probe query "const $NAME = require('$MODULE')" ./src -l javascript
+probe query "const \$NAME = require('\$MODULE')" ./src -l javascript
 
 # Python imports
-probe query "from $MODULE import $$$NAMES" ./src -l python
+probe query 'from $MODULE import $$$NAMES' ./src -l python
 
 # Rust use statements
-probe query "use $$$PATH;" ./src -l rust
+probe query 'use $$$PATH;' ./src -l rust
 ```
 
 ### Finding Error Handling
 
 ```bash
 # Rust Result handling
-probe query "$EXPR?" ./src -l rust
-probe query "match $EXPR { Ok($OK) => $$$, Err($ERR) => $$$ }" ./src -l rust
+probe query '$EXPR?' ./src -l rust
+probe query 'match $EXPR { Ok($OK) => $$$, Err($ERR) => $$$ }' ./src -l rust
 
 # JavaScript error handling
-probe query "throw new $ERROR($$$ARGS)" ./src -l javascript
+probe query 'throw new $ERROR($$$ARGS)' ./src -l javascript
 
 # Python exceptions
-probe query "raise $EXCEPTION($$$ARGS)" ./src -l python
+probe query 'raise $EXCEPTION($$$ARGS)' ./src -l python
 ```
 
 ---
@@ -393,7 +393,7 @@ fn register(email: String, password: String) -> Result<User, AuthError> {
 probe query "fn process_user_data(user: &User, data: &Data) -> Result<(), Error>" ./
 
 # Better: use metavariables
-probe query "fn $NAME($$$PARAMS) -> Result<$OK, $ERR>" ./
+probe query 'fn $NAME($$$PARAMS) -> Result<$OK, $ERR>' ./
 ```
 
 ### Use Language Flag
@@ -402,10 +402,10 @@ Always specify language for accurate parsing:
 
 ```bash
 # May fail or give wrong results
-probe query "function $NAME() {}" ./
+probe query 'function $NAME() {}' ./
 
 # Correct
-probe query "function $NAME() {}" ./ --language javascript
+probe query 'function $NAME() {}' ./ --language javascript
 ```
 
 ### Combine with Search
@@ -417,7 +417,7 @@ Use search to find relevant files, then query for structure:
 probe search "auth" ./ --files-only
 
 # Then query for specific patterns
-probe query "fn authenticate($$$)" ./src/auth -l rust
+probe query 'fn authenticate($$$)' ./src/auth -l rust
 ```
 
 ### Test Patterns
@@ -425,7 +425,7 @@ probe query "fn authenticate($$$)" ./src/auth -l rust
 Start with dry-run to see what matches:
 
 ```bash
-probe query "fn $NAME()" ./src -l rust --max-results 5
+probe query 'fn $NAME()' ./src -l rust --max-results 5
 ```
 
 ---

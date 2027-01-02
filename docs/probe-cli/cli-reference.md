@@ -65,7 +65,7 @@ probe search "database NOT sqlite" ./
 # Use search hints to filter by file properties
 probe search "function AND ext:rs" ./          # Only search in .rs files
 probe search "class AND file:src/**/*.py" ./   # Only search in Python files under src/
-probe search "error AND dir:tests" ./          # Only search in files under tests/ directory
+probe search "error AND dir:tests" ./ --allow-tests # Search test directories
 probe search "struct AND type:rust" ./         # Only search in Rust files
 probe search "component AND lang:javascript" ./ # Only search in JavaScript files
 
@@ -102,7 +102,7 @@ probe search "config AND ext:rs,py,js" ./src
 probe search "(error OR exception) AND ext:rs AND dir:src" ./
 
 # Search in test directories only
-probe search "assert AND dir:tests" ./
+probe search "assert AND dir:tests" ./ --allow-tests
 ```
 
 ## Extract Command
@@ -117,12 +117,27 @@ probe extract <FILES> [OPTIONS]
 | Option | Function |
 |--------|----------|
 | `<FILES>` | Files to extract from (e.g., `main.rs:42` or `main.rs#function_name`) |
+| `--bounded-lines` | Read each `FILE:START-END` through END or EOF. START must exist. |
+| `--exact-lines` | Require every line in each `FILE:START-END` range to exist. |
+| `--skip-missing` | With `--bounded-lines`, report and skip missing files. |
+| `--keep-going` | With `--bounded-lines`, report and skip missing files and starts past EOF. |
+| `--max-tokens <N>` | Limit source tokens across all returned blocks. |
 | `-c, --context <N>` | Add N context lines |
 | `-k, --keep-input` | Preserve and display original input content |
 | `--prompt <TEMPLATE>` | System prompt template for LLM models (`engineer`, `architect`, or path to file) |
 | `--instructions <TEXT>` | User instructions for LLM models |
 | `-o, --format <TYPE>` | Output as: `color` (default), `terminal`, `markdown`, `plain`, `json`, `xml` |
-| `-o, --format <TYPE>` | Output as: `color` (default), `terminal`, `markdown`, `plain`, `json`, `xml` |
+
+Both literal modes use 1-based, inclusive ranges with no fixed line count.
+Probe counts raw source bytes, including line endings, up to 256 KiB per target.
+To reach START, Probe skips at most 16 MiB from the beginning of each file.
+When you set `--max-tokens`, Probe counts each copy of a repeated range.
+If a range exceeds the byte limit, Probe reports where to split it or
+identifies a line that exceeds the limit on its own.
+
+By default, every target must succeed. With `--skip-missing` or `--keep-going`,
+at least one must succeed. Malformed ranges, excluded files, read errors and
+byte or token limit violations fail the entire batch without returning source.
 
 ### Extraction Examples
 
@@ -136,8 +151,14 @@ probe extract src/auth.js:15 src/api.js:27
 # Extract by symbol name
 probe extract src/main.rs#handle_extract
 
-# Extract a specific line range
+# Extract code blocks overlapping a line range
 probe extract src/main.rs:10-20
+
+# Read exactly 500 lines within a source budget
+probe extract --exact-lines --max-tokens 8000 src/main.rs:1-500
+
+# Read up to the requested end or EOF and check for skipped targets
+probe extract --bounded-lines --keep-going src/main.rs:501-1000 src/lib.rs:1-50
 
 # Output as JSON
 probe extract src/handlers.rs:108 --format json
@@ -185,19 +206,19 @@ probe query <PATTERN> <PATH> [OPTIONS]
 
 ```bash
 # Find Rust functions
-probe query "fn $NAME($$$PARAMS) $$$BODY" ./src --language rust
+probe query 'fn $NAME($$$PARAMS) $$$BODY' ./src --language rust
 
 # Find Python functions
-probe query "def $NAME($$$PARAMS): $$$BODY" ./src --language python
+probe query 'def $NAME($$$PARAMS): $$$BODY' ./src --language python
 
 # Find Go structs
-probe query "type $NAME struct { $$$FIELDS }" ./src --language go
+probe query 'type $NAME struct { $$$FIELDS }' ./src --language go
 
 # Find C++ classes
-probe query "class $NAME { $$$METHODS };" ./src --language cpp
+probe query 'class $NAME { $$$METHODS };' ./src --language cpp
 
 # Output as JSON for programmatic use
-probe query "fn $NAME($$$PARAMS) $$$BODY" ./src --language rust --format json
+probe query 'fn $NAME($$$PARAMS) $$$BODY' ./src --language rust --format json
 ```
 
 ## Output Formats

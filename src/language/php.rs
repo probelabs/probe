@@ -48,7 +48,7 @@ impl LanguageImpl for PhpLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("test") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (PHP): test method");
+                            eprintln!("DEBUG: Test node detected (PHP): test method");
                         }
                         return true;
                     }
@@ -56,7 +56,7 @@ impl LanguageImpl for PhpLanguage {
                     let comment = child.utf8_text(source).unwrap_or("");
                     if comment.contains("@test") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (PHP): @test annotation");
+                            eprintln!("DEBUG: Test node detected (PHP): @test annotation");
                         }
                         return true;
                     }

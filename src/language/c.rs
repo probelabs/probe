@@ -45,31 +45,7 @@ impl LanguageImpl for CLanguage {
     }
 
     fn is_test_node(&self, node: &Node, source: &[u8]) -> bool {
-        let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
-        let node_type = node.kind();
-
-        // C: Check function_definition nodes with test in the name
-        if node_type == "function_definition" {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "function_declarator" {
-                    let mut subcursor = child.walk();
-                    for subchild in child.children(&mut subcursor) {
-                        if subchild.kind() == "identifier" {
-                            let name = subchild.utf8_text(source).unwrap_or("");
-                            if name.contains("test") || name.contains("Test") {
-                                if debug_mode {
-                                    println!("DEBUG: Test node detected (C): test function");
-                                }
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        false
+        node.kind() == "function_definition" && super::header_recovery::template_test(*node, source)
     }
 
     fn get_symbol_signature(&self, node: &Node, source: &[u8]) -> Option<String> {

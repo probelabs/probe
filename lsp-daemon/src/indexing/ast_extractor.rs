@@ -847,9 +847,9 @@ impl AstSymbolExtractor {
                 _ => (SymbolKind::Function, false),
             },
             crate::language_detector::Language::Qml => match node_kind {
-                "ui_object_definition"
-                | "ui_object_definition_binding"
-                | "ui_inline_component" => (SymbolKind::Class, true),
+                "ui_object_definition" | "ui_object_definition_binding" | "ui_inline_component" => {
+                    (SymbolKind::Class, true)
+                }
                 "ui_property" | "ui_binding" => (SymbolKind::Variable, true),
                 "ui_signal" => (SymbolKind::Method, true),
                 // Embedded JavaScript functions inside QML

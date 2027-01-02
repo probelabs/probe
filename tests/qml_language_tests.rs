@@ -42,10 +42,7 @@ fn test_qml_symbols_extract_objects_properties_signals() {
         .map(|symbol| symbol.name.as_str())
         .collect();
 
-    assert!(
-        child_names.contains(&"reqId"),
-        "children: {child_names:?}"
-    );
+    assert!(child_names.contains(&"reqId"), "children: {child_names:?}");
     assert!(
         child_names.contains(&"requirementActivated"),
         "children: {child_names:?}"
@@ -122,12 +119,10 @@ fn test_qml_query_support() {
 
     let matches = perform_query(&options).expect("QML query should run");
     assert!(
-        matches
-            .iter()
-            .any(|m| m
-                .file_path
-                .ends_with(Path::new("src/components/RequirementCard.qml"))
-                && m.matched_text.contains("onClicked: card.activate()")),
+        matches.iter().any(|m| m
+            .file_path
+            .ends_with(Path::new("src/components/RequirementCard.qml"))
+            && m.matched_text.contains("onClicked: card.activate()")),
         "matches: {:?}",
         matches
             .iter()

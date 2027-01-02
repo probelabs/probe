@@ -68,7 +68,7 @@ impl LanguageImpl for CSharpLanguage {
 
             if has_test_attribute {
                 if debug_mode {
-                    println!("DEBUG: Test node detected (C#): test attribute");
+                    eprintln!("DEBUG: Test node detected (C#): test attribute");
                 }
                 return true;
             }
@@ -79,7 +79,7 @@ impl LanguageImpl for CSharpLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("Test") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (C#): Test method");
+                            eprintln!("DEBUG: Test node detected (C#): Test method");
                         }
                         return true;
                     }
@@ -97,7 +97,7 @@ impl LanguageImpl for CSharpLanguage {
                     let attr_text = child.utf8_text(source).unwrap_or("");
                     if attr_text.contains("[TestClass") || attr_text.contains("[TestFixture") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (C#): test class attribute");
+                            eprintln!("DEBUG: Test node detected (C#): test class attribute");
                         }
                         return true;
                     }
@@ -110,7 +110,7 @@ impl LanguageImpl for CSharpLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.ends_with("Tests") || name.ends_with("Test") {
                         if debug_mode {
-                            println!(
+                            eprintln!(
                                 "DEBUG: Test node detected (C#): Test class naming convention"
                             );
                         }

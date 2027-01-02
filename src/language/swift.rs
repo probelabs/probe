@@ -54,7 +54,7 @@ impl LanguageImpl for SwiftLanguage {
                     let name = child.utf8_text(source).unwrap_or("");
                     if name.starts_with("test") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Swift): test function");
+                            eprintln!("DEBUG: Test node detected (Swift): test function");
                         }
                         return true;
                     }
@@ -67,7 +67,7 @@ impl LanguageImpl for SwiftLanguage {
                     let attr_text = child.utf8_text(source).unwrap_or("");
                     if attr_text.contains("@Test") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Swift): @Test attribute");
+                            eprintln!("DEBUG: Test node detected (Swift): @Test attribute");
                         }
                         return true;
                     }
@@ -85,7 +85,7 @@ impl LanguageImpl for SwiftLanguage {
                     let inheritance_text = child.utf8_text(source).unwrap_or("");
                     if inheritance_text.contains("XCTestCase") {
                         if debug_mode {
-                            println!("DEBUG: Test node detected (Swift): XCTestCase class");
+                            eprintln!("DEBUG: Test node detected (Swift): XCTestCase class");
                         }
                         return true;
                     }

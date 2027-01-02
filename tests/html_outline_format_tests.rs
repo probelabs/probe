@@ -1,9 +1,37 @@
 use anyhow::Result;
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 mod common;
 use common::TestContext;
+
+// Search outlines show matches and their ancestors. Query each branch independently
+// and keep only numbered source rows so the pattern and file headers cannot match.
+fn outline_source(file: &Path, query: &str) -> Result<String> {
+    let output = TestContext::new().run_probe(&[
+        "search",
+        query,
+        file.to_str().unwrap(),
+        "--format",
+        "outline",
+    ])?;
+    assert!(
+        output.contains("---") && output.contains("File:"),
+        "{output}"
+    );
+    let source = output
+        .lines()
+        .filter_map(|line| {
+            let (number, code) = line.trim_start().split_once(char::is_whitespace)?;
+            number.parse::<usize>().ok()?;
+            Some(code.trim_start())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!source.is_empty(), "No source for {query} in {output}");
+    Ok(source)
+}
 
 #[test]
 fn test_html_outline_basic_structure() -> Result<()> {
@@ -63,20 +91,14 @@ fn test_html_outline_basic_structure() -> Result<()> {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "Welcome",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let welcome = outline_source(&test_file, "Welcome")?;
+    assert!(welcome.contains("<h1>Welcome to Test Page</h1>"));
+    assert!(welcome.contains("<header"));
 
-    // Check that outline format includes HTML structure
-    assert!(output.contains("---"));
-    assert!(output.contains("File:"));
-    assert!(output.contains("<h1>"));
-    assert!(output.contains("<header"));
+    let intro = outline_source(&test_file, "Introduction")?;
+    assert!(intro.contains("<h2>Introduction</h2>"));
+    assert!(intro.contains("<main"));
+    assert!(intro.contains("<section"));
 
     Ok(())
 }
@@ -137,20 +159,23 @@ fn test_html_outline_semantic_elements() -> Result<()> {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "Section",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let section = outline_source(&test_file, "Section")?;
+    assert!(section.contains("<h2>Section One</h2>"));
+    assert!(section.contains("<section"));
+    assert!(section.contains("<main>"));
 
-    // Check that semantic elements are properly formatted
-    assert!(output.contains("---"));
-    assert!(output.contains("File:"));
-    assert!(output.contains("<section"));
-    assert!(output.contains("Section One") || output.contains("Section Two"));
+    let caption = outline_source(&test_file, "caption")?;
+    assert!(caption.contains("<figcaption>Image caption</figcaption>"));
+    assert!(caption.contains("<article>"));
+    assert!(caption.contains("<figure>"));
+
+    let summary = outline_source(&test_file, "Information")?;
+    assert!(summary.contains("<summary>More Information</summary>"));
+    assert!(summary.contains("<details>"));
+
+    let sidebar = outline_source(&test_file, "Sidebar")?;
+    assert!(sidebar.contains("<h2>Sidebar</h2>"));
+    assert!(sidebar.contains("<aside>"));
 
     Ok(())
 }
@@ -204,18 +229,13 @@ fn test_html_outline_with_attributes() -> Result<()> {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "container",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let container = outline_source(&test_file, "container")?;
+    assert!(container.contains(r#"<div class="container" id="main-container""#));
 
-    // Check that important attributes are included in signatures
-    assert!(output.contains("class=") || output.contains("id="));
-    assert!(output.contains("<div"));
+    // Email occurs inside both the form and the table.
+    let email = outline_source(&test_file, "Email")?;
+    assert!(email.contains(r#"<form class="contact-form""#));
+    assert!(email.contains(r#"<table class="data-table" id="results-table""#));
 
     Ok(())
 }
@@ -326,19 +346,15 @@ fn test_html_outline_void_elements() -> Result<()> {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "Image",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let gallery = outline_source(&test_file, "gallery")?;
+    assert!(gallery.contains("<h1>Image Gallery</h1>"));
+    assert!(gallery.contains(r#"<div class="gallery">"#));
 
     // Void elements should be properly formatted with self-closing syntax
-    assert!(output.contains("---"));
-    assert!(output.contains("File:"));
-    assert!(output.contains("Image") || output.contains("<img"));
+    let images = outline_source(&test_file, "Image")?;
+    assert!(images
+        .lines()
+        .any(|line| line.starts_with("<img ") && line.ends_with("/>")));
 
     Ok(())
 }
@@ -380,14 +396,7 @@ fn test_html_outline_comments_and_doctype() -> Result<()> {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "comment",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let output = outline_source(&test_file, "comment")?;
 
     // Comments and doctype should be included in outline
     assert!(output.contains("<!DOCTYPE") || output.contains("<!--"));
@@ -555,21 +564,17 @@ fn test_html_outline_complex_structure() -> Result<()> {
 
     fs::write(&test_file, content)?;
 
-    let ctx = TestContext::new();
-    let output = ctx.run_probe(&[
-        "search",
-        "services",
-        test_file.to_str().unwrap(),
-        "--format",
-        "outline",
-    ])?;
+    let services = outline_source(&test_file, "services")?;
+    assert!(services.contains("<h2>Our Services</h2>"));
+    assert!(services.contains("<section"));
+    assert!(services.contains("<article"));
+    assert!(services.contains("<header"));
+    assert!(services.contains("<main"));
+    assert!(services.contains("<footer"));
 
-    // Complex structure should be properly outlined
-    assert!(output.contains("---"));
-    assert!(output.contains("File:"));
-    assert!(output.contains("<section"));
-    assert!(output.contains("<article"));
-    assert!(output.contains("services") || output.contains("Services"));
+    let newsletter = outline_source(&test_file, "Newsletter")?;
+    assert!(newsletter.contains("<h3>Newsletter</h3>"));
+    assert!(newsletter.contains("<aside"));
 
     Ok(())
 }
@@ -619,14 +624,7 @@ fn test_html_with_various_extensions() -> Result<()> {
 
         fs::write(&file_path, content)?;
 
-        let ctx = TestContext::new();
-        let output = ctx.run_probe(&[
-            "search",
-            "Content",
-            file_path.to_str().unwrap(),
-            "--format",
-            "outline",
-        ])?;
+        let output = outline_source(&file_path, "Content")?;
 
         // Should find content and show proper HTML structure
         assert!(!output.is_empty(), "No output found for .{} file", ext);

@@ -3,55 +3,27 @@
  * to prevent unwanted stemming/splitting in search queries.
  */
 
-// Inline the function to avoid importing the full vercel.js module
-// Updated to match the new logic: only quote camelCase transitions and underscores,
-// NOT simple capitalized words like "Redis" or "Limiter"
-function autoQuoteSearchTerms(query) {
-	if (!query || typeof query !== 'string') return query;
+import { autoQuoteSearchTerms } from '../../src/tools/searchTerms.js';
 
-	const tokens = [];
-	let i = 0;
-	while (i < query.length) {
-		if (/\s/.test(query[i])) {
-			i++;
-			continue;
-		}
-		if (query[i] === '"') {
-			const end = query.indexOf('"', i + 1);
-			if (end !== -1) {
-				tokens.push(query.substring(i, end + 1));
-				i = end + 1;
-			} else {
-				tokens.push(query.substring(i));
-				break;
-			}
-			continue;
-		}
-		let j = i;
-		while (j < query.length && !/\s/.test(query[j]) && query[j] !== '"') {
-			j++;
-		}
-		tokens.push(query.substring(i, j));
-		i = j;
-	}
-
-	const operators = new Set(['AND', 'OR', 'NOT']);
-
-	const result = tokens.map(token => {
-		if (token.startsWith('"')) return token;
-		if (operators.has(token)) return token;
-		// Only quote when there's an actual case transition (camelCase/PascalCase) or underscores
-		// Simple capitalized words like "Redis" or "Limiter" should NOT be quoted
-		const hasUnderscore = token.includes('_');
-		const hasCaseTransition = /[a-z][A-Z]/.test(token) || /[A-Z]{2,}[a-z]/.test(token);
-		if (hasCaseTransition || hasUnderscore) {
-			return `"${token}"`;
-		}
-		return token;
+describe('question and operator handling', () => {
+	test.each([
+		'How does getUserData handle an empty user_id?',
+		'When does readFrame clear the cache',
+		'Can “file” use a named SQLAdapter?',
+		'Where does the "AND OR" clause enter readFrame?',
+		'In a worker, how is the request_id chosen? Show callers.',
+	])('preserves question text for the CLI: %s', text => {
+		expect(autoQuoteSearchTerms(text)).toBe(text);
 	});
 
-	return result.join(' ');
-}
+	test.each([
+		['what readFrame', 'what "readFrame"'],
+		['where readFrame OR writeFrame', 'where "readFrame" OR "writeFrame"'],
+		['how readFrame path:src', 'how "readFrame" path:src'],
+	])('preserves keyword behavior: %s', (text, expected) => {
+		expect(autoQuoteSearchTerms(text)).toBe(expected);
+	});
+});
 
 describe('autoQuoteSearchTerms', () => {
 	test('should quote camelCase terms', () => {

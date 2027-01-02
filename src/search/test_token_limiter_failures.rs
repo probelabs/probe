@@ -33,6 +33,10 @@ mod token_limiter_failure_tests {
             matched_lines: None,
             tokenized_content: None,
             lsp_info: None,
+            context_role: None,
+            owner_resolution: None,
+            deferred_reads: Default::default(),
+            call_site: None,
             parent_context: None,
         }
     }

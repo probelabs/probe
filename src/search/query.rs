@@ -96,14 +96,14 @@ pub fn create_query_plan(query: &str, exact: bool) -> Result<QueryPlan, elastic_
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Starting query plan creation for query: '{query}'");
+        eprintln!("DEBUG: Starting query plan creation for query: '{query}'");
     }
 
     // Use the regular AST parsing
     let parsing_start = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Starting AST parsing for query: '{query}', exact={exact}");
+        eprintln!("DEBUG: Starting AST parsing for query: '{query}', exact={exact}");
     }
 
     // Parse the query into an AST with processed terms
@@ -118,18 +118,18 @@ pub fn create_query_plan(query: &str, exact: bool) -> Result<QueryPlan, elastic_
     let parsing_duration = parsing_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: AST parsing completed in {}",
             format_duration(parsing_duration)
         );
-        println!("DEBUG: Parsed AST: {ast}");
+        eprintln!("DEBUG: Parsed AST: {ast}");
     }
 
     // We'll walk the AST to build a set of all terms. We track excluded as well for reference.
     let term_collection_start = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Starting term collection from AST");
+        eprintln!("DEBUG: Starting term collection from AST");
     }
 
     let mut all_terms = Vec::new();
@@ -143,12 +143,12 @@ pub fn create_query_plan(query: &str, exact: bool) -> Result<QueryPlan, elastic_
     let term_collection_duration = term_collection_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Term collection completed in {}",
             format_duration(term_collection_duration)
         );
-        println!("DEBUG: Collected {} unique terms", all_terms.len());
-        println!("DEBUG: Collected {} excluded terms", excluded_terms.len());
+        eprintln!("DEBUG: Collected {} unique terms", all_terms.len());
+        eprintln!("DEBUG: Collected {} excluded terms", excluded_terms.len());
     }
 
     // Build term index map
@@ -162,7 +162,7 @@ pub fn create_query_plan(query: &str, exact: bool) -> Result<QueryPlan, elastic_
     let index_building_duration = index_building_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Term index building completed in {}",
             format_duration(index_building_duration)
         );
@@ -170,7 +170,7 @@ pub fn create_query_plan(query: &str, exact: bool) -> Result<QueryPlan, elastic_
 
     let total_duration = start_time.elapsed();
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Query plan creation completed in {}",
             format_duration(total_duration)
         );
@@ -289,7 +289,7 @@ fn collect_all_terms(
     let debug_mode = std::env::var("PROBE_DEBUG").unwrap_or_default() == "1";
 
     if debug_mode {
-        println!("DEBUG: Collecting terms from expression: {expr:?}");
+        eprintln!("DEBUG: Collecting terms from expression: {expr:?}");
     }
 
     match expr {
@@ -303,7 +303,7 @@ fn collect_all_terms(
             all_terms.extend(lowercase_keywords.iter().cloned());
 
             if debug_mode {
-                println!(
+                eprintln!(
                     "DEBUG: Collected keywords '{lowercase_keywords:?}', excluded={is_excluded}"
                 );
             }
@@ -311,7 +311,7 @@ fn collect_all_terms(
             if *is_excluded {
                 for keyword in lowercase_keywords {
                     if debug_mode {
-                        println!("DEBUG: Adding '{keyword}' to excluded terms set");
+                        eprintln!("DEBUG: Adding '{keyword}' to excluded terms set");
                     }
 
                     // Use pre-computed lowercase keywords
@@ -321,7 +321,7 @@ fn collect_all_terms(
         }
         elastic_query::Expr::And(left, right) => {
             if debug_mode {
-                println!("DEBUG: Processing AND expression for term collection");
+                eprintln!("DEBUG: Processing AND expression for term collection");
             }
 
             // Check if the right side is an excluded term
@@ -333,7 +333,7 @@ fn collect_all_terms(
             {
                 for keyword in lowercase_keywords {
                     if debug_mode {
-                        println!("DEBUG: Adding excluded term '{keyword}' from AND expression");
+                        eprintln!("DEBUG: Adding excluded term '{keyword}' from AND expression");
                     }
                     excluded.insert(keyword.clone());
                 }
@@ -344,7 +344,7 @@ fn collect_all_terms(
         }
         elastic_query::Expr::Or(left, right) => {
             if debug_mode {
-                println!("DEBUG: Processing OR expression for term collection");
+                eprintln!("DEBUG: Processing OR expression for term collection");
             }
             collect_all_terms(left, all_terms, excluded);
             collect_all_terms(right, all_terms, excluded);
@@ -352,8 +352,8 @@ fn collect_all_terms(
     }
 
     if debug_mode {
-        println!("DEBUG: Current all_terms: {all_terms:?}");
-        println!("DEBUG: Current excluded terms: {excluded:?}");
+        eprintln!("DEBUG: Current all_terms: {all_terms:?}");
+        eprintln!("DEBUG: Current excluded terms: {excluded:?}");
     }
 }
 
@@ -365,14 +365,14 @@ pub fn build_combined_pattern(terms: &[String]) -> String {
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Building combined pattern for {} terms", terms.len());
+        eprintln!("DEBUG: Building combined pattern for {} terms", terms.len());
     }
 
     // Limit the number of terms to prevent regex size explosion
     const MAX_TERMS_IN_PATTERN: usize = 1000;
     let limited_terms = if terms.len() > MAX_TERMS_IN_PATTERN {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Limiting pattern to first {} terms (was {})",
                 MAX_TERMS_IN_PATTERN,
                 terms.len()
@@ -394,7 +394,7 @@ pub fn build_combined_pattern(terms: &[String]) -> String {
 
     if debug_mode {
         let duration = start_time.elapsed();
-        println!(
+        eprintln!(
             "DEBUG: Combined pattern built in {} with {} terms: {}",
             format_duration(duration),
             limited_terms.len(),
@@ -417,17 +417,17 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Starting structured pattern creation");
-        println!("DEBUG: Using combined pattern mode");
+        eprintln!("DEBUG: Starting structured pattern creation");
+        eprintln!("DEBUG: Using combined pattern mode");
     }
 
     let mut results = Vec::new();
     const MAX_PATTERNS: usize = 5000; // Limit total patterns to prevent regex size explosion
 
     if debug_mode {
-        println!("DEBUG: Creating structured patterns with AST awareness");
-        println!("DEBUG: AST: {ast:?}", ast = plan.ast);
-        println!(
+        eprintln!("DEBUG: Creating structured patterns with AST awareness");
+        eprintln!("DEBUG: AST: {ast:?}", ast = plan.ast);
+        eprintln!(
             "DEBUG: Excluded terms: {excluded_terms:?}",
             excluded_terms = plan.excluded_terms
         );
@@ -444,7 +444,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
         // We cannot know which specific term matched from this pattern alone.
         // Keep it for quick pre-filtering, but map it to an empty index set.
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Created combined pattern for all terms (no indices associated): '{combined_pattern}'"
             );
         }
@@ -472,7 +472,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                 // FIXED: Don't skip pattern generation for excluded terms
                 // Excluded terms need to be found during search so they can be properly excluded during evaluation
                 if debug_mode && *excluded {
-                    println!(
+                    eprintln!(
                         "DEBUG: Generating patterns for excluded term (will be filtered during evaluation): '{keywords:?}'"
                     );
                 }
@@ -482,7 +482,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                     let keyword_key = keyword.to_lowercase();
                     // Note: We still generate patterns for excluded terms so they can be found and then filtered out
                     if debug_mode && plan.excluded_terms.contains(&keyword_key) {
-                        println!(
+                        eprintln!(
                             "DEBUG: Generating pattern for globally excluded keyword (will be filtered during evaluation): '{keyword}'"
                         );
                     }
@@ -501,7 +501,9 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                         };
 
                         if debug_mode {
-                            println!("DEBUG: Created pattern for keyword '{keyword}': '{pattern}'");
+                            eprintln!(
+                                "DEBUG: Created pattern for keyword '{keyword}': '{pattern}'"
+                            );
                         }
 
                         results.push((pattern, HashSet::from([idx])));
@@ -512,7 +514,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                             let tokens = crate::search::tokenization::tokenize_and_stem(keyword);
 
                             if debug_mode && tokens.len() > 1 {
-                                println!("DEBUG: Term '{keyword}' tokenized into: {tokens:?}");
+                                eprintln!("DEBUG: Term '{keyword}' tokenized into: {tokens:?}");
                             }
 
                             // Generate a pattern for each token with the same term index
@@ -521,7 +523,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                                 let pattern = format!("({token_pattern})");
 
                                 if debug_mode {
-                                    println!(
+                                    eprintln!(
                                             "DEBUG: Created pattern for token '{token}' from term '{keyword}': '{pattern}'"
                                         );
                                 }
@@ -530,11 +532,13 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                             }
                         } else if debug_mode {
                             if *excluded {
-                                println!(
+                                eprintln!(
                                     "DEBUG: Skipping tokenization for excluded term '{keyword}' to avoid false positives"
                                 );
                             } else {
-                                println!("DEBUG: Skipping tokenization for exact term '{keyword}'");
+                                eprintln!(
+                                    "DEBUG: Skipping tokenization for exact term '{keyword}'"
+                                );
                             }
                         }
                     }
@@ -543,14 +547,14 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
             elastic_query::Expr::And(left, right) => {
                 // For AND, collect patterns from both sides independently
                 if debug_mode {
-                    println!("DEBUG: Processing AND expression");
+                    eprintln!("DEBUG: Processing AND expression");
                 }
                 collect_patterns(left, plan, results, debug_mode);
                 collect_patterns(right, plan, results, debug_mode);
             }
             elastic_query::Expr::Or(left, right) => {
                 if debug_mode {
-                    println!("DEBUG: Processing OR expression");
+                    eprintln!("DEBUG: Processing OR expression");
                 }
 
                 // For OR, just collect patterns from both sides independently
@@ -565,7 +569,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     // Always call the recursive pattern collection logic
     // Removed unused variable 'standard_start'
     if debug_mode {
-        println!("DEBUG: Using recursive pattern generation via collect_patterns");
+        eprintln!("DEBUG: Using recursive pattern generation via collect_patterns");
     }
     collect_patterns(&plan.ast, plan, &mut results, debug_mode);
 
@@ -573,7 +577,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     let compound_start = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Starting compound word pattern generation");
+        eprintln!("DEBUG: Starting compound word pattern generation");
     }
 
     let mut compound_patterns = Vec::new();
@@ -583,7 +587,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
         // Check if the original keyword itself is excluded before processing for compound parts
         if plan.excluded_terms.contains(keyword) {
             if debug_mode {
-                println!("DEBUG: Skipping compound processing for excluded keyword: '{keyword}'");
+                eprintln!("DEBUG: Skipping compound processing for excluded keyword: '{keyword}'");
             }
             continue; // Skip this keyword entirely
         }
@@ -603,7 +607,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
 
             if compound_parts.len() > 1 {
                 if debug_mode {
-                    println!("DEBUG: Processing compound word: '{keyword}'");
+                    eprintln!("DEBUG: Processing compound word: '{keyword}'");
                 }
 
                 for part in compound_parts {
@@ -613,24 +617,26 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
                         let pattern = format!("({part_pattern})");
 
                         if debug_mode {
-                            println!(
+                            eprintln!(
                                 "DEBUG: Adding compound part pattern: '{pattern}' from '{part}'"
                             );
                         }
                         compound_patterns.push((pattern, HashSet::from([idx])));
                     } else if debug_mode && plan.excluded_terms.contains(&part) {
-                        println!(
+                        eprintln!(
                             "DEBUG: Skipping excluded compound part: '{part}' from keyword '{keyword}'"
                         );
                     } else if debug_mode {
-                        println!(
+                        eprintln!(
                             "DEBUG: Skipping short compound part: '{part}' from keyword '{keyword}'"
                         );
                     }
                 }
             }
         } else if debug_mode && is_exact_search(&plan.ast) {
-            println!("DEBUG: Skipping compound word processing for exact search term: '{keyword}'");
+            eprintln!(
+                "DEBUG: Skipping compound word processing for exact search term: '{keyword}'"
+            );
         }
     }
 
@@ -643,7 +649,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     let compound_duration = compound_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Compound word pattern generation completed in {} - Generated {} patterns",
             format_duration(compound_duration),
             compound_patterns_len
@@ -657,7 +663,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     let dedup_start = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Starting pattern deduplication");
+        eprintln!("DEBUG: Starting pattern deduplication");
     }
 
     // First, deduplicate by exact pattern match using BTreeMap for deterministic iteration
@@ -711,13 +717,13 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     let dedup_duration = dedup_start.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Pattern deduplication completed in {} - Final pattern count: {}",
             format_duration(dedup_duration),
             deduplicated_results.len()
         );
         for (pattern, indices) in &deduplicated_results {
-            println!("DEBUG: Pattern: '{pattern}', Indices: {indices:?}");
+            eprintln!("DEBUG: Pattern: '{pattern}', Indices: {indices:?}");
         }
     }
 
@@ -736,7 +742,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     // Apply pattern limit to prevent regex size explosion
     let limited_results = if deduplicated_results.len() > MAX_PATTERNS {
         if debug_mode {
-            println!(
+            eprintln!(
                 "DEBUG: Limiting patterns to {} (was {})",
                 MAX_PATTERNS,
                 deduplicated_results.len()
@@ -753,7 +759,7 @@ pub fn create_structured_patterns(plan: &QueryPlan) -> Vec<(String, HashSet<usiz
     let total_duration = start_time.elapsed();
 
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Total structured pattern creation completed in {} with {} patterns",
             format_duration(total_duration),
             limited_results.len()
@@ -772,7 +778,7 @@ pub fn create_query_plan_from_ast(
     let start_time = Instant::now();
 
     if debug_mode {
-        println!("DEBUG: Creating query plan from existing AST");
+        eprintln!("DEBUG: Creating query plan from existing AST");
     }
 
     // Update AST for exact search if needed
@@ -831,7 +837,7 @@ pub fn create_query_plan_from_ast(
 
     let total_duration = start_time.elapsed();
     if debug_mode {
-        println!(
+        eprintln!(
             "DEBUG: Query plan from AST completed in {}",
             format_duration(total_duration)
         );
