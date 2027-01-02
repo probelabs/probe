@@ -800,10 +800,11 @@ interface DirectOptions {
   binaryOptions?: { forceDownload?: boolean; version?: string };
 }
 
-export interface DirectSearchOptions extends DirectOptions {
+export interface DirectSearchOptions<Path extends string | readonly string[] = string> extends DirectOptions {
   /** For compatibility with tool clients, an array uses only its first query. */
   query: string | string[];
-  path: string;
+  /** Object calls accept a literal path or an array of roots in a single session. */
+  path: Path;
   format?: 'terminal' | 'markdown' | 'plain' | 'json' | 'xml' | 'color' | 'outline' | 'outline-xml';
   /** Use 'new' to start pagination. Reuse the returned ID for the next page. */
   session?: string;
@@ -875,8 +876,8 @@ type TextOnly<T extends { format?: string }> = T & {
 };
 
 /** Search a project. In positional calls, path defaults to the current directory. */
-export declare function search(options: TextOnly<DirectSearchOptions>): Promise<string>;
-export declare function search(options: DirectSearchOptions): Promise<string | ProbeResponse>;
+export declare function search(options: TextOnly<DirectSearchOptions<string | readonly string[]>>): Promise<string>;
+export declare function search(options: DirectSearchOptions<string | readonly string[]>): Promise<string | ProbeResponse>;
 export declare function search(
   query: string,
   path?: string,

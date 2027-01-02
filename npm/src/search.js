@@ -71,7 +71,7 @@ function parseSearchJson(stdout, session) {
  * Search code in a specified directory
  *
  * @param {Object} options - Search options
- * @param {string} options.path - Path to search in
+ * @param {string|string[]} options.path - One literal path or an array of search roots
  * @param {string} [options.cwd] - Working directory for resolving relative paths (defaults to process.cwd())
  * @param {string|string[]} options.query - Search query or queries
  * @param {string} [options.format] - Native output format. JSON responses are parsed.
@@ -117,7 +117,9 @@ export async function searchPage(options) {
 }
 
 async function runSearch(options, paginated = false) {
-	if (!options || !options.path) {
+	// Keep literal paths intact. An empty list would make the CLI search cwd.
+	const paths = Array.isArray(options?.path) ? [...options.path] : [options?.path];
+	if (!paths.length || paths.some(p => typeof p !== 'string' || !p.length)) {
 		throw new Error('Path is required');
 	}
 
@@ -183,8 +185,8 @@ async function runSearch(options, paginated = false) {
 	// Build argument array for secure execution (no shell injection)
 	const args = ['search', ...cliArgs];
 
-	// Add positional arguments (query and path)
-	args.push(query, options.path);
+	// Pass each root as one argument, even if it contains spaces or commas.
+	args.push('--', query, ...paths);
 
 	// Debug logs
 	if (process.env.DEBUG === '1') {

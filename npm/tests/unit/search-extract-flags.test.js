@@ -71,6 +71,22 @@ describe('search/extract format and lsp flags', () => {
     mockValidateCwdPath.mockResolvedValue('/tmp');
   });
 
+  test('preserves root boundaries in object calls and literal strings in positional calls', async () => {
+    mockExecFile.mockResolvedValue({ stdout: 'ok', stderr: '' });
+    const path = Object.freeze(['one folder', '-second', 'a,b']);
+    await search({ query: 'needle', path });
+    await search('needle', 'one folder,a,b');
+    expect(mockExecFile.mock.calls[0][1].slice(-5)).toEqual(['--', 'needle', ...path]);
+    expect(mockExecFile.mock.calls[1][1].slice(-3)).toEqual(['--', 'needle', 'one folder,a,b']);
+  });
+
+  test('rejects empty or malformed root lists before starting the binary', async () => {
+    for (const path of [[], ['src', ''], [false], [null], new Array(1)]) {
+      await expect(search({ query: 'needle', path })).rejects.toThrow('Path is required');
+    }
+    expect(mockGetBinaryPath).not.toHaveBeenCalled();
+  });
+
   test('keeps native debug output out of the plan pagination cursor only', async () => {
     const options = { path: '.', query: 'needle', session: 'page' };
     for (const fn of [searchPage, search]) {

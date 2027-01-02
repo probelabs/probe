@@ -21,9 +21,13 @@ export const searchSchema = z.object({
 	nextPage: z.boolean().optional().default(false).describe('Set to true when requesting the next page of results. Requires passing the same session ID from the previous search output.')
 });
 
+// Only raw search and the plan tools parse a comma-separated path list.
+const searchRoots = z.string().optional().default('.').describe('One path or comma-separated paths. Double-quote paths containing commas. Dependencies can use go:module, js:package or rust:crate.');
+export const rawSearchSchema = searchSchema.extend({ path: searchRoots });
+
 export const searchAllSchema = z.object({
 	query: z.string().describe('Search query — natural language questions or Elasticsearch-style keywords both work. For keywords: use quotes for exact phrases, AND/OR for boolean logic, - for negation. Probe handles stemming and camelCase/snake_case splitting automatically, so do NOT try case or style variations of the same keyword.'),
-	path: z.string().optional().default('.').describe('Path to search in.'),
+	path: searchRoots,
 	exact: z.boolean().optional().default(false).describe('Use exact matching instead of stemming.'),
 	maxTokensPerPage: z.number().optional().default(20000).describe('Positive integer token budget per page. Default 20000. Large blocks may be skipped.'),
 	maxPages: z.number().optional().default(50).describe('Maximum pages to retrieve. Default 50 (safety limit).')
@@ -350,6 +354,37 @@ export function parseAndResolvePaths(pathStr, cwd) {
 		if (isAbsolute(p)) return p;
 		return cwd ? resolve(cwd, p) : p;
 	});
+}
+
+/**
+ * Raw search uses commas between roots. Never guess whether a space is a
+ * separator, or let an invalid entry fall back to the working directory.
+ * Input is already decoded, so backslashes are literal even inside quotes.
+ */
+export function parseSearchRoots(input = '.', cwd) {
+	const roots = [];
+	const invalid = () => new Error('Use a path or comma-separated paths. Quote paths containing commas. Use "." for the current directory.');
+	if (typeof input !== 'string') throw invalid();
+	let rest = input.trimStart();
+	while (true) {
+		let root;
+		if (rest.startsWith('"') || rest.startsWith("'")) {
+			const end = rest.indexOf(rest[0], 1);
+			if (end < 0) throw invalid();
+			root = rest.slice(1, end);
+			rest = rest.slice(end + 1).trimStart();
+			if (rest && !rest.startsWith(',')) throw invalid();
+		} else {
+			const comma = rest.indexOf(',');
+			root = (comma < 0 ? rest : rest.slice(0, comma)).trimEnd();
+			rest = comma < 0 ? '' : rest.slice(comma);
+		}
+		if (!root) throw invalid();
+		// The CLI resolves dependencies relative to its working directory.
+		roots.push(!cwd || isAbsolute(root) || /^(?:go|js|rust):/.test(root) ? root : resolve(cwd, root));
+		if (!rest) return roots;
+		rest = rest.slice(1).trimStart();
+	}
 }
 
 /**

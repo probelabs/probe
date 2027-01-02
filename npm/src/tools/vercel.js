@@ -10,7 +10,7 @@ import { extract } from '../extract.js';
 import { symbols } from '../symbols.js';
 import { delegate } from '../delegate.js';
 import { analyzeAll } from './analyzeAll.js';
-import { searchSchema, searchDelegateSchema, querySchema, extractSchema, symbolsSchema, delegateSchema, analyzeAllSchema, searchDescription, searchDelegateDescription, queryDescription, extractDescription, delegateDescription, analyzeAllDescription, parseTargets, parseAndResolvePaths, resolveTargetPath } from './common.js';
+import { rawSearchSchema, searchDelegateSchema, querySchema, extractSchema, symbolsSchema, delegateSchema, analyzeAllSchema, searchDescription, searchDelegateDescription, queryDescription, extractDescription, delegateDescription, analyzeAllDescription, parseTargets, parseAndResolvePaths, parseSearchRoots, resolveTargetPath } from './common.js';
 import { existsSync } from 'fs';
 import { formatErrorForAI, ParameterError } from '../utils/error-types.js';
 import { annotateOutputWithHashes } from './hashline.js';
@@ -509,7 +509,7 @@ export const searchTool = (options = {}) => {
 		description: searchDelegate
 			? searchDelegateDescription
 			: searchDescription,
-		inputSchema: searchDelegate ? searchDelegateSchema : searchSchema,
+		inputSchema: searchDelegate ? searchDelegateSchema : rawSearchSchema,
 		execute: async ({ query: searchQuery, path, allow_tests, exact, maxTokens: paramMaxTokens, language, session, nextPage, workingDirectory }) => {
 			// Read the caller's syntax before any quoting can hide operators.
 			const pageQuestion = !exact && isProseQuestion(searchQuery);
@@ -529,23 +529,24 @@ export const searchTool = (options = {}) => {
 			// Use workingDirectory (injected by _buildNativeTools at runtime) > cwd from config > fallback
 			const effectiveSearchCwd = workingDirectory || options.cwd || '.';
 
-			// Parse and resolve paths (supports comma-separated and relative paths)
 			let searchPaths;
-			if (path) {
+			if (searchDelegate) {
 				searchPaths = parseAndResolvePaths(path, effectiveSearchCwd);
+				if (!searchPaths.length) searchPaths = [effectiveSearchCwd];
+			} else {
+				try {
+					searchPaths = parseSearchRoots(path, effectiveSearchCwd);
+				} catch (error) {
+					return `ERROR: ${error.message}`;
+				}
 			}
 
-			// Default to cwd or '.' if no paths provided
-			if (!searchPaths || searchPaths.length === 0) {
-				searchPaths = [effectiveSearchCwd];
-			}
-
-			// Join paths with space for CLI (probe search supports multiple paths)
+			// Keep the display label separate from the CLI arguments and cursor keys.
 			const searchPath = searchPaths.join(' ');
 
 			const searchOptions = {
 				query: searchQuery,
-				path: searchPath,
+				path: searchDelegate || searchPaths.length === 1 ? searchPath : searchPaths,
 				cwd: effectiveSearchCwd, // Working directory for resolving relative paths
 				allowTests: allow_tests ?? true,
 				exact,
@@ -575,7 +576,7 @@ export const searchTool = (options = {}) => {
 				// Block duplicate non-paginated searches (models sometimes repeat the exact same call)
 				// Allow pagination: only nextPage=true is a legitimate repeat of the same query
 				// Include path in dedup key so same query across different repos is allowed (#520)
-				const searchKey = `${searchPath}::${searchQuery}::${exact || false}::${language || ''}`;
+				const searchKey = JSON.stringify([searchPaths, searchQuery, exact || false, language || '']);
 				let circuitBreakerWarning = '';
 				if (!nextPage) {
 					if (previousSearches.has(searchKey)) {
@@ -601,7 +602,7 @@ export const searchTool = (options = {}) => {
 
 					// Fuzzy concept dedup: catch quote/syntax variations of the same failed concept
 					// e.g., "func ctxGetData", "ctxGetData", "ctx.GetData" all normalize to "ctxgetdata"
-					const normalizedKey = `${searchPath}::${normalizeQueryConcept(searchQuery)}`;
+					const normalizedKey = JSON.stringify([searchPaths, normalizeQueryConcept(searchQuery)]);
 					if (failedConcepts.has(normalizedKey) && failedConcepts.get(normalizedKey) >= 2) {
 						const conceptCount = failedConcepts.get(normalizedKey) + 1;
 						failedConcepts.set(normalizedKey, conceptCount);
@@ -648,7 +649,7 @@ export const searchTool = (options = {}) => {
 					if (typeof result === 'string' && result.includes('No results found')) {
 						// Track consecutive no-results and failed concepts for circuit breaker
 						consecutiveNoResults++;
-						const normalizedKey = `${searchPath}::${normalizeQueryConcept(searchQuery)}`;
+						const normalizedKey = JSON.stringify([searchPaths, normalizeQueryConcept(searchQuery)]);
 						failedConcepts.set(normalizedKey, (failedConcepts.get(normalizedKey) || 0) + 1);
 						if (debug) {
 							console.error(`[NO-RESULTS] consecutiveNoResults=${consecutiveNoResults}, concept "${normalizeQueryConcept(searchQuery)}" failed ${failedConcepts.get(normalizedKey)}x`);

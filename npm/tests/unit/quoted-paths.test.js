@@ -6,7 +6,7 @@
  */
 
 import path from 'path';
-import { parseTargets, splitQuotedString, parseAndResolvePaths } from '../../src/tools/common.js';
+import { parseTargets, splitQuotedString, parseAndResolvePaths, parseSearchRoots } from '../../src/tools/common.js';
 
 const resolve = (...args) => path.resolve(...args);
 
@@ -120,4 +120,25 @@ describe('parseAndResolvePaths with quoted paths', () => {
 		const result = parseAndResolvePaths('some random text', '/workspace');
 		expect(result).toEqual([resolve('/workspace', 'some random text')]);
 	});
+});
+
+describe('explicit search roots', () => {
+	test('keeps dependencies and resolves a relative working directory once', () => {
+		const cwd = 'subproject';
+		expect(parseSearchRoots(undefined, cwd)).toEqual([resolve(cwd)]);
+		expect(parseSearchRoots('go:example.com/mod, js:pkg, rust:util, my app/src', cwd)).toEqual([
+			'go:example.com/mod', 'js:pkg', 'rust:util', resolve(cwd, 'my app/src')
+		]);
+	});
+
+	test('keeps quoted spaces, commas, Windows separators, and internal apostrophes', () => {
+		const roots = [' app ', 'C:\\a,b\\', 'C:\\source\\file.go', '\\\\server\\share\\logs'];
+		const input = roots.map(root => '"' + root + '"').join(', ') + ", user's app";
+		expect(parseSearchRoots(input)).toEqual([...roots, "user's app"]);
+	});
+
+	test.each(['', '  ', ',a', 'a,', 'a,,b', 'a, ""', '"a" "b"', "'a", '"a"b'])(
+		'rejects malformed lists without dropping entries: %s',
+		input => expect(() => parseSearchRoots(input)).toThrow('comma-separated paths')
+	);
 });

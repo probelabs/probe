@@ -1,5 +1,6 @@
 import { jest, describe, test, expect, beforeEach } from '@jest/globals';
 
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const delegate = jest.fn();
@@ -25,6 +26,18 @@ function run(maxPages) {
 }
 
 describe('execute_plan searchAll', () => {
+  test('keeps separate roots on every plan search and searchAll page', async () => {
+    const cwd = process.cwd();
+    const plan = createExecutePlanTool({ cwd, maxRetries: 0 });
+    search.mockResolvedValueOnce(first).mockResolvedValueOnce(first).mockResolvedValueOnce(end);
+    const args = JSON.stringify({ query: 'example', path: '"a,b", other' });
+    await plan.execute({ code: `return search(${args});` });
+    await plan.execute({ code: `return searchAll(${args});` });
+    const roots = [resolve(cwd, 'a,b'), resolve(cwd, 'other')];
+    expect(search.mock.calls.map(([options]) => options.path)).toEqual([roots, roots, roots]);
+    expect(searchPage).toHaveBeenCalledTimes(2);
+  });
+
   test('describes the actual budget and paging constraints in tool and repair prompts', async () => {
     const llmCall = jest.fn(async () => 'return "ok";');
     const plan = createExecutePlanTool({ toolImplementations: {}, llmCall, maxRetries: 1 });

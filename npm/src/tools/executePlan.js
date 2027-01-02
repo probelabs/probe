@@ -6,7 +6,7 @@
  */
 
 import { tool } from 'ai';
-import { executePlanSchema, cleanupExecutePlanSchema, parseTargets, parseAndResolvePaths } from './common.js';
+import { executePlanSchema, cleanupExecutePlanSchema, parseTargets, parseAndResolvePaths, parseSearchRoots } from './common.js';
 import { createDSLRuntime } from '../agent/dsl/runtime.js';
 import { search, searchPage } from '../search.js';
 import { query } from '../query.js';
@@ -89,21 +89,19 @@ function buildToolImplementations(configOptions, planSessionId) {
   const sessionId = planSessionId || configOptions.sessionId;
   const tools = {};
 
+  function searchPath(input) {
+    const roots = parseSearchRoots(input, cwd);
+    return roots.length === 1 ? roots[0] : roots;
+  }
+
   tools.search = {
     execute: async (params) => {
       try {
-        let searchPaths;
-        if (params.path) {
-          searchPaths = parseAndResolvePaths(params.path, cwd);
-        }
-        if (!searchPaths || searchPaths.length === 0) {
-          searchPaths = [cwd || '.'];
-        }
         // Let the SDK apply the default when maxTokens is null.
         const maxTokens = params.maxTokens !== undefined ? params.maxTokens : 20000;
         return await search({
           query: params.query,
-          path: searchPaths.join(' '),
+          path: searchPath(params.path),
           cwd,
           allowTests: true,
           exact: params.exact || false,
@@ -125,14 +123,7 @@ function buildToolImplementations(configOptions, planSessionId) {
     execute: async (params) => {
       let allResults = '';
       try {
-        let searchPaths;
-        if (params.path) {
-          searchPaths = parseAndResolvePaths(params.path, cwd);
-        }
-        if (!searchPaths || searchPaths.length === 0) {
-          searchPaths = [cwd || '.'];
-        }
-        const pathStr = searchPaths.join(' ');
+        const roots = searchPath(params.path);
         const maxTokensPerPage = params.maxTokensPerPage ?? 20000;
         if (!Number.isSafeInteger(maxTokensPerPage) || maxTokensPerPage < 1) {
           return 'ERROR: SearchAll error: maxTokensPerPage must be a positive integer.';
@@ -149,7 +140,7 @@ function buildToolImplementations(configOptions, planSessionId) {
         while (pageCount < maxPages) {
           const { text: pageResult, cacheFailed } = await searchPage({
             query: params.query,
-            path: pathStr,
+            path: roots,
             cwd,
             allowTests: true,
             exact: params.exact || false,
@@ -459,7 +450,7 @@ ${lastError}
 
 RULES REMINDER:
 - search(query) is KEYWORD SEARCH — pass a search query, NOT a filename. Use extract(filepath) to read file contents.
-- search(query, path) — the path argument must be a STRING, not an object. Use field.file_path, not field.
+- search(query, path) — the path argument must be a STRING, not an object. Use field.file_path. Separate multiple paths with commas and double-quote paths containing commas.
 - search() uses an approximate 20K token budget by default. Setting maxTokens to null keeps the default. searchAll() pages up to maxPages (default 50). Large blocks may be skipped. Check warnings and use extract() for a known file or symbol.
 - search(), searchAll(), query(), extract() and bash() return strings. listFiles() returns an array of paths on success.
 - Use chunk(stringData) to split a string into an array of chunks.

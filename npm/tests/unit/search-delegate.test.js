@@ -55,6 +55,29 @@ describe('searchDelegate behavior', () => {
     jest.clearAllMocks();
   });
 
+  test('raw search respects spaces within a single path and quoted commas', async () => {
+    const cwd = process.cwd();
+    const tool = searchTool({ cwd, searchDelegate: false });
+    mockSearch.mockResolvedValue('Found 1 search results');
+    await tool.execute({ query: 'needle', path: 'packages/my app/src' });
+    await tool.execute({ query: 'needle', path: "'a,b', packages/my app/src" });
+    await tool.execute({ query: 'needle', path: ' , , ' });
+    await tool.execute({ query: 'needle', path: '"incomplete' });
+    expect(mockSearch.mock.calls.map(([options]) => options.path)).toEqual([
+      resolve(cwd, 'packages/my app/src'), [resolve(cwd, 'a,b'), resolve(cwd, 'packages/my app/src')]
+    ]);
+  });
+
+  test('raw searches keep a list of roots distinct from the same joined display string', async () => {
+    const cwd = process.cwd();
+    const tool = searchTool({ cwd, searchDelegate: false });
+    const roots = [resolve(cwd, 'first folder'), resolve(cwd, 'second')];
+    mockSearch.mockResolvedValue('Found 1 search results');
+    await tool.execute({ query: 'needle', path: '"first folder",second' });
+    await tool.execute({ query: 'needle', path: '"' + roots.join(' ') + '"' });
+    expect(mockSearch.mock.calls.map(([options]) => options.path)).toEqual([roots, roots.join(' ')]);
+  });
+
   test.each([
     ['Why does trimList lose the head?', {}, {}, 20],
     ['How can a queued_item expire?', { maxResults: 8 }, {}, 8],

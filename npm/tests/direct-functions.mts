@@ -1,8 +1,13 @@
 // Compile against the public package declarations, including the positional API.
-import { search, query, extract, extractTool } from '@probelabs/probe';
+import { search, query, extract, extractTool, type DirectSearchOptions } from '@probelabs/probe';
+
+// Existing consumers can read the single path as a string.
+const checkSingle = (input: DirectSearchOptions): string => input.path;
+const multi: DirectSearchOptions<readonly string[]> = { query: 'check', path: ['src', 'other src'] };
 
 const text: string[] = await Promise.all([
   search('check', '.', { maxResults: 1 }),
+  search({ query: 'check', path: ['src', 'other src'] as const }),
   query('check', undefined, { language: 'typescript' }),
   extract(['src/check.ts:1']),
   extract(['src/check.ts:1-2'], '.', { exactLines: true }),
@@ -12,6 +17,7 @@ const text: string[] = await Promise.all([
 ]);
 for (const page of await Promise.all([
   search({ query: 'check', path: '.', format: 'json', session: 'new' }),
+  search({ ...multi, format: 'json', session: 'new' }),
   query({ pattern: 'check', path: '.', json: true }),
   extract(['src/check.ts:1'], '.', { format: 'json' }),
   extract(['src/check.ts:1-2'], '.', { format: 'json', exactLines: true, contextLines: 0 }),
