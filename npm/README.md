@@ -183,7 +183,7 @@ When installed globally, the `probe` command will be available directly from the
 probe search "function" /path/to/your/project
 
 # Query for specific code structures
-probe query "function $NAME($$$PARAMS) $$$BODY" /path/to/your/project
+probe query 'function $NAME($$$PARAMS) $$$BODY' /path/to/your/project
 
 # Extract code blocks
 probe extract /path/to/your/project/src/main.js:42
@@ -747,7 +747,7 @@ const results = await search({
 
 #### Parameters
 
-- `path` (required): Path to search in
+- `path` accepts one literal path or an array such as `["packages/api", "shared code"]`. Reuse the same array of roots when paging. The raw Vercel search tool and plan functions accept a string such as `'"a,b", shared code'` with commas between roots.
 - `query` (required): Search query. For compatibility, an array uses only its first string
 - `filesOnly`: Only output file paths
 - `ignore`: Patterns to ignore (array of strings)

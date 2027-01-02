@@ -114,7 +114,7 @@ npx -y @probelabs/probe search "authentication AND login" ./src
 npx -y @probelabs/probe extract src/main.rs:42
 
 # AST pattern matching
-npx -y @probelabs/probe query "fn $NAME($$$) -> Result<$RET>" --language rust
+npx -y @probelabs/probe query 'fn $NAME($$$) -> Result<$RET>' --language rust
 ```
 
 ### Option 4: CLI Agent
@@ -315,13 +315,13 @@ probe query <PATTERN> [PATH] [OPTIONS]
 **Examples:**
 ```bash
 # Find all async functions in Rust
-probe query "async fn $NAME($$$)" --language rust
+probe query 'async fn $NAME($$$)' --language rust
 
 # Find React components
-probe query "function $NAME($$$) { return <$$$> }" --language javascript
+probe query 'function $NAME($$$) { return <$$$> }' --language javascript
 
 # Find Python classes with specific method
-probe query "class $CLASS: def __init__($$$)" --language python
+probe query 'class $CLASS: def __init__($$$)' --language python
 ```
 
 ---

@@ -48,42 +48,34 @@ This is particularly useful when you need to feed the results into an AI model w
 
 ## Session-Based Caching
 
-Use session IDs to avoid seeing the same code blocks multiple times in related searches:
+To page through ranked results, start a session and repeat the same query with the same paths and options. Read the next page when you need more matches. If you already know which function to inspect, use `probe extract` instead.
 
 ```bash
-# First search - generates a session ID
-probe search "authentication" --session ""
-# Session: a1b2 (example output)
+probe search "authentication" . --max-results 5 --session new
 
-# Subsequent searches - reuse the session ID
-probe search "login" --session "a1b2"
-# Will skip code blocks already shown in the previous search
+# Replace a1b2 with the session ID printed by the first search.
+probe search "authentication" . --max-results 5 --session a1b2
 ```
 
-In Node.js applications:
+In Node.js, request JSON to access the session ID. By default, `search()` returns text.
 
 ```javascript
 import { search } from '@probelabs/probe';
 
-// First search with empty session string (generates a session ID)
-const results1 = await search({
-  path: '/path/to/your/project',
+const options = {
+  path: '.',
   query: 'authentication',
-  session: ''
-});
-
-// Get the session ID from the results
-const sessionId = results1.session;
-
-// Use the same session ID for related searches
-const results2 = await search({
-  path: '/path/to/your/project',
-  query: 'login',
-  session: sessionId
-});
+  maxResults: 5,
+  format: 'json'
+};
+const first = await search({ ...options, session: 'new' });
+if (first.session && first.results.length) {
+  const second = await search({ ...options, session: first.session });
+  console.log(second.results);
+}
 ```
 
-This is especially useful when performing multiple related searches, as it helps avoid duplicate results and provides a more cohesive search experience.
+A new query starts its own set of matches. Start a fresh session when you change the search scope.
 
 ## Elastic Search Queries
 

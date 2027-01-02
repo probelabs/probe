@@ -737,7 +737,7 @@ pub enum Commands {
     /// of variable names or formatting. This is more powerful than regex for
     /// certain types of code searches.
     Query {
-        /// AST pattern to search for (e.g., "fn $NAME() { $$$BODY }")
+        /// AST pattern to search for (e.g., 'fn $NAME() { $$$BODY }')
         #[arg(value_name = "PATTERN")]
         pattern: String,
 
