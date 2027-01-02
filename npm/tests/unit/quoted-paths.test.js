@@ -180,3 +180,40 @@ test('partial quotes cannot silently split one path into two roots or two ranges
 	expect(() => parseTargets('src/"a:1-2 b":3-4', true)).toThrow('file:start-end');
 	expect(() => parseSearchRoots(null)).toThrow('comma-separated paths');
 });
+
+describe('query and delegated search paths', () => {
+	test('keeps separators and apostrophes in mixed quoted and plain names', () => {
+		const first = "D:\\Work Files\\client's files\\index.ts";
+		expect(parseAndResolvePaths("owner's/docs, \"" + first + '"')).toEqual(["owner's/docs", first]);
+		expect(parseAndResolvePaths("owner's folder/docs")).toEqual(["owner's folder/docs"]);
+	});
+
+	test('allows a quoted path ending in a backslash', () => {
+		if (path.sep === '\\') {
+			expect(parseAndResolvePaths('"D:\\", "\\\\server\\shared files\\"'))
+				.toEqual(['D:\\', '\\\\server\\shared files\\']);
+		} else {
+			expect(parseTargets('"file\\\\":1-5')).toEqual(['file\\:1-5']);
+			expect(parseTargets('"a\\\\b.ts":1-5')).toEqual(['a\\b.ts:1-5']);
+			expect(parseAndResolvePaths('"foo\\\\"')).toEqual(['foo\\']);
+		}
+	});
+
+	test('keeps escaped apostrophes at the end of a name or before a comma', () => {
+		expect(parseAndResolvePaths("'authors\\''")).toEqual(["authors'"]);
+		expect(parseAndResolvePaths("'a\\',b.ts'")).toEqual(["a',b.ts"]);
+	});
+
+	test('still accepts escaped quotes and rejects a broken list', () => {
+		expect(parseAndResolvePaths('"a\\"b.ts"')).toEqual(['a"b.ts']);
+		expect(() => parseAndResolvePaths('a, "broken')).toThrow('Unclosed quote');
+		expect(() => parseAndResolvePaths('""')).toThrow('Empty quoted');
+	});
+
+	test('an escaped apostrophe before a space stays inside one path', () => {
+		const input = "'D:\\work\\authors\\' logs\\file.ts'";
+		const expected = "D:\\work\\authors' logs\\file.ts";
+		expect(parseAndResolvePaths(input)).toEqual([expected]);
+		expect(parseTargets(input + ':4-5')).toEqual([expected + ':4-5']);
+	});
+});

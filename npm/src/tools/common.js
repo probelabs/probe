@@ -5,7 +5,7 @@
 
 import { z } from 'zod';
 import { ParameterError } from '../utils/error-types.js';
-import { resolve, isAbsolute } from 'path';
+import { resolve, isAbsolute, sep } from 'path';
 
 // Common schemas for tool parameters (used for internal execution after XML parsing)
 export const searchDelegateSchema = z.object({
@@ -228,14 +228,15 @@ export function areBothStuckResponses(response1, response2) {
  * Splits on commas and/or whitespace outside of quotes.
  *
  * @param {string} input - The string to tokenize
- * @param {boolean} [fileTargets] - Keep literal file name characters in extract targets
+ * @param {'text'|'extract'|'paths'} [mode] - Use path quoting for extract targets or directories
  * @returns {string[]} Array of tokens with quotes stripped
  *
  * @example
  * splitQuotedString('"path with spaces/file.md" other.rs')
  * // Returns: ["path with spaces/file.md", "other.rs"]
  */
-export function splitQuotedString(input, fileTargets = false) {
+export function splitQuotedString(input, mode = 'text') {
+	const fileTargets = mode !== 'text';
 	const tokens = [];
 	let current = '';
 	let inQuote = null; // null, '"', or "'"
@@ -245,14 +246,21 @@ export function splitQuotedString(input, fileTargets = false) {
 		const ch = input[i];
 
 		if (inQuote) {
-			if (ch === '\\' && i + 1 < input.length && (!fileTargets || input[i + 1] === inQuote)) {
-				// Escaped character inside quotes — keep the literal character
-				current += input[i + 1];
-				i += 2;
-				continue;
+			if (ch === '\\' && i + 1 < input.length) {
+				const next = input[i + 1];
+				// Unix path lists and ordinary extracts accept an escaped backslash.
+				// On Windows a doubled separator can start a UNC name.
+				const escapedSlash = sep === '/' && next === '\\';
+				const closesDirectory = mode === 'paths' && sep === '\\' && next === inQuote
+					&& endsQuotedDirectory(input.slice(i + 2), inQuote);
+				if (!fileTargets || escapedSlash || (next === inQuote && !closesDirectory)) {
+					current += next;
+					i += 2;
+					continue;
+				}
 			}
 			if (ch === inQuote) {
-				if (fileTargets && !current) throw new ParameterError('Empty quoted extract target. Specify a file path.');
+				if (fileTargets && !current) throw new ParameterError('Empty quoted path. Specify a file path.');
 				inQuote = null;
 				i++;
 				continue;
@@ -281,12 +289,21 @@ export function splitQuotedString(input, fileTargets = false) {
 		}
 	}
 
-	if (fileTargets && inQuote) throw new ParameterError('Unclosed quote in extract targets. Quote each path containing spaces or commas.');
+	if (fileTargets && inQuote) throw new ParameterError('Unclosed quote in path list. Quote each path containing spaces or commas.');
 	if (current.length > 0) {
 		tokens.push(current);
 	}
 
 	return tokens;
+}
+
+// A quoted Windows root can end in a separator, e.g. "D:\". If a
+// closing quote still follows, preserve escaped quotes inside the name
+// (including before a comma) unless a new quoted path starts.
+function endsQuotedDirectory(rest, quote) {
+	if (!rest) return true;
+	if (!/^[\s,]/.test(rest)) return false;
+	return /^[\s,]+["']/.test(rest) || !rest.includes(quote);
 }
 
 /**
@@ -317,7 +334,7 @@ export function parseTargets(targets, literal = false) {
 		return [];
 	}
 
-	return splitQuotedString(targets, true);
+	return splitQuotedString(targets, 'extract');
 }
 
 /**
@@ -333,8 +350,9 @@ export function parseAndResolvePaths(pathStr, cwd) {
 
 	// If the input contains quotes, use the quote-aware tokenizer which
 	// preserves quoted strings with spaces as single tokens.
-	if (/["']/.test(pathStr)) {
-		const paths = splitQuotedString(pathStr);
+	// An apostrophe inside an unquoted name is not a delimiter.
+	if (/"|(?:^|[\s,\\/])'/.test(pathStr)) {
+		const paths = splitQuotedString(pathStr, 'paths');
 		return paths.map(p => {
 			if (isAbsolute(p)) return p;
 			return cwd ? resolve(cwd, p) : p;

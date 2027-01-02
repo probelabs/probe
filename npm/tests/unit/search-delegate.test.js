@@ -937,3 +937,11 @@ test('dependency deduplication uses the current workspace and blocks true repeat
     ['first', 'js:pkg'], ['second', 'js:pkg']
   ]);
 });
+
+test('an invalid quoted path never delegates a search to the working directory', async () => {
+  mockDelegate.mockClear();
+  const tool = searchTool({ cwd: process.cwd(), searchDelegate: true });
+  const output = await tool.execute({ query: 'Where is the handler?', path: '"not closed' });
+  expect(output).toContain('Unclosed quote');
+  expect(mockDelegate).not.toHaveBeenCalled();
+});

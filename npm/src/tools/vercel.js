@@ -531,15 +531,13 @@ export const searchTool = (options = {}) => {
 			const effectiveSearchCwd = workingDirectory || options.cwd || '.';
 
 			let searchPaths;
-			if (searchDelegate) {
-				searchPaths = parseAndResolvePaths(path, effectiveSearchCwd);
+			try {
+				searchPaths = searchDelegate
+					? parseAndResolvePaths(path, effectiveSearchCwd)
+					: parseSearchRoots(path, effectiveSearchCwd);
 				if (!searchPaths.length) searchPaths = [effectiveSearchCwd];
-			} else {
-				try {
-					searchPaths = parseSearchRoots(path, effectiveSearchCwd);
-				} catch (error) {
-					return `ERROR: ${error.message}`;
-				}
+			} catch (error) {
+				return `ERROR: ${error.message}`;
 			}
 
 			// Keep the display label separate from the CLI arguments and cursor keys.
