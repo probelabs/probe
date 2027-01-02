@@ -29,9 +29,12 @@ console.log('Building CommonJS modules...');
 // entry points must use the installed package's cjs/ directory as that base.
 function sdkLocation(relativeEntry) {
   return {
+    // Keep esbuild's hoisted __dirname locals out of the path lookup.
+    // A downstream bundler can wrap this file without Node's __dirname parameter.
     banner: {
-      js: `"use strict";\nconst probeBundleUrl = require('node:url').pathToFileURL(require('node:path').resolve(__dirname, ${JSON.stringify(relativeEntry)})).href;`
+      js: `"use strict";\nconst probeBundleUrl = require('node:url').pathToFileURL(require('node:path').resolve(__dirname, ${JSON.stringify(relativeEntry)})).href;\n(() => {`
     },
+    footer: { js: '})();' },
     define: { 'import.meta.url': 'probeBundleUrl' }
   };
 }
