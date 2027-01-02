@@ -220,7 +220,7 @@ function buildToolImplementations(configOptions, planSessionId) {
         }
         const literal = params.exact_lines || params.bounded_lines;
         return await extract({
-          files: params.targets ? (literal ? parseTargets(params.targets) : [params.targets]) : undefined,
+          files: params.targets ? (literal ? parseTargets(params.targets, true) : [params.targets]) : undefined,
           exactLines: params.exact_lines,
           boundedLines: params.bounded_lines,
           content: literal ? params.input_content : params.input_content || undefined,

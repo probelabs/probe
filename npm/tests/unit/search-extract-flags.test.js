@@ -638,3 +638,11 @@ test('bounded ranges reach both direct signatures and cannot be combined with ex
   await expect(extract({ files, boundedLines: 'false' })).rejects.toThrow('boolean');
   await expect(extract({ files, boundedLines: true, contextLines: 1 })).rejects.toThrow('contextLines');
 });
+
+test('large literal batches have a bounded response buffer and a split-batch diagnostic', async () => {
+  mockExecFile.mockRejectedValueOnce(Object.assign(new Error('stdout maxBuffer length exceeded'), {
+    code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+  }));
+  await expect(extract({ files: ['a.js:1-5'], exactLines: true })).rejects.toThrow('Split the targets');
+  expect(mockExecFile.mock.calls.at(-1)[2].maxBuffer).toBe(50 * 1024 * 1024);
+});

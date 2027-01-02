@@ -79,3 +79,16 @@ test.each([
     expect(options[option]).toBe(true);
   }
 });
+
+describe.each(['agent', 'dsl'])('%s literal target names', client => {
+  test('preserves an apostrophe inside the file name', async () => {
+    await tools()[client]({ targets: "s'rc/file.ts:1-2", exact_lines: true });
+    expect(extract.mock.calls[0][0].files).toEqual([resolve(cwd, "s'rc/file.ts") + ':1-2']);
+  });
+
+  test('rejects an empty second target before any read', async () => {
+    const reply = await tools()[client]({ targets: 'file.ts:1-2 ""', bounded_lines: true });
+    expect(reply).toContain('file:start-end');
+    expect(extract).not.toHaveBeenCalled();
+  });
+});

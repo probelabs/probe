@@ -142,3 +142,16 @@ describe('explicit search roots', () => {
 		input => expect(() => parseSearchRoots(input)).toThrow('comma-separated paths')
 	);
 });
+
+describe('literal range targets', () => {
+	test('preserves path characters and accepts the range inside or after quotes', () => {
+		const win = 'C:\\Work Files\\src\\lib.rs:12-14';
+		expect(parseTargets('"' + win + '" ' + "s'rc/main.rs:1-1, " + '"a,b.ts":2-3', true))
+			.toEqual([win, "s'rc/main.rs:1-1", 'a,b.ts:2-3']);
+	});
+
+	test.each(['a:1-2 ""', 'a:1-2,', 'a:1-2,,b:2-2', '"a:1-2', '"a"b:1-2', '"":2-3'])(
+		'rejects the entire malformed request: %s',
+		input => expect(() => parseTargets(input, true)).toThrow('file:start-end')
+	);
+});

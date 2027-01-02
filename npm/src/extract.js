@@ -185,6 +185,9 @@ export async function extract(options, path = '.', settings = {}) {
 			const stdin = hasFiles || hasInputFile ? undefined : options.content;
 			return await extractWithStdin(binaryPath, cliArgs, stdin, options, launch);
 		}
+		// Several valid 256 KiB ranges can exceed Node's 1 MiB default.
+		// Use the same buffered response limit as search for literal reads.
+		if (literal) launch.maxBuffer = 50 * 1024 * 1024;
 		const { stdout, stderr } = await execFileAsync(binaryPath, args, launch);
 
 		if (stderr) {
@@ -198,6 +201,9 @@ export async function extract(options, path = '.', settings = {}) {
 		}
 		if (hasContent) throw error;
 		if (literal) {
+			if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+				throw new ParameterError('Literal extraction exceeded the 50 MiB SDK response limit. Split the targets into smaller batches.');
+			}
 			const diagnostic = nativeRangeDiagnostic(error);
 			if (diagnostic) {
 				if (diagnostic.includes('Search again for a current location.') ||

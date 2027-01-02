@@ -83,7 +83,7 @@ export function createExtractTool(options = {}) {
 					return 'Literal ranges require explicit file:start-end targets without input_content.';
 				}
 				// Split targets on whitespace to support multiple targets in one call
-				const files = parseTargets(targets);
+				const files = parseTargets(targets, exact_lines || bounded_lines);
 
 				const results = await extract({
 					files,

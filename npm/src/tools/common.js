@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import { ParameterError } from '../utils/error-types.js';
 import { resolve, isAbsolute } from 'path';
 
 // Common schemas for tool parameters (used for internal execution after XML parsing)
@@ -291,6 +292,7 @@ export function splitQuotedString(input) {
  * allowing file paths with spaces.
  *
  * @param {string} targets - Space or comma-separated file targets (e.g., "file1.rs:10-20, file2.rs#symbol")
+ * @param {boolean} [literal] - Preserve each exact or bounded range as supplied
  * @returns {string[]} Array of individual file specifications
  *
  * @example
@@ -305,7 +307,8 @@ export function splitQuotedString(input) {
  * parseTargets('"Customers/First American/Meeting Notes.md" other.rs')
  * // Returns: ["Customers/First American/Meeting Notes.md", "other.rs"]
  */
-export function parseTargets(targets) {
+export function parseTargets(targets, literal = false) {
+	if (literal) return explicitPaths(targets, true);
 	if (!targets || typeof targets !== 'string') {
 		return [];
 	}
@@ -357,34 +360,50 @@ export function parseAndResolvePaths(pathStr, cwd) {
 }
 
 /**
- * Raw search uses commas between roots. Never guess whether a space is a
- * separator, or let an invalid entry fall back to the working directory.
- * Input is already decoded, so backslashes are literal even inside quotes.
+ * Raw search separates roots with commas. Literal reads also accept spaces
+ * between targets. Quotes must surround one complete path, and a backslash is
+ * always a path character. Never silently discard a malformed entry.
  */
-export function parseSearchRoots(input = '.', cwd) {
-	const roots = [];
-	const invalid = () => new Error('Use a path or comma-separated paths. Quote paths containing commas. Use "." for the current directory.');
+function explicitPaths(input, ranges) {
+	const invalid = () => new ParameterError(ranges
+		? 'Use space-separated file:start-end targets. Quote each target containing spaces or commas.'
+		: 'Use a path or comma-separated paths. Quote paths containing commas. Use "." for the current directory.');
 	if (typeof input !== 'string') throw invalid();
+	const paths = [];
 	let rest = input.trimStart();
 	while (true) {
-		let root;
+		let path;
 		if (rest.startsWith('"') || rest.startsWith("'")) {
 			const end = rest.indexOf(rest[0], 1);
-			if (end < 0) throw invalid();
-			root = rest.slice(1, end);
-			rest = rest.slice(end + 1).trimStart();
-			if (rest && !rest.startsWith(',')) throw invalid();
+			if (end <= 1) throw invalid();
+			path = rest.slice(1, end);
+			rest = rest.slice(end + 1);
+			// Accept both "some file:1-5" and "some file":1-5.
+			const suffix = ranges && rest.match(/^:\d+-\d+/);
+			if (suffix) {
+				path += suffix[0];
+				rest = rest.slice(suffix[0].length);
+			}
 		} else {
-			const comma = rest.indexOf(',');
-			root = (comma < 0 ? rest : rest.slice(0, comma)).trimEnd();
-			rest = comma < 0 ? '' : rest.slice(comma);
+			const end = rest.search(ranges ? /[\s,]/ : /,/);
+			path = (end < 0 ? rest : rest.slice(0, end)).trimEnd();
+			rest = end < 0 ? '' : rest.slice(end);
 		}
-		if (!root) throw invalid();
-		// The CLI resolves dependencies relative to its working directory.
-		roots.push(!cwd || isAbsolute(root) || /^(?:go|js|rust):/.test(root) ? root : resolve(cwd, root));
-		if (!rest) return roots;
-		rest = rest.slice(1).trimStart();
+		if (!path) throw invalid();
+		paths.push(path);
+		const tail = rest.trimStart();
+		if (!tail) return paths;
+		if (tail.startsWith(',')) rest = tail.slice(1).trimStart();
+		else if (ranges && tail !== rest) rest = tail;
+		else throw invalid();
 	}
+}
+
+export function parseSearchRoots(input = '.', cwd) {
+	// Leave dependency expressions for the CLI to resolve from its cwd.
+	return explicitPaths(input, false).map(path =>
+		!cwd || isAbsolute(path) || /^(?:go|js|rust):/.test(path) ? path : resolve(cwd, path)
+	);
 }
 
 /**

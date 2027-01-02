@@ -1016,7 +1016,7 @@ export const extractTool = (options = {}) => {
 				} else if (targets) {
 					// Parse targets to handle line numbers and symbol names
 					// Now supports both whitespace and comma-separated targets
-					const parsedTargets = parseTargets(targets);
+					const parsedTargets = parseTargets(targets, literal);
 
 					// Resolve relative paths in targets against cwd
 					extractFiles = parsedTargets.map(target => resolveTargetPath(target, effectiveCwd));
