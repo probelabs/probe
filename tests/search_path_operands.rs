@@ -348,6 +348,66 @@ fn an_empty_scope_suggests_only_verified_alternatives_without_widening_the_searc
 }
 
 #[test]
+fn a_nested_directory_retry_keeps_the_original_scope_empty() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for parent in ["first", "second"] {
+        let folder = root.join(parent).join("jobs");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(format!("{parent}.py")),
+            format!("def schedule_job(): return '{parent}'\n"),
+        )
+        .unwrap();
+    }
+    let run = |query: &str, flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_probe"))
+            .current_dir(root)
+            .env("HOME", root)
+            .env_remove("PROBE_SESSION_ID")
+            .env_remove("PROBE_DEBUG")
+            .args(["search", query, "."])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{query} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for field in ["path:jobs", "file:jobs/"] {
+        let text = run(&format!("schedule_job {field}"), &[]);
+        assert!(text.contains("use dir:jobs"), "{text}");
+        assert!(
+            !text.contains("File: ") && !text.contains("def schedule_job"),
+            "{text}"
+        );
+    }
+    let retry = run("schedule_job dir:jobs", &[]);
+    assert!(
+        retry.contains("first.py") && retry.contains("second.py"),
+        "{retry}"
+    );
+    for query in [
+        "schedule_job path:./jobs",
+        "schedule_job path:missing/jobs",
+        "schedule_job path:jobs ext:rs",
+        "schedule_job OR path:jobs",
+        "schedule_job path:job*",
+        "schedule_job path:absent",
+    ] {
+        let text = run(query, &[]);
+        assert!(!text.contains("use dir:"), "{query} {text}");
+    }
+    for flags in [
+        ["--language", "rust"],
+        ["--ignore", "**/jobs/**"],
+        ["--format", "json"],
+    ] {
+        let text = run("schedule_job path:jobs", &flags);
+        assert!(!text.contains("use dir:"), "{flags:?} {text}");
+    }
+}
+
+#[test]
 fn an_incidental_stem_match_cannot_hide_the_requested_identifier() {
     let dir = tempdir().unwrap();
     let root = dir.path();

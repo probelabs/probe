@@ -65,7 +65,7 @@ probe search "database NOT sqlite" ./
 # Use search hints to filter by file properties
 probe search "function AND ext:rs" ./          # Only search in .rs files
 probe search "class AND file:src/**/*.py" ./   # Only search in Python files under src/
-probe search "error AND dir:tests" ./          # Only search in files under tests/ directory
+probe search "error AND dir:tests" ./ --allow-tests # Search test directories
 probe search "struct AND type:rust" ./         # Only search in Rust files
 probe search "component AND lang:javascript" ./ # Only search in JavaScript files
 
@@ -102,7 +102,7 @@ probe search "config AND ext:rs,py,js" ./src
 probe search "(error OR exception) AND ext:rs AND dir:src" ./
 
 # Search in test directories only
-probe search "assert AND dir:tests" ./
+probe search "assert AND dir:tests" ./ --allow-tests
 ```
 
 ## Extract Command

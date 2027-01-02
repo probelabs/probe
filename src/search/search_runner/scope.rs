@@ -66,6 +66,7 @@ pub fn empty_scope_hint(options: &SearchOptions<'_>) -> Option<String> {
         return None;
     }
     let value = literal_file_operand(query)?;
+    let rooted = value.starts_with("./");
     let value = value.strip_prefix("./").unwrap_or(value);
     let directory_only = value.ends_with('/');
     let value = value.strip_suffix('/').unwrap_or(value);
@@ -86,6 +87,7 @@ pub fn empty_scope_hint(options: &SearchOptions<'_>) -> Option<String> {
     .ok()?;
     let pattern = Path::new(value);
     let mut directory = false;
+    let mut nested = false;
     let mut basename = None;
     let mut matches = 0;
     for file in &inventory.files {
@@ -96,6 +98,15 @@ pub fn empty_scope_hint(options: &SearchOptions<'_>) -> Option<String> {
             return None;
         }
         directory |= relative.starts_with(pattern);
+        // A bare dir: operand matches a directory component at any depth.
+        // Never reinterpret an explicit root or a multi-component path.
+        if !rooted && !directory && !nested && !value.contains('/') {
+            nested = relative.parent().is_some_and(|parent| {
+                parent
+                    .iter()
+                    .any(|component| component == pattern.as_os_str())
+            });
+        }
         // filename: also matches ASCII case variants. Only name a
         // location when the suggested retry selects one file.
         if !directory_only
@@ -122,6 +133,10 @@ pub fn empty_scope_hint(options: &SearchOptions<'_>) -> Option<String> {
             }
         }
         Some(format!("No file matches at the search root. To match this name in subdirectories, use filename:{value}"))
+    } else if nested {
+        Some(format!(
+            "No files match the literal path. To search directories named {value}, use dir:{value}"
+        ))
     } else {
         None
     }

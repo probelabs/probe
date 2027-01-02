@@ -83,8 +83,8 @@ Filter results using special hint syntax within your query:
 |------|---------|-------------|
 | `ext:<ext>` | `"function AND ext:rs"` | Filter by file extension |
 | `file:<pattern>` | `"class AND file:src/**/*.py"` | Filter by file path pattern |
-| `path:<pattern>` | `"error AND path:tests"` | Alias for file pattern |
-| `dir:<pattern>` | `"config AND dir:settings"` | Filter by directory |
+| `path:<pattern>` | `"error AND path:src/**/*.rs"` | Alias for file pattern |
+| `dir:<pattern>` | `"config AND dir:settings"` | Match directories named `settings` at any depth |
 | `type:<type>` | `"struct AND type:rust"` | Filter by ripgrep file type |
 | `lang:<language>` | `"component AND lang:javascript"` | Filter by programming language |
 | `filename:<name>` | `"main AND filename:app.ts"` | Exact filename match |
@@ -96,7 +96,7 @@ Filter results using special hint syntax within your query:
 probe search "impl AND ext:rs" ./src
 
 # Search in test directories
-probe search "assert AND dir:tests" ./
+probe search "assert AND dir:tests" ./ --allow-tests
 
 # Search TypeScript React components
 probe search "useState AND lang:typescript AND file:**/*.tsx" ./src
