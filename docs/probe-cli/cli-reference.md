@@ -206,19 +206,19 @@ probe query <PATTERN> <PATH> [OPTIONS]
 
 ```bash
 # Find Rust functions
-probe query "fn $NAME($$$PARAMS) $$$BODY" ./src --language rust
+probe query 'fn $NAME($$$PARAMS) $$$BODY' ./src --language rust
 
 # Find Python functions
-probe query "def $NAME($$$PARAMS): $$$BODY" ./src --language python
+probe query 'def $NAME($$$PARAMS): $$$BODY' ./src --language python
 
 # Find Go structs
-probe query "type $NAME struct { $$$FIELDS }" ./src --language go
+probe query 'type $NAME struct { $$$FIELDS }' ./src --language go
 
 # Find C++ classes
-probe query "class $NAME { $$$METHODS };" ./src --language cpp
+probe query 'class $NAME { $$$METHODS };' ./src --language cpp
 
 # Output as JSON for programmatic use
-probe query "fn $NAME($$$PARAMS) $$$BODY" ./src --language rust --format json
+probe query 'fn $NAME($$$PARAMS) $$$BODY' ./src --language rust --format json
 ```
 
 ## Output Formats
